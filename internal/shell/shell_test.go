@@ -396,7 +396,6 @@ func TestTargets(t *testing.T) {
 		{command: `echo "abc > f`, want: nil},
 		{command: "echo `unterminated > f", want: nil},
 		// Valid bash that stele cannot parse: it reads up to there.
-		{command: "a=\\\n(1); echo > b.go", want: nil},
 		{command: "a[ 1 ]=(1); echo > b.go", want: nil},
 		{command: "a[(1)]=x; echo > b.go", want: nil},
 		// (( is read as arithmetic, though bash falls back to nested subshells.
@@ -858,6 +857,153 @@ func TestTargetsArithLinear(t *testing.T) {
 		r := globRun(command, cwd)
 		if r.arith > 4*len(command) {
 			t.Errorf("%.20s… (%d bytes): arithmetic scanned %d bytes", command, len(command), r.arith)
+		}
+	}
+}
+
+// bash leaves a backslash-newline out before it reads the command, but in
+// single quotes, a comment or the body of a heredoc whose delimiter is quoted:
+// it may join a word, an operator, a variable's name or a heredoc's lines
+// (#197). The results are bash 5.2's.
+func TestTargetsLineContinuation(t *testing.T) {
+	R, T := Redirect, Tee
+	tests := []struct {
+		os      string // "" for every system, else "unix"
+		command string
+		want    []Target
+		unknown int
+	}{
+		// #197's two commands.
+		{command: "X=a; \\\nX=b; echo > $X/f", want: []Target{at("b/f", R)}},
+		{command: "X=b\\\n; echo > $X/f", want: []Target{at("b/f", R)}},
+
+		// In a word: an assignment, its name, a keyword, a command's name.
+		{command: "X=a\\\nb; echo > $X/f", want: []Target{at("ab/f", R)}},
+		{command: "echo > a\\\nb", want: []Target{at("ab", R)}},
+		{command: "X=a; X\\\n=b; echo > $X.f", want: []Target{at("b.f", R)}},
+		{command: "if true; then echo > a; f\\\ni; echo > b", want: []Target{at("a", R), at("b", R)}},
+		{command: "t\\\nee f", want: []Target{at("f", T)}},
+		{command: "f\\\n() { echo > in; }; f", want: []Target{at("in", R)}},
+		{command: "a=\\\n(1); echo > b.go", want: []Target{at("b.go", R)}},
+		{command: "echo \\\n> f", want: []Target{at("f", R)}},
+
+		// In double quotes too; not in single quotes, where it stays.
+		{command: "echo > \"a\\\nb\"", want: []Target{at("ab", R)}},
+		{os: "unix", command: "echo > 'a\\\nb'", want: []Target{at("a\\\nb", R)}},
+
+		// In an operator.
+		{command: "cat <\\\n<EOF\n> x\nEOF\necho > g", want: []Target{at("g", R)}},
+		{command: "echo >\\\n| f", want: []Target{at("f", R)}},
+		{command: "echo >\\\n> f", want: []Target{at("f", R)}},
+		{command: "echo 2\\\n> f", want: []Target{at("f", R)}},
+		{command: "true &\\\n& echo > f", want: []Target{at("f", R)}},
+		{command: "cat <\\\n(echo > p)", want: []Target{at("p", R)}},
+		{command: "time -\\\np tee f", want: []Target{at("f", T)}},
+		{command: "echo ok >\\\n& f", want: []Target{at("f", R)}},
+		{command: "echo > f |\\\n& cat", want: []Target{at("f", R)}},
+		{command: "case x in x) echo > a;\\\n; *) echo > b;; esac", want: []Target{at("a", R), at("b", R)}},
+		{command: "cat <<\\\nEOF\n$(echo > z)\nEOF", want: []Target{at("z", R)}},
+		{command: "cat <<$\\\nX\n$(echo > a)\n$X", want: []Target{at("a", R)}},
+		{command: "X=Y; cat <<$X\n$(echo > a)\nY\n$X\necho > b", want: []Target{at("a", R), at("b", R)}},
+
+		// In a variable's name, or between $ and it.
+		{command: "X=q; echo > $\\\nX", want: []Target{at("q", R)}},
+		{command: "X=q; Y=r; XY=s; echo > $X\\\nY", want: []Target{at("s", R)}},
+		{command: "X=q; echo > ${X\\\n}", want: []Target{at("q", R)}},
+		{command: "X=q; echo > $\\\n{X}", want: []Target{at("q", R)}},
+		{command: "X=q; echo > \"$\\\nX\"", want: []Target{at("q", R)}},
+		{command: "echo > $\\\n(echo > in)", want: []Target{at("in", R)}, unknown: 1},
+
+		// In arithmetic, which may assign.
+		{command: "X=a; ((X\\\n=1)); echo > $X", unknown: 1},
+		{command: "X=a; let X\\\n=1; echo > $X", unknown: 1},
+		{command: "X=a; : $[X\\\n=1]; echo > $X", unknown: 1},
+		{command: "X=a; : $((X\\\n=1)); echo > $X", unknown: 1},
+		{command: "X=a; (\\\n(X=1)); echo > $X", unknown: 1},
+		{command: "X=a; : $(\\\n(X=1)); echo > $X", unknown: 1},
+		{command: "X=a; : $((X=1)\\\n); echo > $X.g", unknown: 1},
+		{command: "X=a; : ${X\\\n:=b}; echo > $X", unknown: 1},
+		// bash reads the )) of ((…)) with no continuation between: this one
+		// does not close, and nothing runs.
+		{command: "((1)\\\n); echo > f", want: nil},
+
+		// In substitutions.
+		{command: "echo $(echo > a\\\nb)", want: []Target{at("ab", R)}},
+		{command: "echo `echo > a\\\nb`", want: []Target{at("ab", R)}},
+		// bash leaves a backtick body's continuations out before it reads
+		// the body: even from its quotes, comments and heredocs.
+		{command: "echo `echo > 'a\\\nb'`", want: []Target{at("ab", R)}},
+		{command: "echo `echo > $'a\\\nb'`", want: []Target{at("ab", R)}},
+		{command: "echo `echo > a; # \\\necho > b`", want: []Target{at("a", R)}},
+		{command: "echo `cat <<'X'\nx\\\nX\necho > a\nX\n`", want: nil},
+		{command: "echo `echo > a\\\\\nb`", want: []Target{at("ab", R)}},
+		{command: "echo `echo > a\\\\\\\nb`", want: []Target{at("ab", R)}},
+		{command: "echo \"`echo > a\\\\\\\nb`\"", want: []Target{at("ab", R)}},
+		{command: "cat <<EOF\n`echo > a\\\\\\\nb`\nEOF", want: []Target{at("ab", R)}},
+		{os: "unix", command: "echo `echo > a\\\\\\\\\\\nb`", want: []Target{at("a\\b", R)}},
+
+		// A heredoc whose delimiter is unquoted joins its lines; a quoted
+		// one's does not.
+		{command: "cat <<E\\\nOF\n$(echo > z)\nEOF", want: []Target{at("z", R)}},
+		{command: "cat <<EOF\nEO\\\nF\necho > h\nEOF", want: []Target{at("h", R)}},
+		{command: "cat <<EOF\nx\\\\\nEOF\necho > h", want: []Target{at("h", R)}},
+		{command: "cat <<EOF\nx\\\nEOF\necho > h\nEOF\necho > i", want: []Target{at("i", R)}},
+		{command: "cat <<EOF\n$\\\n(echo > s)\nEOF", want: []Target{at("s", R)}},
+		{command: "cat <<'EOF'\nx\\\nEOF\necho > h", want: []Target{at("h", R)}},
+		{command: "cat <<-EOF\n\tEO\\\n\tF\n\techo > h\nEOF", want: nil},
+
+		// A comment ends at its newline.
+		{command: "echo # c \\\necho > g", want: []Target{at("g", R)}},
+
+		// A backslash before CR LF escapes the CR in Linux's bash, and
+		// continues the line in Git Bash's, which may change any word after
+		// it: the whole command is unknown.
+		{command: "X=b\\\r\necho > $X.f", unknown: 1},
+		{command: "echo > f\\\r\ng", unknown: 1},
+		{command: "echo > \"f\\\r\ng\"", unknown: 1},
+		{command: "echo > a; X=a; \\\r\nX=b; echo > $X.f", unknown: 1},
+		{command: "X=a; X\\\r\n=b; echo > $X", unknown: 1},
+		{command: "cat <<E\\\r\nOF\nx\nEOF\necho > a", unknown: 1},
+		{command: "cat <<EOF\nEO\\\r\nF\necho > a\nEOF", unknown: 1},
+		// A nested script may only hold one once its quotes are removed.
+		{command: "echo > a; bash -c \"echo > b\\\\\"'\r\nc'", want: []Target{at("a", R)}, unknown: 1},
+		{command: "echo > a; eval \"echo > b\\\\\"'\r\nc'", want: []Target{at("a", R)}, unknown: 1},
+	}
+	for _, tt := range tests {
+		if tt.os == "unix" && runtime.GOOS == "windows" {
+			continue
+		}
+		got, unknown := Targets(tt.command, cwd)
+		if diff := cmp.Diff(tt.want, got); diff != "" {
+			t.Errorf("Targets(%q) (-want +got):\n%s", tt.command, diff)
+		}
+		if unknown != tt.unknown {
+			t.Errorf("Targets(%q): unknown = %d, want %d", tt.command, unknown, tt.unknown)
+		}
+	}
+}
+
+// Looking past line continuations for an operator steps over each a few
+// times, not once for every operator tried after it. The bytes stepped over
+// are counted, not timed.
+func TestTargetsContinuationLinear(t *testing.T) {
+	run := strings.Repeat("\\\n", 50<<10)
+	for _, command := range []string{
+		"echo >" + run + "> f",
+		"echo <" + run + "< f",
+		"echo &" + run + "& x",
+		"echo ;" + run + "; x",
+		strings.Repeat(">\\\n", 50<<10),
+		strings.Repeat("&\\\n", 50<<10),
+		"echo $" + run + "X",
+		"echo $X" + strings.Repeat("\\\nX", 50<<10),
+		"echo $((" + strings.Repeat(")\\\n", 50<<10) + "))",
+		"echo $((" + strings.Repeat("(\\\n", 50<<10) + "))",
+		"cat <<EOF\n" + strings.Repeat("$\\\n", 50<<10) + "\nEOF",
+	} {
+		r := globRun(command, cwd)
+		if r.conts > 4*len(command) {
+			t.Errorf("%.20q… (%d bytes): stepped over %d bytes of continuations", command, len(command), r.conts)
 		}
 	}
 }

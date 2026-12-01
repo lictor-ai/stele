@@ -71,7 +71,7 @@ var (
 // resolve: a variable it does not know, a substitution, a path with no
 // directory to resolve it against.
 func Targets(command, cwd string) (ts []Target, unknown int) {
-	if len(command) > maxCommand {
+	if len(command) > maxCommand || crlfContinued(command) {
 		return nil, 1
 	}
 	r := &results{seen: map[string]int{}}
@@ -92,6 +92,7 @@ type results struct {
 	grown   int // bytes variables expanded to; maxExpand+1 once spent
 	arith   int // bytes arithmetic was scanned for assignments, a cost tests bound
 	frames  int // bodies opened and closed, and their assignments forgotten: a cost tests bound
+	conts   int // bytes of line continuations looked past, a cost tests bound
 	// seq numbers the assignments made; setAt maps a variable to the
 	// number of the last one to it (#198).
 	seq   int

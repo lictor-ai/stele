@@ -412,7 +412,7 @@ func (p *parser) list(term string) {
 				p.dir, p.dirOK = dir, ok // a subshell's cd stays in it
 			case "((":
 				p.funcNext = false
-				p.skipArith()
+				p.skipArith(false)
 				if c.assigns == 0 && len(c.words) == 1 && forHead(c.words) {
 					// for ((…)): what follows is its body.
 					p.finish(&c, prevPipe)
@@ -454,7 +454,14 @@ var declarations = map[string]bool{
 // assignment can. Anywhere else bash calls it a syntax error.
 func (p *parser) arrayStart(c *command) bool {
 	last := len(c.words) - 1
-	if last < 0 || p.src[p.i-2] != '=' {
+	if last < 0 {
+		return false
+	}
+	j := p.i - 2 // the byte before the (, line continuations left out
+	for j > 0 && p.src[j-1] == '\\' && p.src[j] == '\n' {
+		j -= 2
+	}
+	if j < 0 || p.src[j] != '=' {
 		return false
 	}
 	if end, _ := assignEnd(c.words[last].raw); end == 0 || end != len(c.words[last].raw)-1 {
@@ -487,8 +494,15 @@ func (p *parser) array() {
 func (p *parser) skipTimeOptions() {
 	for _, opt := range []string{"-p", "--"} {
 		p.skipBlanks()
-		end := p.i + len(opt)
-		if p.has(opt) && (end == len(p.src) || strings.IndexByte(" \t\r\n;&|()<>", p.src[end]) >= 0) {
+		a := p.ahead(2)
+		if !a.has(opt) {
+			continue
+		}
+		end := a.end[1]
+		for strings.HasPrefix(p.src[end:], "\\\n") {
+			end += 2
+		}
+		if end == len(p.src) || strings.IndexByte(" \t\r\n;&|()<>", p.src[end]) >= 0 {
 			p.i = end
 		}
 	}
@@ -506,17 +520,29 @@ func (p *parser) skipWords(end string) {
 }
 
 // skipArith skips an arithmetic command after its "((", up to "))". The
-// variables it assigns are unknown from then on.
-func (p *parser) skipArith() {
+// variables it assigns are unknown from then on. bash reads $((…)) whole
+// first, leaving its line continuations out, so one may split its )); in
+// ((…)) it looks for the second ) at once, and one does not.
+func (p *parser) skipArith(dollar bool) {
 	depth, start := 0, p.i
 	for p.i < len(p.src) {
 		switch p.src[p.i] {
 		case '(':
 			depth++
 		case ')':
-			if depth == 0 && p.i+1 < len(p.src) && p.src[p.i+1] == ')' {
-				p.arith(p.src[start:p.i])
-				p.i += 2
+			end := -1
+			switch {
+			case depth != 0:
+			case dollar:
+				if a := p.ahead(2); a.has("))") {
+					end = a.end[1]
+				}
+			case p.has("))"):
+				end = p.i + 2
+			}
+			if end >= 0 {
+				p.arith(joinLines(p.src[start:p.i]))
+				p.i = end
 				return
 			}
 			depth--
@@ -547,7 +573,7 @@ func (p *parser) next() token {
 		case ';':
 			return p.op(";;&", ";;", ";&", ";")
 		case '&':
-			if p.has("&>") {
+			if p.ahead(2).has("&>") {
 				return p.redirect("")
 			}
 			return p.op("&&", "&")
@@ -558,19 +584,18 @@ func (p *parser) next() token {
 		case ')':
 			return p.op(")")
 		case '<', '>':
-			if p.i+1 < len(p.src) && p.src[p.i+1] == '(' {
-				p.i += 2
+			if a := p.ahead(2); a.has("<(") || a.has(">(") {
+				p.i = a.end[1]
 				p.sub()
 				return token{kind: tWord, w: word{dynamic: true, procsub: true}}
 			}
 			return p.redirect("")
 		}
-		start := p.i
 		w := p.readWord()
 		if p.err {
 			return token{kind: tEOF}
 		}
-		if digits(p.src[start:p.i]) && p.i < len(p.src) && (p.src[p.i] == '<' || p.src[p.i] == '>') {
+		if digits(w.raw) && p.i < len(p.src) && (p.src[p.i] == '<' || p.src[p.i] == '>') {
 			return p.redirect(w.text)
 		}
 		return token{kind: tWord, w: w}
@@ -593,11 +618,40 @@ func (p *parser) skipBlanks() {
 
 func (p *parser) has(s string) bool { return strings.HasPrefix(p.src[p.i:], s) }
 
+// lookahead is the next bytes of the input with the line continuations
+// between them left out, as bash leaves them out before it reads an operator
+// (#197): >\<newline>> is >>. end[k] is where byte k ends in the input.
+type lookahead struct {
+	b   [3]byte
+	end [3]int
+	n   int
+}
+
+// ahead reads up to n bytes, at most 3, from p.i.
+func (p *parser) ahead(n int) (a lookahead) {
+	for j := p.i; a.n < n && j < len(p.src); {
+		if a.n > 0 && strings.HasPrefix(p.src[j:], "\\\n") {
+			j += 2
+			p.res.conts += 2
+			continue
+		}
+		a.b[a.n] = p.src[j]
+		j++
+		a.end[a.n] = j
+		a.n++
+	}
+	return a
+}
+
+// has reports whether the bytes read start with s.
+func (a lookahead) has(s string) bool { return len(s) <= a.n && string(a.b[:len(s)]) == s }
+
 // op returns the first of ops that the input starts with.
 func (p *parser) op(ops ...string) token {
+	a := p.ahead(3)
 	for _, o := range ops {
-		if p.has(o) {
-			p.i += len(o)
+		if a.has(o) {
+			p.i = a.end[len(o)-1]
 			return token{kind: tOp, op: o}
 		}
 	}
@@ -607,10 +661,11 @@ func (p *parser) op(ops ...string) token {
 // redirect reads a redirection operator and its word, after an fd if any.
 func (p *parser) redirect(fd string) token {
 	t := token{kind: tRedir, fd: fd}
+	a := p.ahead(3)
 	for _, o := range []string{"&>>", "&>", ">>", ">|", ">&", "<<<", "<<-", "<<", "<>", "<&", ">", "<"} {
-		if p.has(o) {
+		if a.has(o) {
 			t.op = o
-			p.i += len(o)
+			p.i = a.end[len(o)-1]
 			break
 		}
 	}
@@ -620,8 +675,13 @@ func (p *parser) redirect(fd string) token {
 	}
 	t.w, t.hasWord = p.readWord(), true
 	if t.op == "<<" || t.op == "<<-" {
-		quoted := t.w.raw != t.w.text || strings.ContainsAny(t.w.raw, `'"\`)
-		p.heredocs = append(p.heredocs, heredoc{delim: t.w.text, strip: t.op == "<<-", expand: !quoted,
+		// The delimiter is not expanded: <<$X ends at a line $X, and is
+		// unquoted.
+		delim, quoted := t.w.raw, strings.ContainsAny(t.w.raw, `'"\`)
+		if quoted {
+			delim = t.w.text
+		}
+		p.heredocs = append(p.heredocs, heredoc{delim: delim, strip: t.op == "<<-", expand: !quoted,
 			pre: p.post.on, dir: p.dir, dirOK: p.dirOK, since: p.since})
 	}
 	return t
@@ -629,7 +689,8 @@ func (p *parser) redirect(fd string) token {
 
 // readHeredocs reads the bodies of the heredocs pending at a newline. A body
 // is text, not commands; but when its delimiter is unquoted, its $(…) and
-// backticks run, so they are read for targets.
+// backticks run, so they are read for targets, and a backslash-newline
+// joins two lines into one, which may be the delimiter.
 func (p *parser) readHeredocs() {
 	pending := p.heredocs
 	p.heredocs = nil
@@ -647,8 +708,12 @@ func (p *parser) readHeredocs() {
 			p.dir, p.dirOK, p.since = dir, ok, since
 		}
 		for p.i < len(p.src) && !p.err {
-			end := lineEnd(p.src, p.i)
-			line := strings.TrimSuffix(p.src[p.i:end], "\r")
+			end := bodyLineEnd(p.src, p.i, h.expand)
+			line := p.src[p.i:end]
+			if h.expand {
+				line = joinLines(line)
+			}
+			line = strings.TrimSuffix(line, "\r")
 			if h.strip {
 				line = strings.TrimLeft(line, "\t")
 			}
@@ -660,7 +725,7 @@ func (p *parser) readHeredocs() {
 				p.substitutions(end)
 				// A substitution may have run past this line: go on from
 				// the end of the line it stopped in.
-				end = lineEnd(p.src, max(p.i, end))
+				end = bodyLineEnd(p.src, max(p.i, end), true)
 			}
 			p.i = min(end+1, len(p.src))
 		}
@@ -678,18 +743,62 @@ func lineEnd(s string, i int) int {
 	return len(s)
 }
 
+// bodyLineEnd is lineEnd for a heredoc's body. When joined, a
+// backslash-newline continues the line, though not the newline after an
+// escaped backslash.
+func bodyLineEnd(s string, i int, joined bool) int {
+	if !joined {
+		return lineEnd(s, i)
+	}
+	for ; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			i++
+		case '\n':
+			return i
+		}
+	}
+	return len(s)
+}
+
+// joinLines leaves out the line continuations in s, as bash does: each
+// backslash-newline, but not the newline after an escaped backslash.
+func joinLines(s string) string {
+	if !strings.Contains(s, "\\\n") {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			if s[i+1] != '\n' {
+				b.WriteString(s[i : i+2])
+			}
+			i++
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
 // substitutions reads the $(…) and backticks of a heredoc line, up to end.
 func (p *parser) substitutions(end int) {
 	for p.i < end && !p.err {
 		switch {
 		case p.src[p.i] == '\\':
 			p.i += 2
-		case p.has("$(("):
-			p.i += 3
-			p.skipArith()
-		case p.has("$("):
-			p.i += 2
-			p.sub()
+		case p.src[p.i] == '$':
+			switch a := p.ahead(3); {
+			case a.has("$(("):
+				p.i = a.end[2]
+				p.skipArith(true)
+			case a.has("$("):
+				p.i = a.end[1]
+				p.sub()
+			default:
+				p.i++
+			}
 		case p.src[p.i] == '`':
 			var w word
 			p.backtick(&w)
@@ -704,6 +813,16 @@ func (p *parser) readWord() word {
 	var w word
 	var b strings.Builder
 	start := p.i
+	// raw is the word as written, but for the line continuations it drops:
+	// bash never sees them, so X\<newline>=1 is an assignment and f\<newline>i
+	// a keyword. from is where the bytes not yet copied to it start.
+	var raw strings.Builder
+	from, dropped := start, false
+	drop := func() {
+		raw.WriteString(p.src[from:p.i])
+		p.i += 2
+		from, dropped = p.i, true
+	}
 	for p.i < len(p.src) && !p.err {
 		c := p.src[p.i]
 		if strings.IndexByte(" \t\r\n;&|()<>", c) >= 0 {
@@ -715,7 +834,7 @@ func (p *parser) readWord() word {
 			case p.i+1 >= len(p.src):
 				p.i++
 			case p.src[p.i+1] == '\n':
-				p.i += 2
+				drop()
 			default:
 				b.WriteByte(p.src[p.i+1])
 				p.i += 2
@@ -730,9 +849,9 @@ func (p *parser) readWord() word {
 			p.i += end + 2
 		case '"':
 			p.i++
-			p.doubleQuoted(&b, &w)
+			p.doubleQuoted(&b, &w, drop)
 		case '$':
-			p.dollar(&b, &w, false)
+			p.dollar(&b, &w, false, drop)
 		case '`':
 			p.backtick(&w)
 		case '*', '?', '[':
@@ -745,6 +864,10 @@ func (p *parser) readWord() word {
 		}
 	}
 	w.raw, w.text = p.src[start:p.i], b.String()
+	if dropped {
+		raw.WriteString(p.src[from:p.i])
+		w.raw = raw.String()
+	}
 	if end, partial := assignEnd(w.raw); end > 0 {
 		w.assign, w.partial = w.raw[:nameLen(w.raw)], partial
 		if !partial {
@@ -762,8 +885,15 @@ func (p *parser) readWord() word {
 	return w
 }
 
-// doubleQuoted reads the inside of "…", after the opening quote.
-func (p *parser) doubleQuoted(b *strings.Builder, w *word) {
+// crlfContinued reports whether script holds a backslash before CR LF. Linux's
+// bash reads it as an escaped CR; Git Bash's drops a CR before LF, so there
+// it continues the line, and may change any word after it: the script is
+// not read, and counts as unknown.
+func crlfContinued(script string) bool { return strings.Contains(script, "\\\r\n") }
+
+// doubleQuoted reads the inside of "…", after the opening quote. drop drops
+// the line continuation at p.i.
+func (p *parser) doubleQuoted(b *strings.Builder, w *word, drop func()) {
 	for p.i < len(p.src) && !p.err {
 		c := p.src[p.i]
 		switch c {
@@ -771,17 +901,19 @@ func (p *parser) doubleQuoted(b *strings.Builder, w *word) {
 			p.i++
 			return
 		case '\\':
-			if p.i+1 < len(p.src) && strings.IndexByte("$`\"\\\n", p.src[p.i+1]) >= 0 {
-				if p.src[p.i+1] != '\n' {
-					b.WriteByte(p.src[p.i+1])
-				}
+			if p.i+1 < len(p.src) && p.src[p.i+1] == '\n' {
+				drop()
+				continue
+			}
+			if p.i+1 < len(p.src) && strings.IndexByte("$`\"\\", p.src[p.i+1]) >= 0 {
+				b.WriteByte(p.src[p.i+1])
 				p.i += 2
 				continue
 			}
 			b.WriteByte(c)
 			p.i++
 		case '$':
-			p.dollar(b, w, true)
+			p.dollar(b, w, true, drop)
 		case '`':
 			p.backtick(w)
 		default:
@@ -792,22 +924,26 @@ func (p *parser) doubleQuoted(b *strings.Builder, w *word) {
 	p.err = true // no closing quote
 }
 
-// dollar reads an expansion at $.
-func (p *parser) dollar(b *strings.Builder, w *word, quoted bool) {
+// dollar reads an expansion at $. drop drops the line continuation at p.i.
+func (p *parser) dollar(b *strings.Builder, w *word, quoted bool, drop func()) {
 	p.i++
+	for p.has("\\\n") { // $\<newline>X is $X
+		drop()
+	}
 	if p.i >= len(p.src) {
 		b.WriteByte('$')
 		return
 	}
 	c := p.src[p.i]
 	switch {
-	case p.has("(("):
-		p.i += 2
-		p.skipArith()
-		w.dynamic = true
 	case c == '(':
-		p.i++
-		p.sub()
+		if a := p.ahead(2); a.has("((") {
+			p.i = a.end[1]
+			p.skipArith(true)
+		} else {
+			p.i++
+			p.sub()
+		}
 		w.dynamic = true
 	case c == '[': // $[ … ], old arithmetic
 		depth, start := 0, p.i
@@ -826,7 +962,7 @@ func (p *parser) dollar(b *strings.Builder, w *word, quoted bool) {
 		if depth != 0 {
 			p.err = true
 		}
-		p.arith(p.src[start:p.i])
+		p.arith(joinLines(p.src[start:p.i]))
 		w.dynamic = true
 	case c == '{':
 		end := strings.IndexByte(p.src[p.i:], '}')
@@ -836,12 +972,16 @@ func (p *parser) dollar(b *strings.Builder, w *word, quoted bool) {
 		}
 		name := p.src[p.i+1 : p.i+end]
 		p.i += end + 1
+		// bash leaves out the line continuations here, but in single
+		// quotes: with both, which name it assigns is not known.
+		unsure := strings.Contains(name, "\\\n") && strings.IndexByte(name, '\'') >= 0
+		name = joinLines(name)
 		if n := nameLen(name); n == len(name) && name != "" {
 			p.expand(b, w, name)
 		} else {
 			// ${X=v} and ${X:=v} assign X; ${a[i++]} and ${s:i=1} are
 			// arithmetic.
-			if n > 0 && (strings.HasPrefix(name[n:], "=") || strings.HasPrefix(name[n:], ":=")) {
+			if n > 0 && (unsure || strings.HasPrefix(name[n:], "=") || strings.HasPrefix(name[n:], ":=")) {
 				p.forget(name[:n])
 			}
 			p.arith(name[n:])
@@ -850,15 +990,45 @@ func (p *parser) dollar(b *strings.Builder, w *word, quoted bool) {
 	case c == '\'' && !quoted:
 		p.ansiC(b)
 	case nameStart(c):
-		n := nameLen(p.src[p.i:])
-		p.expand(b, w, p.src[p.i:p.i+n])
-		p.i += n
+		p.expand(b, w, p.readName())
 	case strings.IndexByte("0123456789@*#?$!-", c) >= 0:
 		p.i++
 		w.dynamic = true
 	default:
 		b.WriteByte('$')
 	}
+}
+
+// readName reads the variable name at p.i, which line continuations may
+// split: $X\<newline>Y is $XY.
+func (p *parser) readName() string {
+	n := nameLen(p.src[p.i:])
+	name := p.src[p.i : p.i+n]
+	p.i += n
+	var b strings.Builder
+	for {
+		j := p.i
+		for strings.HasPrefix(p.src[j:], "\\\n") {
+			j += 2
+		}
+		k := j
+		for k < len(p.src) && (nameStart(p.src[k]) || '0' <= p.src[k] && p.src[k] <= '9') {
+			k++
+		}
+		if j == p.i || k == j {
+			break // the continuations, if any, are the word's to drop
+		}
+		p.res.conts += j - p.i
+		if b.Len() == 0 {
+			b.WriteString(name)
+		}
+		b.WriteString(p.src[j:k])
+		p.i = k
+	}
+	if b.Len() > 0 {
+		return b.String()
+	}
+	return name
 }
 
 // expand writes the value of variable name, from an assignment earlier in
@@ -946,7 +1116,9 @@ func (p *parser) sub() {
 	p.dir, p.dirOK = dir, ok
 }
 
-// backtick reads `…`: its inside is a command of its own.
+// backtick reads `…`: its inside is a command of its own. bash leaves its
+// line continuations out before it reads that command, so they are gone even
+// from its quotes, comments and heredocs (#197).
 func (p *parser) backtick(w *word) {
 	var inner strings.Builder
 	for j := p.i + 1; j < len(p.src); j++ {
@@ -954,7 +1126,7 @@ func (p *parser) backtick(w *word) {
 		case c == '\\' && j+1 < len(p.src):
 			if n := p.src[j+1]; n == '`' || n == '\\' || n == '$' {
 				inner.WriteByte(n)
-			} else {
+			} else if n != '\n' {
 				inner.WriteByte(c)
 				inner.WriteByte(n)
 			}
@@ -1154,6 +1326,9 @@ func readBash(res *results, script, dir string, dirOK bool, depth int, dyn, fold
 	if !res.reread(len(script)) {
 		return false
 	}
+	if crlfContinued(script) {
+		return false
+	}
 	q := &parser{src: script, res: res, vars: map[string]string{}, dyn: dyn, fold: fold, dir: dir, dirOK: dirOK, depth: depth}
 	// A shell of its own: what it assigns is not this one's (#198).
 	setAt := res.setAt
@@ -1200,6 +1375,13 @@ func (p *parser) eval(args []word, inPipe bool) {
 			b.WriteByte(' ')
 		}
 		b.WriteString(a.text)
+	}
+	if crlfContinued(b.String()) {
+		p.res.unknown++
+		if !inPipe {
+			p.forgetAll() // it may set any variable
+		}
+		return
 	}
 	q := &parser{src: b.String(), res: p.res, vars: p.vars, dyn: p.dyn, fold: p.fold, dir: p.dir, dirOK: p.dirOK, depth: p.depth, since: p.since}
 	if !inPipe {
