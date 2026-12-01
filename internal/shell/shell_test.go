@@ -763,6 +763,15 @@ func TestTargetsGroupRedirect(t *testing.T) {
 		// A heredoc's substitutions too.
 		{command: "X=a; { X=b; } <<EOF\n$(echo > $X/x)\nEOF\necho > $X/f", want: []Target{at("b/f", R)}, unknown: 1},
 		{command: "{ cd b; } <<EOF\n$(echo > x)\nEOF\necho > f", want: []Target{at("x", R), at("b/f", R)}},
+		// A heredoc of a command in the group is read after its body.
+		{command: "{ cd b; cat <<E; }\n$(echo > x)\nE", want: []Target{at("b/x", R)}},
+		{command: "{ cd b; cat <<E; } > log\n$(echo > x)\nE", want: []Target{at("log", R), at("b/x", R)}},
+		{command: "X=a; { X=b; cat <<E; }\n$(echo > $X/x)\nE", want: []Target{at("b/x", R)}},
+		{command: "{ cd b; cat <<E; } <<F\n$(echo > x)\nE\n$(echo > y)\nF", want: []Target{at("b/x", R), at("y", R)}},
+		{command: "{ cd b; } <<F; cat <<E\n$(echo > y)\nF\n$(echo > x)\nE", want: []Target{at("y", R), at("b/x", R)}},
+		{command: "{ { cd b; cat <<E; } > log; }\n$(echo > x)\nE", want: []Target{at("log", R), at("b/x", R)}},
+		// A nested shell's assignments are its own.
+		{command: "X=a; { bash -c 'X=b'; } > $X/log", want: []Target{at("a/log", R)}},
 		// A function's body: its assignments and cd are its own.
 		{command: "X=a; f() { X=b; } > $X/log", unknown: 1},
 		{command: "f() { cd b; } > log; echo > f", want: []Target{at("log", R), at("f", R)}},
@@ -819,6 +828,7 @@ func TestTargetsFramesLinear(t *testing.T) {
 		strings.Repeat("{ X=b; cd /a; ", n) + strings.Repeat("} > $X/f 2> g; ", n),
 		strings.Repeat("{ X=b; } > $X/f; ", n),
 		strings.Repeat("{ ", n) + "X=b; " + strings.Repeat("} > $X/f; ", n),
+		strings.Repeat("{ cat <<E; } <<F\nE\nF\n", n),
 	} {
 		r := globRun(command, cwd)
 		if r.frames > len(command) {

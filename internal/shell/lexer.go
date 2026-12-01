@@ -57,6 +57,28 @@ type parser struct {
 	// since then, its number in results.setAt since or more, is unknown in
 	// them. 0 is none.
 	since int
+	// post is on while those redirections are read: p.dir and p.since are
+	// then the group's start, and post holds what they are after it, put
+	// back at the first token that is not a redirection. Each list has its
+	// own: it is saved as one starts and put back as it ends.
+	post postState
+}
+
+// postState is the state after a { … } group whose redirections are read.
+type postState struct {
+	on    bool
+	dir   string
+	dirOK bool
+	since int
+}
+
+// unpost ends the reading of a group's redirections: the state is the one
+// after the group again.
+func (p *parser) unpost() {
+	if p.post.on {
+		p.dir, p.dirOK, p.since = p.post.dir, p.post.dirOK, p.post.since
+		p.post.on = false
+	}
 }
 
 // The kinds of frame.
@@ -111,6 +133,12 @@ type heredoc struct {
 	delim  string
 	strip  bool // <<-: leading tabs are not part of a line
 	expand bool // the delimiter is unquoted: the body's substitutions run
+	// pre: a { … } group's own, whose body is read in the state from before
+	// the group, kept here (#198).
+	pre   bool
+	dir   string
+	dirOK bool
+	since int
 }
 
 // word is one shell word, quotes removed and what can be expanded expanded.
@@ -190,23 +218,12 @@ func (p *parser) list(term string) {
 	var cases []int // the case … esac open in this list, innermost last
 	// cont: the last token was |, |&, && or ||, which a newline doesn't end.
 	prevPipe, fnName, cont := false, false, false
-	// post is on while the redirections of the { … } group just closed are
-	// read: bash opens them before the group runs, so p.dir and p.since are
-	// set to the group's start, and post holds what they are after it, put
-	// back at the first token that is not a redirection (#198).
-	var post struct {
-		on    bool
-		dir   string
-		dirOK bool
-		since int
-	}
-	unpost := func() {
-		if post.on {
-			p.dir, p.dirOK, p.since = post.dir, post.dirOK, post.since
-			post.on = false
-		}
-	}
-	defer unpost()
+	saved := p.post
+	p.post.on = false
+	defer func() {
+		p.unpost()
+		p.post = saved
+	}()
 	for !p.err {
 		t := p.next()
 		if p.err {
@@ -218,7 +235,7 @@ func (p *parser) list(term string) {
 		}
 		cont = t.kind == tOp && (t.op == "|" || t.op == "|&" || t.op == "&&" || t.op == "||")
 		if t.kind != tRedir {
-			unpost()
+			p.unpost()
 			p.groupEnd(t)
 		}
 		switch t.kind {
@@ -297,7 +314,7 @@ func (p *parser) list(term string) {
 						if !g.piped { // else undone as it closed
 							p.ended = &g
 						}
-						post.on, post.dir, post.dirOK, post.since = true, p.dir, p.dirOK, p.since
+						p.post = postState{true, p.dir, p.dirOK, p.since}
 						p.dir, p.dirOK = g.dir, g.dirOK
 						if p.since == 0 || g.seq < p.since {
 							p.since = g.seq
@@ -339,7 +356,7 @@ func (p *parser) list(term string) {
 			p.funcNext = false
 			c.add(t.w)
 		case tRedir:
-			if post.on {
+			if p.post.on {
 				p.redirTarget(t) // now, from the directory the group began in
 				continue
 			}
@@ -604,7 +621,8 @@ func (p *parser) redirect(fd string) token {
 	t.w, t.hasWord = p.readWord(), true
 	if t.op == "<<" || t.op == "<<-" {
 		quoted := t.w.raw != t.w.text || strings.ContainsAny(t.w.raw, `'"\`)
-		p.heredocs = append(p.heredocs, heredoc{delim: t.w.text, strip: t.op == "<<-", expand: !quoted})
+		p.heredocs = append(p.heredocs, heredoc{delim: t.w.text, strip: t.op == "<<-", expand: !quoted,
+			pre: p.post.on, dir: p.dir, dirOK: p.dirOK, since: p.since})
 	}
 	return t
 }
@@ -615,7 +633,19 @@ func (p *parser) redirect(fd string) token {
 func (p *parser) readHeredocs() {
 	pending := p.heredocs
 	p.heredocs = nil
+	dir, ok, since := p.dir, p.dirOK, p.since
+	defer func() { p.dir, p.dirOK, p.since = dir, ok, since }()
 	for _, h := range pending {
+		// A heredoc of a group's own is read in the state from before the
+		// group; one of a command in it, after it (#198).
+		switch {
+		case h.pre:
+			p.dir, p.dirOK, p.since = h.dir, h.dirOK, h.since
+		case p.post.on:
+			p.dir, p.dirOK, p.since = p.post.dir, p.post.dirOK, p.post.since
+		default:
+			p.dir, p.dirOK, p.since = dir, ok, since
+		}
 		for p.i < len(p.src) && !p.err {
 			end := lineEnd(p.src, p.i)
 			line := strings.TrimSuffix(p.src[p.i:end], "\r")
@@ -1125,7 +1155,11 @@ func readBash(res *results, script, dir string, dirOK bool, depth int, dyn, fold
 		return false
 	}
 	q := &parser{src: script, res: res, vars: map[string]string{}, dyn: dyn, fold: fold, dir: dir, dirOK: dirOK, depth: depth}
+	// A shell of its own: what it assigns is not this one's (#198).
+	setAt := res.setAt
+	res.setAt = nil
 	q.list("")
+	res.setAt = setAt
 	return !q.err
 }
 
