@@ -708,6 +708,100 @@ func TestTargetsVarsSetConditionally(t *testing.T) {
 	}
 }
 
+// A { } group's redirections are opened before its body runs: they name the
+// directory it started in, and a variable its body sets is unknown in them,
+// never the value set (#198). The if, loop, case and subshell forms behave so
+// too.
+func TestTargetsGroupRedirect(t *testing.T) {
+	env(t, map[string]string{"HOME": filepath.Join(cwd, "home")})
+	R := Redirect
+	tests := []struct {
+		command string
+		want    []Target
+		unknown int
+	}{
+		{command: "X=a; { X=b; } > $X/log", unknown: 1},
+		{command: "{ cd b; } > log; echo > f", want: []Target{at("log", R), at("b/f", R)}},
+		{command: "{ cd b; } > log\necho > f", want: []Target{at("log", R), at("b/f", R)}},
+		{command: "X=a; { Y=b; } > $X/log", want: []Target{at("a/log", R)}},
+		{command: "X=a; { cd b; } > $X/log", want: []Target{at("a/log", R)}},
+		{command: "{ cd b; } > $PWD/log", want: []Target{at("log", R)}},
+		{command: "{ PWD=b; } > $PWD/log", unknown: 1},
+		{command: "X=a; { X=b; } >> $X/log", unknown: 1},
+		{command: "X=a; { X=b; } 2> $X/log", unknown: 1},
+		{command: "X=a; { X=b; } &> $X/log", unknown: 1},
+		{command: "X=a; { X=b; } &>> $X/log", unknown: 1},
+		{command: "X=a; { X=b; } >| $X/log", unknown: 1},
+		{command: "X=a; { X=b; } < $X/in > log", want: []Target{at("log", R)}},
+		{command: "X=a; { X=b; cd c; } > $X/1 2> log; echo > f", want: []Target{at("log", R), at("c/f", R)}, unknown: 1},
+		{command: "{ cd b; } > x > y; echo > f", want: []Target{at("x", R), at("y", R), at("b/f", R)}},
+		{command: "X=a; { unset X; X=b; } > $X/log", unknown: 1},
+		{command: "X=a; { export X=b; } > $X/log", unknown: 1},
+		{command: "X=a; { eval 'X=b'; } > $X/log", unknown: 1},
+		{command: "X=a; { read X; } > $X/log", unknown: 1},
+		// What follows the redirections sees what the body did.
+		{command: "X=a; { X=b; } > log; echo > $X/f", want: []Target{at("log", R), at("b/f", R)}},
+		{command: "X=a; { X=b; } > $X/log && echo > $X/f", want: []Target{at("b/f", R)}, unknown: 1},
+		// In a pipeline.
+		{command: "X=a; { X=b; } > $X/log | cat", unknown: 1},
+		{command: "{ cd b; } > log | cat; echo > f", want: []Target{at("log", R), at("f", R)}},
+		{command: "X=a; c | { X=b; } > $X/log", unknown: 1},
+		{command: "X=a; c && { X=b; } > $X/log", unknown: 1},
+		// Nested groups.
+		{command: "X=a; { { X=b; } > $X/a; } > $X/b", unknown: 2},
+		{command: "{ { cd b; } > x; } > y; echo > f", want: []Target{at("x", R), at("y", R), at("b/f", R)}},
+		{command: "{ cd b; { cd c; } > x; } > y; echo > f", want: []Target{at("b/x", R), at("y", R), at("b/c/f", R)}},
+		{command: "X=a; { X=b; { Y=c; } > $X/x; } > $Y/y", want: []Target{at("b/x", R)}, unknown: 1},
+		{command: "X=a; { { X=b; }; } > $X/log", unknown: 1},
+		{command: "if c; then { cd b; } > log; fi", want: []Target{at("log", R)}},
+		// A substitution in a target runs before the body too.
+		{command: "{ cd b; } > \"$(echo > x)\"; echo > f", want: []Target{at("x", R), at("b/f", R)}, unknown: 1},
+		{command: "X=a; { X=b; } > \"$(echo > $X/x)\"", unknown: 2},
+		{command: "X=a; { X=b; } > \"`echo > $X/x`\"", unknown: 2},
+		{command: "{ cd b; } > \"$({ cd c; } > x; echo > y)\"; echo > f", want: []Target{at("x", R), at("c/y", R), at("b/f", R)}, unknown: 1},
+		{command: "X=a; { X=b; } > \"$({ :; } > x; echo > $X/y)\"", want: []Target{at("x", R)}, unknown: 2},
+		// A heredoc's substitutions too.
+		{command: "X=a; { X=b; } <<EOF\n$(echo > $X/x)\nEOF\necho > $X/f", want: []Target{at("b/f", R)}, unknown: 1},
+		{command: "{ cd b; } <<EOF\n$(echo > x)\nEOF\necho > f", want: []Target{at("x", R), at("b/f", R)}},
+		// A heredoc of a command in the group is read after its body.
+		{command: "{ cd b; cat <<E; }\n$(echo > x)\nE", want: []Target{at("b/x", R)}},
+		{command: "{ cd b; cat <<E; } > log\n$(echo > x)\nE", want: []Target{at("log", R), at("b/x", R)}},
+		{command: "X=a; { X=b; cat <<E; }\n$(echo > $X/x)\nE", want: []Target{at("b/x", R)}},
+		{command: "{ cd b; cat <<E; } <<F\n$(echo > x)\nE\n$(echo > y)\nF", want: []Target{at("b/x", R), at("y", R)}},
+		{command: "{ cd b; } <<F; cat <<E\n$(echo > y)\nF\n$(echo > x)\nE", want: []Target{at("y", R), at("b/x", R)}},
+		{command: "{ { cd b; cat <<E; } > log; }\n$(echo > x)\nE", want: []Target{at("log", R), at("b/x", R)}},
+		// A nested shell's assignments are its own.
+		{command: "X=a; { bash -c 'X=b'; } > $X/log", want: []Target{at("a/log", R)}},
+		// A function's body: its assignments and cd are its own.
+		{command: "X=a; f() { X=b; } > $X/log", unknown: 1},
+		{command: "f() { cd b; } > log; echo > f", want: []Target{at("log", R), at("f", R)}},
+		// if, loops, case and subshells.
+		{command: "X=a; if c; then X=b; fi > $X/log", unknown: 1},
+		{command: "if c; then cd b; fi > log", unknown: 1},
+		{command: "if cd b; then :; fi > log", unknown: 1},
+		{command: "X=a; while c; do X=b; done > $X/log", unknown: 1},
+		{command: "while c; do cd b; done > log", unknown: 1},
+		{command: "X=a; for X in b; do :; done > $X/log", unknown: 1},
+		{command: "X=a; for i in 1; do X=b; done > $X/log", unknown: 1},
+		{command: "for i in 1; do cd b; done > log", unknown: 1},
+		{command: "X=a; for i in 1; { X=b; } > $X/log", unknown: 1},
+		{command: "X=a; case $v in a) X=b;; esac > $X/log", unknown: 1},
+		{command: "case $v in a) cd b;; esac > log", unknown: 1},
+		{command: "X=a; ( X=b ) > $X/log", unknown: 1},
+		{command: "( cd b ) > log; echo > f", want: []Target{at("log", R), at("f", R)}},
+		{command: "X=a; if c; then Y=b; fi > $X/log", want: []Target{at("a/log", R)}},
+	}
+	for _, tt := range tests {
+		got, unknown := Targets(tt.command, cwd)
+		if diff := cmp.Diff(tt.want, got); diff != "" {
+			t.Errorf("Targets(%q) (-want +got):\n%s", tt.command, diff)
+		}
+		if unknown != tt.unknown {
+			t.Errorf("Targets(%q): unknown = %d, want %d", tt.command, unknown, tt.unknown)
+		}
+	}
+}
+
 // Bodies cost a few steps each, opened and closed, however they nest or fail
 // to close: no closing keyword walks the bodies open (#193). The steps are
 // counted, not timed.
@@ -731,6 +825,10 @@ func TestTargetsFramesLinear(t *testing.T) {
 		strings.Repeat("c |\n", n) + "X=b",
 		strings.Repeat("for ((;;)) do X=b; cd a; done; ", n),
 		strings.Repeat("c && cd a; if c; then cd b; else cd c; fi; ", n),
+		strings.Repeat("{ X=b; cd /a; ", n) + strings.Repeat("} > $X/f 2> g; ", n),
+		strings.Repeat("{ X=b; } > $X/f; ", n),
+		strings.Repeat("{ ", n) + "X=b; " + strings.Repeat("} > $X/f; ", n),
+		strings.Repeat("{ cat <<E; } <<F\nE\nF\n", n),
 	} {
 		r := globRun(command, cwd)
 		if r.frames > len(command) {
