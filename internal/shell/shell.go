@@ -92,6 +92,7 @@ type results struct {
 	grown   int // bytes variables expanded to; maxExpand+1 once spent
 	arith   int // bytes arithmetic was scanned for assignments, a cost tests bound
 	frames  int // bodies opened and closed, and their assignments forgotten: a cost tests bound
+	conts   int // bytes of line continuations looked past, a cost tests bound
 	// seq numbers the assignments made; setAt maps a variable to the
 	// number of the last one to it (#198).
 	seq   int
