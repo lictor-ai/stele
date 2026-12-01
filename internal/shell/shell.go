@@ -92,7 +92,11 @@ type results struct {
 	grown   int // bytes variables expanded to; maxExpand+1 once spent
 	arith   int // bytes arithmetic was scanned for assignments, a cost tests bound
 	frames  int // bodies opened and closed, and their assignments forgotten: a cost tests bound
-	envs    map[string]string
+	// seq numbers the assignments made; setAt maps a variable to the
+	// number of the last one to it (#198).
+	seq   int
+	setAt map[string]int
+	envs  map[string]string
 }
 
 // env reads an environment variable once a command: on Windows each read
