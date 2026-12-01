@@ -903,6 +903,8 @@ func TestTargetsLineContinuation(t *testing.T) {
 		{command: "echo > f |\\\n& cat", want: []Target{at("f", R)}},
 		{command: "case x in x) echo > a;\\\n; *) echo > b;; esac", want: []Target{at("a", R), at("b", R)}},
 		{command: "cat <<\\\nEOF\n$(echo > z)\nEOF", want: []Target{at("z", R)}},
+		{command: "cat <<$\\\nX\n$(echo > a)\n$X", want: []Target{at("a", R)}},
+		{command: "X=Y; cat <<$X\n$(echo > a)\nY\n$X\necho > b", want: []Target{at("a", R), at("b", R)}},
 
 		// In a variable's name, or between $ and it.
 		{command: "X=q; echo > $\\\nX", want: []Target{at("q", R)}},
@@ -928,6 +930,17 @@ func TestTargetsLineContinuation(t *testing.T) {
 		// In substitutions.
 		{command: "echo $(echo > a\\\nb)", want: []Target{at("ab", R)}},
 		{command: "echo `echo > a\\\nb`", want: []Target{at("ab", R)}},
+		// bash leaves a backtick body's continuations out before it reads
+		// the body: even from its quotes, comments and heredocs.
+		{command: "echo `echo > 'a\\\nb'`", want: []Target{at("ab", R)}},
+		{command: "echo `echo > $'a\\\nb'`", want: []Target{at("ab", R)}},
+		{command: "echo `echo > a; # \\\necho > b`", want: []Target{at("a", R)}},
+		{command: "echo `cat <<'X'\nx\\\nX\necho > a\nX\n`", want: nil},
+		{command: "echo `echo > a\\\\\nb`", want: []Target{at("ab", R)}},
+		{command: "echo `echo > a\\\\\\\nb`", want: []Target{at("ab", R)}},
+		{command: "echo \"`echo > a\\\\\\\nb`\"", want: []Target{at("ab", R)}},
+		{command: "cat <<EOF\n`echo > a\\\\\\\nb`\nEOF", want: []Target{at("ab", R)}},
+		{os: "unix", command: "echo `echo > a\\\\\\\\\\\nb`", want: []Target{at("a\\b", R)}},
 
 		// A heredoc whose delimiter is unquoted joins its lines; a quoted
 		// one's does not.
@@ -943,11 +956,18 @@ func TestTargetsLineContinuation(t *testing.T) {
 		{command: "echo # c \\\necho > g", want: []Target{at("g", R)}},
 
 		// A backslash before CR LF escapes the CR in Linux's bash, and
-		// continues the line in Git Bash's: unknown.
+		// continues the line in Git Bash's, which may change any word after
+		// it: the whole command is unknown.
 		{command: "X=b\\\r\necho > $X.f", unknown: 1},
 		{command: "echo > f\\\r\ng", unknown: 1},
 		{command: "echo > \"f\\\r\ng\"", unknown: 1},
-		{command: "X=a; \\\r\nX=b; echo > $X.f", want: []Target{at("b.f", R)}},
+		{command: "echo > a; X=a; \\\r\nX=b; echo > $X.f", unknown: 1},
+		{command: "X=a; X\\\r\n=b; echo > $X", unknown: 1},
+		{command: "cat <<E\\\r\nOF\nx\nEOF\necho > a", unknown: 1},
+		{command: "cat <<EOF\nEO\\\r\nF\necho > a\nEOF", unknown: 1},
+		// A nested script may only hold one once its quotes are removed.
+		{command: "echo > a; bash -c \"echo > b\\\\\"'\r\nc'", want: []Target{at("a", R)}, unknown: 1},
+		{command: "echo > a; eval \"echo > b\\\\\"'\r\nc'", want: []Target{at("a", R)}, unknown: 1},
 	}
 	for _, tt := range tests {
 		if tt.os == "unix" && runtime.GOOS == "windows" {

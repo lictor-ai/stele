@@ -71,7 +71,7 @@ var (
 // resolve: a variable it does not know, a substitution, a path with no
 // directory to resolve it against.
 func Targets(command, cwd string) (ts []Target, unknown int) {
-	if len(command) > maxCommand {
+	if len(command) > maxCommand || crlfContinued(command) {
 		return nil, 1
 	}
 	r := &results{seen: map[string]int{}}

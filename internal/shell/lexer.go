@@ -675,8 +675,13 @@ func (p *parser) redirect(fd string) token {
 	}
 	t.w, t.hasWord = p.readWord(), true
 	if t.op == "<<" || t.op == "<<-" {
-		quoted := t.w.raw != t.w.text || strings.ContainsAny(t.w.raw, `'"\`)
-		p.heredocs = append(p.heredocs, heredoc{delim: t.w.text, strip: t.op == "<<-", expand: !quoted,
+		// The delimiter is not expanded: <<$X ends at a line $X, and is
+		// unquoted.
+		delim, quoted := t.w.raw, strings.ContainsAny(t.w.raw, `'"\`)
+		if quoted {
+			delim = t.w.text
+		}
+		p.heredocs = append(p.heredocs, heredoc{delim: delim, strip: t.op == "<<-", expand: !quoted,
 			pre: p.post.on, dir: p.dir, dirOK: p.dirOK, since: p.since})
 	}
 	return t
@@ -831,9 +836,6 @@ func (p *parser) readWord() word {
 			case p.src[p.i+1] == '\n':
 				drop()
 			default:
-				if crlf(p.src, p.i+1) {
-					w.dynamic = true
-				}
 				b.WriteByte(p.src[p.i+1])
 				p.i += 2
 			}
@@ -849,7 +851,7 @@ func (p *parser) readWord() word {
 			p.i++
 			p.doubleQuoted(&b, &w, drop)
 		case '$':
-			p.dollar(&b, &w, false)
+			p.dollar(&b, &w, false, drop)
 		case '`':
 			p.backtick(&w)
 		case '*', '?', '[':
@@ -883,10 +885,11 @@ func (p *parser) readWord() word {
 	return w
 }
 
-// crlf reports whether s holds CR LF at i. A backslash before it escapes the
-// CR in Linux's bash, and continues the line in Git Bash's, which drops a CR
-// before LF: what the word holds is not known.
-func crlf(s string, i int) bool { return strings.HasPrefix(s[i:], "\r\n") }
+// crlfContinued reports whether script holds a backslash before CR LF. Linux's
+// bash reads it as an escaped CR; Git Bash's drops a CR before LF, so there
+// it continues the line, and may change any word after it: the script is
+// not read, and counts as unknown.
+func crlfContinued(script string) bool { return strings.Contains(script, "\\\r\n") }
 
 // doubleQuoted reads the inside of "…", after the opening quote. drop drops
 // the line continuation at p.i.
@@ -907,13 +910,10 @@ func (p *parser) doubleQuoted(b *strings.Builder, w *word, drop func()) {
 				p.i += 2
 				continue
 			}
-			if crlf(p.src, p.i+1) {
-				w.dynamic = true
-			}
 			b.WriteByte(c)
 			p.i++
 		case '$':
-			p.dollar(b, w, true)
+			p.dollar(b, w, true, drop)
 		case '`':
 			p.backtick(w)
 		default:
@@ -924,11 +924,11 @@ func (p *parser) doubleQuoted(b *strings.Builder, w *word, drop func()) {
 	p.err = true // no closing quote
 }
 
-// dollar reads an expansion at $.
-func (p *parser) dollar(b *strings.Builder, w *word, quoted bool) {
+// dollar reads an expansion at $. drop drops the line continuation at p.i.
+func (p *parser) dollar(b *strings.Builder, w *word, quoted bool, drop func()) {
 	p.i++
 	for p.has("\\\n") { // $\<newline>X is $X
-		p.i += 2
+		drop()
 	}
 	if p.i >= len(p.src) {
 		b.WriteByte('$')
@@ -1116,7 +1116,9 @@ func (p *parser) sub() {
 	p.dir, p.dirOK = dir, ok
 }
 
-// backtick reads `…`: its inside is a command of its own.
+// backtick reads `…`: its inside is a command of its own. bash leaves its
+// line continuations out before it reads that command, so they are gone even
+// from its quotes, comments and heredocs (#197).
 func (p *parser) backtick(w *word) {
 	var inner strings.Builder
 	for j := p.i + 1; j < len(p.src); j++ {
@@ -1124,7 +1126,7 @@ func (p *parser) backtick(w *word) {
 		case c == '\\' && j+1 < len(p.src):
 			if n := p.src[j+1]; n == '`' || n == '\\' || n == '$' {
 				inner.WriteByte(n)
-			} else {
+			} else if n != '\n' {
 				inner.WriteByte(c)
 				inner.WriteByte(n)
 			}
@@ -1324,6 +1326,9 @@ func readBash(res *results, script, dir string, dirOK bool, depth int, dyn, fold
 	if !res.reread(len(script)) {
 		return false
 	}
+	if crlfContinued(script) {
+		return false
+	}
 	q := &parser{src: script, res: res, vars: map[string]string{}, dyn: dyn, fold: fold, dir: dir, dirOK: dirOK, depth: depth}
 	// A shell of its own: what it assigns is not this one's (#198).
 	setAt := res.setAt
@@ -1370,6 +1375,13 @@ func (p *parser) eval(args []word, inPipe bool) {
 			b.WriteByte(' ')
 		}
 		b.WriteString(a.text)
+	}
+	if crlfContinued(b.String()) {
+		p.res.unknown++
+		if !inPipe {
+			p.forgetAll() // it may set any variable
+		}
+		return
 	}
 	q := &parser{src: b.String(), res: p.res, vars: p.vars, dyn: p.dyn, fold: p.fold, dir: p.dir, dirOK: p.dirOK, depth: p.depth, since: p.since}
 	if !inPipe {
