@@ -1840,7 +1840,7 @@ func (p *parser) cd(args []word) {
 	if p.dirOK {
 		dir = p.dir
 	}
-	if to, ok := Abs(dir, args[0].text); ok {
+	if to, ok := abs(dir, args[0].text, p.res); ok {
 		p.dir = to
 	} else {
 		p.dirOK = false
@@ -2045,7 +2045,7 @@ func (p *parser) copyTo(cmd string, args []word) {
 		if s.glob {
 			matches, ok := p.glob(s.text)
 			if !ok {
-				p.res.unknown++ // over the budget: what it matches is not known
+				p.res.unknown++ // past a budget or not resolved: what it matches is not known
 				continue
 			}
 			if len(matches) > 0 {
@@ -2089,7 +2089,7 @@ func (p *parser) add(w word, k Kind) {
 	if w.glob && !w.dynamic {
 		matches, ok := p.glob(w.text)
 		if !ok {
-			p.res.unknown++ // over the budget: what it matches is not known
+			p.res.unknown++ // past a budget or not resolved: what it matches is not known
 			return
 		}
 		if len(matches) > 0 {
@@ -2116,7 +2116,7 @@ func (p *parser) resolve(w word) (string, bool) {
 	if p.dirOK {
 		dir = p.dir
 	}
-	return Abs(dir, w.text)
+	return abs(dir, w.text, p.res)
 }
 
 // maxGlobEntries caps the directory entries a command's globs read, in all, and
@@ -2131,8 +2131,11 @@ var (
 )
 
 // glob expands a pattern, segment by segment, within the budgets of directory
-// entries and steps. ok is false past either, and for every glob after it. No
-// match returns none, and the caller takes the word as written, as bash does.
+// entries and steps. ok is false past either, and for every glob after it;
+// once maxGlob files have matched; and when the pattern cannot be resolved, as
+// after a cd stele cannot follow: what it matches is not known, and the word
+// as written is not what bash uses (#208). No match returns none, and the
+// caller takes the word as written, as bash does.
 // As in bash, a name starting with a dot needs a pattern starting with one, and
 // a pattern ending in / matches directories only.
 func (p *parser) glob(pattern string) (matches []string, ok bool) {
@@ -2141,7 +2144,7 @@ func (p *parser) glob(pattern string) (matches []string, ok bool) {
 	}
 	abs, ok := p.resolve(word{text: pattern})
 	if !ok || p.res.globbed >= maxGlob {
-		return nil, true
+		return nil, false
 	}
 	vol := filepath.VolumeName(abs)
 	sep := string(filepath.Separator)
@@ -2239,7 +2242,7 @@ func (p *parser) glob(pattern string) (matches []string, ok bool) {
 	}
 	sort.Strings(bases)
 	if room := maxGlob - p.res.globbed; len(bases) > room {
-		bases = bases[:room]
+		bases = bases[:room] // more than maxTargets: the rest are not seen anyway
 	}
 	p.res.globbed += len(bases)
 	return bases, true

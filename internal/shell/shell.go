@@ -75,9 +75,17 @@ func Targets(command, cwd string) (ts []Target, unknown int) {
 		return nil, 1
 	}
 	r := &results{seen: map[string]int{}}
-	p := &parser{src: command, res: r, vars: map[string]string{}, dyn: map[string]bool{}, dir: cwd, dirOK: cwd != ""}
+	p := &parser{src: command, res: r, vars: map[string]string{}, dyn: map[string]bool{}, dir: clean(cwd), dirOK: cwd != ""}
 	p.list("")
 	return r.out, r.unknown
+}
+
+// clean is cwd cleaned once, as Abs and join take a directory: "" stays "".
+func clean(cwd string) string {
+	if cwd == "" {
+		return ""
+	}
+	return filepath.Clean(cwd)
 }
 
 // results is what every parser of one command adds to.
@@ -93,6 +101,8 @@ type results struct {
 	arith   int // bytes arithmetic was scanned for assignments, a cost tests bound
 	frames  int // bodies opened and closed, and their assignments forgotten: a cost tests bound
 	conts   int // bytes of line continuations looked past, a cost tests bound
+	cleaned int // bytes of paths cleaned, a cost tests bound
+	joined  int // bytes of directories copied into paths; maxJoined+1 once spent
 	// seq numbers the assignments made; setAt maps a variable to the
 	// number of the last one to it (#198).
 	seq   int
@@ -169,30 +179,115 @@ func (r *results) add(path string, k Kind) {
 	r.out = append(r.out, Target{Path: path, Kind: k})
 }
 
-// Abs resolves word, a path as a command wrote it, against dir. On Windows,
-// Git Bash's /c/... is C:\..., C:\... and C:/... are absolute, and any other
-// leading slash or a drive-relative C:x is unknown: it is not under dir. A
-// relative word with no dir is unknown.
+// Abs resolves word, a path as a command wrote it, against dir, a clean
+// path as Abs returns it. On Windows, Git Bash's /c/... is C:\..., C:\...
+// and C:/... are absolute, and any other leading slash or a drive-relative
+// C:x is unknown: it is not under dir. A relative word with no dir is
+// unknown, as is a path longer than maxPath.
 func Abs(dir, word string) (string, bool) {
+	return abs(dir, word, &results{})
+}
+
+// abs is Abs for a command, its cost counted in r.
+func abs(dir, word string, r *results) (string, bool) {
 	if word == "" {
 		return "", false
 	}
+	r.cleaned += len(word)
 	if windows {
 		switch {
 		case len(word) >= 2 && word[0] == '/' && letter(word[1]) && (len(word) == 2 || word[2] == '/'):
-			return filepath.Clean(strings.ToUpper(word[1:2]) + `:\` + word[min(len(word), 3):]), true
+			return short(filepath.Clean(strings.ToUpper(word[1:2]) + `:\` + word[min(len(word), 3):]))
 		case len(word) >= 3 && letter(word[0]) && word[1] == ':' && (word[2] == '\\' || word[2] == '/'):
-			return filepath.Clean(word), true
+			return short(filepath.Clean(word))
 		case word[0] == '/' || word[0] == '\\', len(word) >= 2 && word[1] == ':':
 			return "", false
 		}
 	} else if word[0] == '/' {
-		return filepath.Clean(word), true
+		return short(filepath.Clean(word))
 	}
 	if dir == "" {
 		return "", false
 	}
-	return filepath.Join(dir, word), true
+	return join(dir, word, r)
+}
+
+// maxPath caps the bytes of a path stele resolves, the directory cd moves
+// to included: past it the path is unknown, never cut short. It is Linux's
+// PATH_MAX, the longest path a call there takes; Windows takes longer ones
+// only with long paths turned on. maxJoined caps the bytes of directories
+// copied into the paths resolved against them, in all: past it a relative
+// path is unknown. Cleaning and copying the whole directory at each cd and
+// each target took 8 s for cd a; echo > f repeated 20,000 times (#203). The
+// budget is maxExpand's: a relative path holds the directory as $PWD/x
+// does, and a command's few targets and cds copy a directory far less.
+const (
+	maxPath   = 4 << 10
+	maxJoined = maxExpand
+)
+
+// short returns path if it is no longer than maxPath, else not ok.
+func short(path string) (string, bool) {
+	if len(path) > maxPath {
+		return "", false
+	}
+	return path, true
+}
+
+// join is filepath.Join(dir, word) for dir clean and absolute, cleaning only
+// word: a .. drops dir's last name, and the rest is appended. dir is not
+// cleaned again, so a path built one cd at a time costs the length of each
+// word to clean, not of the directory, at each cd and each target (#203).
+// Near the root, or with a dir not absolute, it falls back to filepath.Join,
+// which cleans both, on a short dir or once. A path it builds copies dir,
+// within maxJoined.
+func join(dir, word string, r *results) (string, bool) {
+	if len(dir) > maxPath {
+		return "", false
+	}
+	sep := string(filepath.Separator)
+	slow := func(dir, w string) (string, bool) {
+		if !r.join(len(dir)) {
+			return "", false
+		}
+		r.cleaned += len(dir) + len(w)
+		return short(filepath.Join(dir, w))
+	}
+	vol := len(filepath.VolumeName(dir))
+	if !filepath.IsAbs(dir) || len(dir)-vol <= 1 { // the root: Join knows its rules
+		return slow(dir, word)
+	}
+	w := filepath.Clean(word)
+	if w != "." {
+		// Windows' Clean writes a first name with a colon as .\a:b, lest it
+		// read as a drive; after dir, it is a name like any other.
+		w = strings.TrimPrefix(w, "."+sep)
+	}
+	for w == ".." || strings.HasPrefix(w, ".."+sep) {
+		i := strings.LastIndexByte(dir, filepath.Separator)
+		if i <= vol { // a name in the root
+			return slow(dir, w)
+		}
+		dir, w = dir[:i], strings.TrimPrefix(w[2:], sep)
+	}
+	switch {
+	case w == "." || w == "":
+		return dir, true
+	case len(dir)+len(sep)+len(w) > maxPath, !r.join(len(dir)):
+		return "", false
+	}
+	return dir + sep + w, true // dir is no root: it has no separator at its end
+}
+
+// join counts n bytes of a directory about to be copied into a path and
+// reports whether they are within maxJoined.
+func (r *results) join(n int) bool {
+	if r.joined > maxJoined-n {
+		r.joined = maxJoined + 1
+		return false
+	}
+	r.joined += n
+	return true
 }
 
 func letter(c byte) bool { return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' }

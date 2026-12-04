@@ -42,7 +42,7 @@ func PowerShellTargets(command, cwd string) (ts []Target, unknown int) {
 		return nil, 1
 	}
 	r := &results{seen: map[string]int{}}
-	p := &psReader{res: r, vars: map[string]string{}, set: map[string]bool{}, dir: cwd, dirOK: cwd != ""}
+	p := &psReader{res: r, vars: map[string]string{}, set: map[string]bool{}, dir: clean(cwd), dirOK: cwd != ""}
 	p.run(command)
 	return r.out, r.unknown
 }
@@ -1192,10 +1192,8 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 		if len(dest) == 0 {
 			// Into the current directory, each under its own name.
 			for _, s := range ps {
-				if v, ok := p.value(s); ok {
-					p.addTok(psTok{text: filepath.Base(psPath(v)), quoted: true}, Copy, true)
-				} else {
-					p.res.unknown++
+				if n, ok := p.name(s, lit); ok {
+					p.addTok(psTok{text: n, quoted: true}, Copy, true)
 				}
 			}
 			return
@@ -1217,10 +1215,8 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 			if ok && dok && isDir(dpath) {
 				// Into a directory that is there: each under its own name.
 				for _, s := range ps {
-					if v, ok := p.value(s); ok {
-						p.res.add(filepath.Join(dpath, filepath.Base(psPath(v))), Copy)
-					} else {
-						p.res.unknown++
+					if n, ok := p.name(s, lit); ok {
+						p.res.add(filepath.Join(dpath, n), Copy)
 					}
 				}
 				continue
@@ -1700,6 +1696,19 @@ func (p *psReader) glob(pattern string, k Kind) {
 	}
 }
 
+// name is the name a source of Copy-Item or Move-Item is copied under. One
+// not known is unknown, and so is a wildcard unless lit: stele does not match
+// wildcards as PowerShell does here, and the name as written is not what is
+// copied (#208).
+func (p *psReader) name(s psTok, lit bool) (string, bool) {
+	v, ok := p.value(s)
+	if !ok || !lit && strings.ContainsAny(v, "*?[") {
+		p.res.unknown++
+		return "", false
+	}
+	return filepath.Base(psPath(v)), true
+}
+
 // psPath is a PowerShell path in the OS's separators: PowerShell takes \ and
 // / as separators on every OS, pwsh on Linux and macOS too.
 func psPath(v string) string { return filepath.FromSlash(strings.ReplaceAll(v, `\`, "/")) }
@@ -1714,10 +1723,10 @@ func (p *psReader) abs(v string) (string, bool) {
 		if home == "" || !p.res.expand(len(home)) {
 			return "", false
 		}
-		return filepath.Join(home, v[1:]), true
+		return short(filepath.Join(home, v[1:]))
 	}
 	if filepath.IsAbs(v) {
-		return filepath.Clean(v), true
+		return short(filepath.Clean(v))
 	}
 	if strings.HasPrefix(v, string(filepath.Separator)) || (len(v) >= 2 && v[1] == ':') {
 		return "", false
@@ -1725,5 +1734,5 @@ func (p *psReader) abs(v string) (string, bool) {
 	if !p.dirOK {
 		return "", false
 	}
-	return filepath.Join(p.dir, v), true
+	return join(p.dir, v, p.res)
 }
