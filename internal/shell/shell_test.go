@@ -27,6 +27,22 @@ func at(rel string, k Kind) Target {
 	return Target{Path: filepath.Join(cwd, filepath.FromSlash(rel)), Kind: k}
 }
 
+// written drops from want, on Windows, the targets holding a * or ?, as a
+// glob matching nothing, which Git Bash writes under another name (#207), and
+// counts them: those are unknown.
+func written(want []Target) ([]Target, int) {
+	var out []Target
+	n := 0
+	for _, t := range want {
+		if windows && strings.ContainsAny(t.Path, "*?") {
+			n++
+			continue
+		}
+		out = append(out, t)
+	}
+	return out, n
+}
+
 // env replaces the environment the lexer reads for the test.
 func env(t *testing.T, vars map[string]string) {
 	t.Helper()
@@ -1008,6 +1024,134 @@ func TestTargetsContinuationLinear(t *testing.T) {
 	}
 }
 
+// $'…' decodes bash 5.2's escapes, as Git Bash does (#202). One whose result
+// is not certain, as a NUL that ends the string, a byte past ASCII or \x with
+// no digit, makes the word unknown.
+func TestTargetsAnsiC(t *testing.T) {
+	R := Redirect
+	tests := []struct {
+		os      string // "" for every system, else "windows" or "unix"
+		command string
+		want    []Target
+		unknown int
+	}{
+		{command: `echo > $'a\x41b'`, want: []Target{at("aAb", R)}},
+		{command: `echo > $'a\x414'`, want: []Target{at("aA4", R)}},
+		{command: `echo > $'a\X41b'`, want: []Target{at(`a\X41b`, R)}, os: "unix"},
+		{command: `echo > $'a\101b'`, want: []Target{at("aAb", R)}},
+		{command: `echo > $'a\1018'`, want: []Target{at("aA8", R)}},
+		{command: `echo > $'a\'b'`, want: []Target{at("a'b", R)}},
+		{command: `echo > $'a\u` + `0041b'`, want: []Target{at("aAb", R)}},
+		{command: `echo > $'a\u41'`, want: []Target{at("aA", R)}},
+		{command: `echo > $'a\U00000041b'`, want: []Target{at("aAb", R)}},
+		{command: `echo > $'a\U000000411'`, want: []Target{at("aA1", R)}},
+		{command: `echo > $'a\?b' $'\"'`, want: []Target{at("a?b", R)}, os: "unix"},
+		{command: `echo > $'a\\b'`, want: []Target{at(`a\b`, R)}, os: "unix"},
+		// An escape bash does not know keeps its backslash.
+		{command: `echo > $'a\zb'`, want: []Target{at(`a\zb`, R)}, os: "unix"},
+		{command: `echo > $'a\8b'`, want: []Target{at(`a\8b`, R)}, os: "unix"},
+		{command: "echo > $'a\\\nb'", want: []Target{at("a\\\nb", R)}, os: "unix"},
+		// Control characters: bash writes them; Git Bash writes another
+		// character in their place, so on Windows the name is unknown.
+		{command: `echo > $'a\nb'`, want: []Target{at("a\nb", R)}, os: "unix"},
+		{command: `echo > $'a\tb'`, want: []Target{at("a\tb", R)}, os: "unix"},
+		{command: `echo > $'a\eb\Ec\ad\be\ff\vg\rh'`, want: []Target{at("a\x1bb\x1bc\ad\be\ff\vg\rh", R)}, os: "unix"},
+		{command: `echo > $'a\cAb\czc'`, want: []Target{at("a\x01b\x1ac", R)}, os: "unix"},
+		{command: `echo > $'a\x4g'`, want: []Target{at("a\x04g", R)}, os: "unix"},
+		{command: `echo > $'a\18'`, want: []Target{at("a\x018", R)}, os: "unix"},
+		{command: `echo > $'a\nb'`, unknown: 1, os: "windows"},
+		{command: `echo > $'a\tb'`, unknown: 1, os: "windows"},
+		{command: `echo > $'a\cAb'`, unknown: 1, os: "windows"},
+		{command: "echo > \"a\tb\"", unknown: 1, os: "windows"},
+		// So is a directory holding one, and what is written in it.
+		{command: `cd $'d\nx'; echo > x`, unknown: 1, os: "windows"},
+		{command: `cd $'d\nx' && touch y`, unknown: 1, os: "windows"},
+		{command: `pushd $'d\nx'; echo > x`, unknown: 1, os: "windows"},
+		{command: `cd $'d\x41'/$'\cA'; cp a b`, unknown: 1, os: "windows"},
+		{command: "cd \"d\tx\"; echo > y", unknown: 1, os: "windows"},
+		{command: `cd $'d\nx'; echo > x`, want: []Target{at("d\nx/x", R)}, os: "unix"},
+		{command: `cd $'d\x41'; echo > x`, want: []Target{at("dA/x", R)}},
+		// Git Bash writes " * : < > ? | in a name as other characters too
+		// (#207); DEL it keeps.
+		{command: `echo > 'a|b'`, unknown: 1, os: "windows"},
+		{command: `echo > 'a>b' 'q"1' 'l<3'`, unknown: 1, os: "windows"},
+		{command: `echo > $'a\x3eb'`, unknown: 1, os: "windows"},
+		{command: `echo > 'ab:c'`, unknown: 1, os: "windows"},
+		{command: `echo > 'a:b'`, unknown: 1, os: "windows"},
+		{command: `echo > 'a?b'`, unknown: 1, os: "windows"},
+		{command: `echo > 'a*b'`, unknown: 1, os: "windows"},
+		{command: `echo > nomatch*`, unknown: 1, os: "windows"},
+		{command: `cd 'e:y'; echo > z`, unknown: 1, os: "windows"},
+		{command: `cp a 'x|y/'`, unknown: 1, os: "windows"},
+		{command: `echo > 'a|b'`, want: []Target{at("a|b", R)}, os: "unix"},
+		{command: `echo > $'a\x7fb'`, want: []Target{at("a\x7fb", R)}},
+		{command: `echo > /c/x/a.go`, want: []Target{{Path: `C:\x\a.go`, Kind: R}}, os: "windows"},
+		{command: `echo > C:/x/a.go`, want: []Target{{Path: `C:\x\a.go`, Kind: R}}, os: "windows"},
+		// Not certain: unknown.
+		{command: `echo > $'a\0b'`, unknown: 1},
+		{command: `echo > $'a\400'`, unknown: 1},
+		{command: `echo > $'a\777'`, unknown: 1},
+		{command: `echo > $'a\xff'`, unknown: 1},
+		{command: `echo > $'a\xg'`, unknown: 1},
+		{command: `echo > $'a\x'`, unknown: 1},
+		{command: `echo > $'a\u'`, unknown: 1},
+		{command: `echo > $'a\u` + `00e9'`, unknown: 1},
+		{command: `echo > $'a\u41b'`, unknown: 1},
+		{command: `echo > $'a\U0001F600'`, unknown: 1},
+		{command: `echo > $'a\c@'`, unknown: 1},
+		{command: `echo > $'a\c?'`, unknown: 1},
+		{command: `echo > $'a\c1'`, unknown: 1},
+		{command: `echo > $'a\c\\x'`, unknown: 1},
+		// A heredoc ends at its decoded delimiter.
+		{command: "cat <<$'E\\x4fF'\necho > a\nEOF\necho > b", want: []Target{at("b", R)}},
+		{command: "cat <<$'E\\0F'\necho > a\nE\necho > b", unknown: 1},
+		// A nested script is read as decoded.
+		{command: `bash -c $'echo > a\necho > b'`, want: []Target{at("a", R), at("b", R)}},
+		{command: `bash -c $'echo > \x61'`, want: []Target{at("a", R)}},
+		{command: `eval $'echo > a\x3b echo > b'`, want: []Target{at("a", R), at("b", R)}},
+		// And the CR LF guard sees the decoded text.
+		{command: `echo > a; bash -c $'X=a; X\\\r\n=b; echo > $X.f'`, want: []Target{at("a", R)}, unknown: 1},
+		{command: `X=$'\\\r\n'; eval "echo > c${X}d"`, unknown: 1},
+		{command: `echo > a; eval $'echo > b\\\r\nc'`, want: []Target{at("a", R)}, unknown: 1},
+	}
+	old := windows
+	t.Cleanup(func() { windows = old })
+	for _, tt := range tests {
+		// Every row runs on every system, as on the one it names.
+		windows = tt.os == "windows" || tt.os == "" && old
+		got, unknown := Targets(tt.command, cwd)
+		// A Windows path is only built as Windows has it there: elsewhere
+		// filepath keeps the slashes, and only the unknown count is checked.
+		if tt.os != "windows" || runtime.GOOS == "windows" {
+			if diff := cmp.Diff(tt.want, got); diff != "" {
+				t.Errorf("Targets(%q) (-want +got):\n%s", tt.command, diff)
+			}
+		}
+		if unknown != tt.unknown {
+			t.Errorf("Targets(%q): unknown = %d, want %d", tt.command, unknown, tt.unknown)
+		}
+	}
+}
+
+// Checking for names Git Bash remaps costs the word, not the directory it
+// resolves in: a cd before each target grows the directory, which checked
+// every time made a long command quadratic (#207). The bytes checked are
+// counted, not timed.
+func TestTargetsRemappedLinear(t *testing.T) {
+	old := windows
+	windows = true
+	t.Cleanup(func() { windows = old })
+	for _, command := range []string{
+		strings.Repeat("cd a; echo > f; ", 16<<10),
+		strings.Repeat("cd a; cp x y/; ", 16<<10),
+	} {
+		r := globRun(command, cwd)
+		if r.named == 0 || r.named > len(command) {
+			t.Errorf("%.20q… (%d bytes): checked %d bytes for remapped names", command, len(command), r.named)
+		}
+	}
+}
+
 // With no directory to resolve against, a relative target is unknown.
 func TestTargetsNoCwd(t *testing.T) {
 	got, unknown := Targets("echo > a", "")
@@ -1045,17 +1189,39 @@ func TestTargetsGlob(t *testing.T) {
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Errorf("with matches (-want +got):\n%s", diff)
 	}
-	// No match: the word stays as written, as in bash.
-	got, _ = Targets("sed -i s/a/b/ src/*.ts", dir)
-	want = []Target{{Path: filepath.Join(dir, "src", "*.ts"), Kind: SedInPlace}}
-	if diff := cmp.Diff(want, got); diff != "" {
-		t.Errorf("no match (-want +got):\n%s", diff)
+	// No match: the word stays as written, as in bash; unknown on Windows,
+	// where Git Bash writes its star as another character.
+	got, unknown := Targets("sed -i s/a/b/ src/*.ts", dir)
+	want, n := []Target{{Path: filepath.Join(dir, "src", "*.ts"), Kind: SedInPlace}}, 0
+	if runtime.GOOS == "windows" {
+		want, n = nil, 1
+	}
+	if diff := cmp.Diff(want, got); diff != "" || unknown != n {
+		t.Errorf("no match (-want +got):\n%s, unknown %d, want %d", diff, unknown, n)
 	}
 	// A quoted star is a character.
-	got, _ = Targets(`echo > "src/*.go"`, dir)
-	want = []Target{{Path: filepath.Join(dir, "src", "*.go"), Kind: Redirect}}
-	if diff := cmp.Diff(want, got); diff != "" {
-		t.Errorf("quoted (-want +got):\n%s", diff)
+	got, unknown = Targets(`echo > "src/*.go"`, dir)
+	want, n = []Target{{Path: filepath.Join(dir, "src", "*.go"), Kind: Redirect}}, 0
+	if runtime.GOOS == "windows" {
+		want, n = nil, 1
+	}
+	if diff := cmp.Diff(want, got); diff != "" || unknown != n {
+		t.Errorf("quoted (-want +got):\n%s, unknown %d, want %d", diff, unknown, n)
+	}
+	// Fixed text Git Bash looks up under another name matches nothing, even
+	// where Windows has it, as a file's stream: unknown there (#207).
+	if runtime.GOOS == "windows" {
+		if err := os.WriteFile(filepath.Join(dir, "src", "a.go:s"), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, unknown = Targets("rm */a.go:s", dir)
+	want, n = []Target{{Path: filepath.Join(dir, "*", "a.go:s"), Kind: Remove}}, 0
+	if runtime.GOOS == "windows" {
+		want, n = nil, 1
+	}
+	if diff := cmp.Diff(want, got); diff != "" || unknown != n {
+		t.Errorf("remapped fixed text (-want +got):\n%s, unknown %d, want %d", diff, unknown, n)
 	}
 }
 
@@ -1125,11 +1291,12 @@ func TestTargetsGlobNames(t *testing.T) {
 	}
 	for _, tt := range tests {
 		got, unknown := Targets(tt.command, dir)
-		if diff := cmp.Diff(tt.want, got); diff != "" {
+		want, n := written(tt.want)
+		if diff := cmp.Diff(want, got); diff != "" {
 			t.Errorf("Targets(%q) (-want +got):\n%s", tt.command, diff)
 		}
-		if unknown != 0 {
-			t.Errorf("Targets(%q): unknown = %d", tt.command, unknown)
+		if unknown != n {
+			t.Errorf("Targets(%q): unknown = %d, want %d", tt.command, unknown, n)
 		}
 	}
 }
@@ -1263,11 +1430,12 @@ func TestTargetsCopyGlob(t *testing.T) {
 	}
 	for _, tt := range tests {
 		got, unknown := Targets(tt.command, dir)
-		if diff := cmp.Diff(tt.want, got); diff != "" {
+		want, n := written(tt.want)
+		if diff := cmp.Diff(want, got); diff != "" {
 			t.Errorf("Targets(%q) (-want +got):\n%s", tt.command, diff)
 		}
-		if unknown != 0 {
-			t.Errorf("Targets(%q): unknown = %d", tt.command, unknown)
+		if unknown != n {
+			t.Errorf("Targets(%q): unknown = %d, want %d", tt.command, unknown, n)
 		}
 	}
 
@@ -1654,16 +1822,29 @@ func TestTargetsGlobTooLong(t *testing.T) {
 				}
 				got = append(got, filepath.ToSlash(rel))
 			}
-			if !slices.Equal(got, tt.targets) || r.unknown != tt.unknown || r.steps != depth+tt.steps {
+			// A glob matching nothing is unknown where Git Bash writes its
+			// star as another character (#207).
+			var targets []string
+			unknown := tt.unknown
+			for _, rel := range tt.targets {
+				if windows && strings.ContainsAny(rel, "*?") {
+					unknown++
+				} else {
+					targets = append(targets, rel)
+				}
+			}
+			if !slices.Equal(got, targets) || r.unknown != unknown || r.steps != depth+tt.steps {
 				t.Errorf("targets %q, unknown %d, %d steps; want %q, %d, %d",
-					got, r.unknown, r.steps-depth, tt.targets, tt.unknown, tt.steps)
+					got, r.unknown, r.steps-depth, targets, unknown, tt.steps)
 			}
 		})
 	}
 }
 
 // On Windows a segment can name a file's stream, 255 UTF-16 units each for the
-// name and the stream: 1,531 bytes of UTF-8 that exist (#143).
+// name and the stream: 1,531 bytes of UTF-8 that exist, not too long (#143).
+// Git Bash looks the colon up as another character, so the glob matches
+// nothing, and the word is unknown (#207).
 func TestTargetsGlobStream(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("streams are NTFS's")
@@ -1682,10 +1863,12 @@ func TestTargetsGlobStream(t *testing.T) {
 	if len(name+":"+stream) <= maxName {
 		t.Fatalf("a segment of %d bytes is not past maxName", len(name+":"+stream))
 	}
+	if tooLong(name + ":" + stream) {
+		t.Errorf("a stream that exists is too long")
+	}
 	got, unknown := Targets("rm */"+name+":"+stream, dir)
-	want := filepath.Join(dir, "d0", name+":"+stream)
-	if len(got) != 1 || got[0].Path != want || unknown != 0 {
-		t.Errorf("targets %v, unknown %d; want the stream in d0", got, unknown)
+	if len(got) != 0 || unknown != 1 {
+		t.Errorf("targets %v, unknown %d; want none, 1 unknown", got, unknown)
 	}
 }
 

@@ -103,6 +103,7 @@ type results struct {
 	conts   int // bytes of line continuations looked past, a cost tests bound
 	cleaned int // bytes of paths cleaned, a cost tests bound
 	joined  int // bytes of directories copied into paths; maxJoined+1 once spent
+	named   int // bytes of words checked for names Git Bash remaps, a cost tests bound
 	// seq numbers the assignments made; setAt maps a variable to the
 	// number of the last one to it (#198).
 	seq   int

@@ -680,6 +680,12 @@ func (p *parser) redirect(fd string) token {
 		delim, quoted := t.w.raw, strings.ContainsAny(t.w.raw, `'"\`)
 		if quoted {
 			delim = t.w.text
+			if t.w.dynamic && strings.Contains(t.w.raw, "$'") {
+				// $'…' with an escape stele cannot decode: where the
+				// heredoc ends is not known, nor what runs after it.
+				p.res.unknown++
+				p.err = true
+			}
 		}
 		p.heredocs = append(p.heredocs, heredoc{delim: delim, strip: t.op == "<<-", expand: !quoted,
 			pre: p.post.on, dir: p.dir, dirOK: p.dirOK, since: p.since})
@@ -988,7 +994,7 @@ func (p *parser) dollar(b *strings.Builder, w *word, quoted bool, drop func()) {
 			w.dynamic = true
 		}
 	case c == '\'' && !quoted:
-		p.ansiC(b)
+		p.ansiC(b, w)
 	case nameStart(c):
 		p.expand(b, w, p.readName())
 	case strings.IndexByte("0123456789@*#?$!-", c) >= 0:
@@ -1086,24 +1092,86 @@ func (p *parser) expand(b *strings.Builder, w *word, name string) {
 	b.WriteString(v)
 }
 
-// ansiC reads $'…', after the $.
-func (p *parser) ansiC(b *strings.Builder) {
+// ansiC reads $'…', after the $, decoding its escapes as bash 5.2 does
+// (#202). An escape whose result is not certain makes w unknown: a NUL, which
+// ends the string; a byte past ASCII, which Git Bash may write in another
+// character set; \u past ASCII, which depends on the locale; \x, \u or \U
+// with no digit, and \c but before a letter.
+func (p *parser) ansiC(b *strings.Builder, w *word) {
 	p.i++
 	for p.i < len(p.src) {
 		c := p.src[p.i]
-		switch {
-		case c == '\'':
+		if c == '\'' {
 			p.i++
 			return
-		case c == '\\' && p.i+1 < len(p.src):
-			b.WriteByte(p.src[p.i+1])
-			p.i += 2
-		default:
+		}
+		if c != '\\' || p.i+1 >= len(p.src) {
 			b.WriteByte(c)
 			p.i++
+			continue
 		}
+		e := p.src[p.i+1]
+		p.i += 2
+		if d := strings.IndexByte(`abeEfnrtv\'"?`, e); d >= 0 {
+			b.WriteByte("\a\b\x1b\x1b\f\n\r\t\v\\'\"?"[d])
+			continue
+		}
+		v, ok := -1, true
+		switch e {
+		case '0', '1', '2', '3', '4', '5', '6', '7':
+			v = int(e - '0')
+			for n := 1; n < 3 && p.i < len(p.src) && '0' <= p.src[p.i] && p.src[p.i] <= '7'; n++ {
+				v = v*8 + int(p.src[p.i]-'0')
+				p.i++
+			}
+			v &= 0xff // bash keeps the low byte: \777 is \377
+		case 'x':
+			v = p.hex(2)
+			ok = v >= 0
+		case 'u':
+			v = p.hex(4)
+			ok = v >= 0
+		case 'U':
+			v = p.hex(8)
+			ok = v >= 0
+		case 'c':
+			if ok = p.i < len(p.src) && letter(p.src[p.i]); ok {
+				v = int(p.src[p.i] & 0x1f)
+				p.i++
+			}
+		default: // not an escape: bash keeps the backslash
+			b.WriteByte('\\')
+			b.WriteByte(e)
+			continue
+		}
+		if !ok || v <= 0 || v >= 0x80 {
+			w.dynamic = true
+			continue
+		}
+		b.WriteByte(byte(v))
 	}
 	p.err = true
+}
+
+// hex reads up to n hex digits at p.i, as a number; -1 if there are none.
+func (p *parser) hex(n int) int {
+	v := -1
+	for k := 0; k < n && p.i < len(p.src); k++ {
+		c, d := p.src[p.i], 0
+		switch {
+		case '0' <= c && c <= '9':
+			d = int(c - '0')
+		case 'a' <= c && c <= 'f':
+			d = int(c-'a') + 10
+		case 'A' <= c && c <= 'F':
+			d = int(c-'A') + 10
+		default:
+			return v
+		}
+		v = max(v, 0)*16 + d
+		p.i++
+	}
+	return v
 }
 
 // sub reads the commands of $(…), <(…) or >(…), after the opening paren.
@@ -1836,11 +1904,7 @@ func (p *parser) cd(args []word) {
 		p.dirOK = false
 		return
 	}
-	dir := ""
-	if p.dirOK {
-		dir = p.dir
-	}
-	if to, ok := abs(dir, args[0].text, p.res); ok {
+	if to, ok := p.resolve(args[0]); ok {
 		p.dir = to
 	} else {
 		p.dirOK = false
@@ -2107,8 +2171,20 @@ func (p *parser) add(w word, k Kind) {
 	p.res.add(path, k)
 }
 
-// resolve returns w's absolute path.
+// resolve returns w's absolute path. A path Git Bash would write under
+// another name is unknown (#202, #207).
+// Only the word is checked: the directory was checked when cd resolved it,
+// and the one the command starts in comes from the system.
 func (p *parser) resolve(w word) (string, bool) {
+	path, ok := p.abs(w)
+	if !ok || p.remapped(w.text, false) {
+		return "", false
+	}
+	return path, true
+}
+
+// abs is w's absolute path as written, which may be a glob's pattern.
+func (p *parser) abs(w word) (string, bool) {
 	if w.dynamic {
 		return "", false
 	}
@@ -2117,6 +2193,39 @@ func (p *parser) resolve(w word) (string, bool) {
 		dir = p.dir
 	}
 	return abs(dir, w.text, p.res)
+}
+
+// remapped reports whether Git Bash would write the path word names under
+// another name: on Windows it writes a control character or one of
+// " * : < > ? | in a name as U+F000 plus that character, as Windows forbids
+// them. A leading drive, C:, is not a name. pattern skips a glob's *, ? and
+// […], which match names rather than being written.
+func (p *parser) remapped(word string, pattern bool) bool {
+	if !windows {
+		return false
+	}
+	p.res.named += len(word)
+	if len(word) >= 2 && letter(word[0]) && word[1] == ':' {
+		word = word[2:]
+	}
+	for i := 0; i < len(word); i++ {
+		c := word[i]
+		if pattern {
+			if c == '*' || c == '?' {
+				continue
+			}
+			if c == '[' {
+				if j := strings.IndexByte(word[i+1:], ']'); j >= 0 {
+					i += j + 1
+					continue
+				}
+			}
+		}
+		if c < 0x20 || strings.IndexByte(`"*:<>?|`, c) >= 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // maxGlobEntries caps the directory entries a command's globs read, in all, and
@@ -2142,9 +2251,14 @@ func (p *parser) glob(pattern string) (matches []string, ok bool) {
 	if p.res.entries > maxGlobEntries || p.res.steps > maxGlobSteps {
 		return nil, false
 	}
-	abs, ok := p.resolve(word{text: pattern})
+	abs, ok := p.abs(word{text: pattern})
 	if !ok || p.res.globbed >= maxGlob {
 		return nil, false
+	}
+	// Fixed text Git Bash looks up under another name matches nothing: the
+	// word stays as written, and is unknown (#207).
+	if p.remapped(pattern, true) {
+		return nil, true
 	}
 	vol := filepath.VolumeName(abs)
 	sep := string(filepath.Separator)
