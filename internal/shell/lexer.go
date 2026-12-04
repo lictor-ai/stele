@@ -1904,11 +1904,7 @@ func (p *parser) cd(args []word) {
 		p.dirOK = false
 		return
 	}
-	dir := ""
-	if p.dirOK {
-		dir = p.dir
-	}
-	if to, ok := abs(dir, args[0].text, p.res); ok {
+	if to, ok := p.resolve(args[0]); ok {
 		p.dir = to
 	} else {
 		p.dirOK = false
@@ -2175,11 +2171,19 @@ func (p *parser) add(w word, k Kind) {
 	p.res.add(path, k)
 }
 
-// resolve returns w's absolute path. On Windows, Git Bash writes a control
-// character of a name as another character, U+F000 on: such a name is
-// unknown.
+// resolve returns w's absolute path. A path Git Bash would write under
+// another name is unknown (#202, #207).
 func (p *parser) resolve(w word) (string, bool) {
-	if w.dynamic || windows && strings.IndexFunc(w.text, func(r rune) bool { return r < 0x20 }) >= 0 {
+	path, ok := p.abs(w)
+	if !ok || remapped(path) {
+		return "", false
+	}
+	return path, true
+}
+
+// abs is w's absolute path as written, which may be a glob's pattern.
+func (p *parser) abs(w word) (string, bool) {
+	if w.dynamic {
 		return "", false
 	}
 	dir := ""
@@ -2187,6 +2191,25 @@ func (p *parser) resolve(w word) (string, bool) {
 		dir = p.dir
 	}
 	return abs(dir, w.text, p.res)
+}
+
+// remapped reports whether Git Bash would write path under another name: on
+// Windows it writes a control character or one of " * : < > ? | in a name as
+// U+F000 plus that character, as Windows forbids them.
+func remapped(path string) bool {
+	if !windows {
+		return false
+	}
+	v := len(filepath.VolumeName(path))
+	if v == 0 && len(path) >= 2 && letter(path[0]) && path[1] == ':' {
+		v = 2 // the drive, as Abs writes it, read where filepath is not Windows' (tests)
+	}
+	for _, c := range []byte(path[v:]) {
+		if c < 0x20 || strings.IndexByte(`"*:<>?|`, c) >= 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // maxGlobEntries caps the directory entries a command's globs read, in all, and
@@ -2212,7 +2235,7 @@ func (p *parser) glob(pattern string) (matches []string, ok bool) {
 	if p.res.entries > maxGlobEntries || p.res.steps > maxGlobSteps {
 		return nil, false
 	}
-	abs, ok := p.resolve(word{text: pattern})
+	abs, ok := p.abs(word{text: pattern})
 	if !ok || p.res.globbed >= maxGlob {
 		return nil, false
 	}

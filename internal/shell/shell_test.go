@@ -27,6 +27,22 @@ func at(rel string, k Kind) Target {
 	return Target{Path: filepath.Join(cwd, filepath.FromSlash(rel)), Kind: k}
 }
 
+// written drops from want the targets Git Bash would write under another
+// name, as a glob matching nothing on Windows (#207), and counts them: those
+// are unknown.
+func written(want []Target) ([]Target, int) {
+	var out []Target
+	n := 0
+	for _, t := range want {
+		if remapped(t.Path) {
+			n++
+			continue
+		}
+		out = append(out, t)
+	}
+	return out, n
+}
+
 // env replaces the environment the lexer reads for the test.
 func env(t *testing.T, vars map[string]string) {
 	t.Helper()
@@ -1047,6 +1063,30 @@ func TestTargetsAnsiC(t *testing.T) {
 		{command: `echo > $'a\tb'`, unknown: 1, os: "windows"},
 		{command: `echo > $'a\cAb'`, unknown: 1, os: "windows"},
 		{command: "echo > \"a\tb\"", unknown: 1, os: "windows"},
+		// So is a directory holding one, and what is written in it.
+		{command: `cd $'d\nx'; echo > x`, unknown: 1, os: "windows"},
+		{command: `cd $'d\nx' && touch y`, unknown: 1, os: "windows"},
+		{command: `pushd $'d\nx'; echo > x`, unknown: 1, os: "windows"},
+		{command: `cd $'d\x41'/$'\cA'; cp a b`, unknown: 1, os: "windows"},
+		{command: "cd \"d\tx\"; echo > y", unknown: 1, os: "windows"},
+		{command: `cd $'d\nx'; echo > x`, want: []Target{at("d\nx/x", R)}, os: "unix"},
+		{command: `cd $'d\x41'; echo > x`, want: []Target{at("dA/x", R)}},
+		// Git Bash writes " * : < > ? | in a name as other characters too
+		// (#207); DEL it keeps.
+		{command: `echo > 'a|b'`, unknown: 1, os: "windows"},
+		{command: `echo > 'a>b' 'q"1' 'l<3'`, unknown: 1, os: "windows"},
+		{command: `echo > $'a\x3eb'`, unknown: 1, os: "windows"},
+		{command: `echo > 'ab:c'`, unknown: 1, os: "windows"},
+		{command: `echo > 'a:b'`, unknown: 1, os: "windows"},
+		{command: `echo > 'a?b'`, unknown: 1, os: "windows"},
+		{command: `echo > 'a*b'`, unknown: 1, os: "windows"},
+		{command: `echo > nomatch*`, unknown: 1, os: "windows"},
+		{command: `cd 'e:y'; echo > z`, unknown: 1, os: "windows"},
+		{command: `cp a 'x|y/'`, unknown: 1, os: "windows"},
+		{command: `echo > 'a|b'`, want: []Target{at("a|b", R)}, os: "unix"},
+		{command: `echo > $'a\x7fb'`, want: []Target{at("a\x7fb", R)}},
+		{command: `echo > /c/x/a.go`, want: []Target{{Path: `C:\x\a.go`, Kind: R}}, os: "windows"},
+		{command: `echo > C:/x/a.go`, want: []Target{{Path: `C:\x\a.go`, Kind: R}}, os: "windows"},
 		// Not certain: unknown.
 		{command: `echo > $'a\0b'`, unknown: 1},
 		{command: `echo > $'a\400'`, unknown: 1},
@@ -1074,10 +1114,11 @@ func TestTargetsAnsiC(t *testing.T) {
 		{command: `X=$'\\\r\n'; eval "echo > c${X}d"`, unknown: 1},
 		{command: `echo > a; eval $'echo > b\\\r\nc'`, want: []Target{at("a", R)}, unknown: 1},
 	}
+	old := windows
+	t.Cleanup(func() { windows = old })
 	for _, tt := range tests {
-		if tt.os == "unix" && runtime.GOOS == "windows" || tt.os == "windows" && runtime.GOOS != "windows" {
-			continue
-		}
+		// Every row runs on every system, as on the one it names.
+		windows = tt.os == "windows" || tt.os == "" && old
 		got, unknown := Targets(tt.command, cwd)
 		if diff := cmp.Diff(tt.want, got); diff != "" {
 			t.Errorf("Targets(%q) (-want +got):\n%s", tt.command, diff)
@@ -1125,17 +1166,18 @@ func TestTargetsGlob(t *testing.T) {
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Errorf("with matches (-want +got):\n%s", diff)
 	}
-	// No match: the word stays as written, as in bash.
-	got, _ = Targets("sed -i s/a/b/ src/*.ts", dir)
-	want = []Target{{Path: filepath.Join(dir, "src", "*.ts"), Kind: SedInPlace}}
-	if diff := cmp.Diff(want, got); diff != "" {
-		t.Errorf("no match (-want +got):\n%s", diff)
+	// No match: the word stays as written, as in bash; unknown on Windows,
+	// where Git Bash writes its star as another character.
+	got, unknown := Targets("sed -i s/a/b/ src/*.ts", dir)
+	want, n := written([]Target{{Path: filepath.Join(dir, "src", "*.ts"), Kind: SedInPlace}})
+	if diff := cmp.Diff(want, got); diff != "" || unknown != n {
+		t.Errorf("no match (-want +got):\n%s, unknown %d, want %d", diff, unknown, n)
 	}
 	// A quoted star is a character.
-	got, _ = Targets(`echo > "src/*.go"`, dir)
-	want = []Target{{Path: filepath.Join(dir, "src", "*.go"), Kind: Redirect}}
-	if diff := cmp.Diff(want, got); diff != "" {
-		t.Errorf("quoted (-want +got):\n%s", diff)
+	got, unknown = Targets(`echo > "src/*.go"`, dir)
+	want, n = written([]Target{{Path: filepath.Join(dir, "src", "*.go"), Kind: Redirect}})
+	if diff := cmp.Diff(want, got); diff != "" || unknown != n {
+		t.Errorf("quoted (-want +got):\n%s, unknown %d, want %d", diff, unknown, n)
 	}
 }
 
@@ -1205,11 +1247,12 @@ func TestTargetsGlobNames(t *testing.T) {
 	}
 	for _, tt := range tests {
 		got, unknown := Targets(tt.command, dir)
-		if diff := cmp.Diff(tt.want, got); diff != "" {
+		want, n := written(tt.want)
+		if diff := cmp.Diff(want, got); diff != "" {
 			t.Errorf("Targets(%q) (-want +got):\n%s", tt.command, diff)
 		}
-		if unknown != 0 {
-			t.Errorf("Targets(%q): unknown = %d", tt.command, unknown)
+		if unknown != n {
+			t.Errorf("Targets(%q): unknown = %d, want %d", tt.command, unknown, n)
 		}
 	}
 }
@@ -1343,11 +1386,12 @@ func TestTargetsCopyGlob(t *testing.T) {
 	}
 	for _, tt := range tests {
 		got, unknown := Targets(tt.command, dir)
-		if diff := cmp.Diff(tt.want, got); diff != "" {
+		want, n := written(tt.want)
+		if diff := cmp.Diff(want, got); diff != "" {
 			t.Errorf("Targets(%q) (-want +got):\n%s", tt.command, diff)
 		}
-		if unknown != 0 {
-			t.Errorf("Targets(%q): unknown = %d", tt.command, unknown)
+		if unknown != n {
+			t.Errorf("Targets(%q): unknown = %d, want %d", tt.command, unknown, n)
 		}
 	}
 
@@ -1734,9 +1778,20 @@ func TestTargetsGlobTooLong(t *testing.T) {
 				}
 				got = append(got, filepath.ToSlash(rel))
 			}
-			if !slices.Equal(got, tt.targets) || r.unknown != tt.unknown || r.steps != depth+tt.steps {
+			// A glob matching nothing is unknown where Git Bash writes its
+			// star as another character (#207).
+			var targets []string
+			unknown := tt.unknown
+			for _, rel := range tt.targets {
+				if remapped(filepath.Join(d, filepath.FromSlash(rel))) {
+					unknown++
+				} else {
+					targets = append(targets, rel)
+				}
+			}
+			if !slices.Equal(got, targets) || r.unknown != unknown || r.steps != depth+tt.steps {
 				t.Errorf("targets %q, unknown %d, %d steps; want %q, %d, %d",
-					got, r.unknown, r.steps-depth, tt.targets, tt.unknown, tt.steps)
+					got, r.unknown, r.steps-depth, targets, unknown, tt.steps)
 			}
 		})
 	}
