@@ -497,6 +497,39 @@ func TestPowerShellTargetsExpandBudget(t *testing.T) {
 	}
 }
 
+// Copy-Item and Move-Item copy what a wildcard matches, each under its own
+// name, not a file named as the wildcard is; one that cannot be resolved is
+// unknown (#208). -LiteralPath takes it as written.
+func TestPowerShellTargetsCopyWildcard(t *testing.T) {
+	g := t.TempDir()
+	dst := filepath.Join(g, "dst")
+	if err := os.Mkdir(dst, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"a.go", "b.go"} {
+		if err := os.WriteFile(filepath.Join(g, f), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	other := t.TempDir()
+	for _, tt := range []struct {
+		command, cwd string
+		want         []Target
+		unknown      int
+	}{
+		{"Copy-Item *.go -Destination dst", g, []Target{{filepath.Join(dst, "a.go"), Copy}, {filepath.Join(dst, "b.go"), Copy}}, 0},
+		{"Copy-Item '" + g + "/*.go'", other, []Target{{filepath.Join(other, "a.go"), Copy}, {filepath.Join(other, "b.go"), Copy}}, 0},
+		{"Copy-Item -LiteralPath '*.go' -Destination dst", g, []Target{{filepath.Join(dst, "*.go"), Copy}}, 0},
+		{"cd $x; Copy-Item *.go -Destination '" + dst + "'", g, nil, 1},
+		{"cd " + strings.Repeat("a/", maxPath/2) + "; Copy-Item *.go -Destination '" + dst + "'", g, nil, 1},
+	} {
+		got, unknown := PowerShellTargets(tt.command, tt.cwd)
+		if !slices.Equal(got, tt.want) || unknown != tt.unknown {
+			t.Errorf("%.60s: %v, unknown %d; want %v, %d", tt.command, got, unknown, tt.want, tt.unknown)
+		}
+	}
+}
+
 // A path longer than maxPath is unknown, never cut short, as in bash: the
 // directory Set-Location or Push-Location moves past it too, and Pop-Location
 // goes back to the one it left (#203).

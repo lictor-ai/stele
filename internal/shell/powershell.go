@@ -1191,12 +1191,8 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 		dest := p.second(named, "destination", at)
 		if len(dest) == 0 {
 			// Into the current directory, each under its own name.
-			for _, s := range ps {
-				if v, ok := p.value(s); ok {
-					p.addTok(psTok{text: filepath.Base(psPath(v)), quoted: true}, Copy, true)
-				} else {
-					p.res.unknown++
-				}
+			for _, n := range p.names(ps, lit) {
+				p.addTok(psTok{text: n, quoted: true}, Copy, true)
 			}
 			return
 		}
@@ -1216,12 +1212,8 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 			dpath, dok := p.abs(dv)
 			if ok && dok && isDir(dpath) {
 				// Into a directory that is there: each under its own name.
-				for _, s := range ps {
-					if v, ok := p.value(s); ok {
-						p.res.add(filepath.Join(dpath, filepath.Base(psPath(v))), Copy)
-					} else {
-						p.res.unknown++
-					}
+				for _, n := range p.names(ps, lit) {
+					p.res.add(filepath.Join(dpath, n), Copy)
 				}
 				continue
 			}
@@ -1698,6 +1690,44 @@ func (p *psReader) glob(pattern string, k Kind) {
 		p.res.globbed++
 		p.res.add(filepath.Clean(m), k)
 	}
+}
+
+// names returns the names of the files the sources ps name, a wildcard's
+// matches unless lit. A source not known, or a wildcard not resolved or past
+// the glob budget, counts as unknown: the name as written is not what is
+// copied (#208).
+func (p *psReader) names(ps []psTok, lit bool) []string {
+	var out []string
+	for _, s := range ps {
+		v, ok := p.value(s)
+		if !ok {
+			p.res.unknown++
+			continue
+		}
+		if lit || !strings.ContainsAny(v, "*?[") {
+			out = append(out, filepath.Base(psPath(v)))
+			continue
+		}
+		path, ok := p.abs(v)
+		if !ok {
+			p.res.unknown++
+			continue
+		}
+		matches, err := filepath.Glob(path)
+		if err != nil {
+			p.res.unknown++
+			continue
+		}
+		for _, m := range matches {
+			if p.res.globbed >= maxGlob { // as glob counts it
+				p.res.unknown++
+				break
+			}
+			p.res.globbed++
+			out = append(out, filepath.Base(m))
+		}
+	}
+	return out
 }
 
 // psPath is a PowerShell path in the OS's separators: PowerShell takes \ and

@@ -1385,6 +1385,47 @@ func TestTargetsGlobBudgetBound(t *testing.T) {
 	}
 }
 
+// A glob whose pattern cannot be resolved, or one after maxGlob files have
+// matched, is unknown: cp does not copy to the word as written, as it would
+// when nothing matches (#208).
+func TestTargetsGlobUnresolved(t *testing.T) {
+	g := t.TempDir()
+	for _, f := range []string{"a.go", "b.go"} {
+		if err := os.WriteFile(filepath.Join(g, f), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	many := t.TempDir()
+	for i := range maxGlob {
+		if err := os.WriteFile(filepath.Join(many, fmt.Sprint("f", i)), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dst := filepath.Join(g, "dst")
+	cd := "cd " + filepath.ToSlash(g) + "; "
+	cp := "cp -t " + filepath.ToSlash(dst) + " *.go"
+	want := []Target{{filepath.Join(dst, "a.go"), Copy}, {filepath.Join(dst, "b.go"), Copy}}
+	if got, unknown := Targets(cd+cp, cwd); !slices.Equal(got, want) || unknown != 0 {
+		t.Errorf("resolved: %v, unknown %d; want %v", got, unknown, want)
+	}
+	for name, command := range map[string]string{
+		"copy budget spent": deepDir + strings.Repeat("echo > f; ", 300) + cd + cp,
+		"past maxPath":      cd + "cp -t " + filepath.ToSlash(dst) + " " + strings.Repeat("a/", maxPath/2) + "*.go",
+		"unknown directory": "cd $X; " + cp,
+		"past maxGlob":      "rm " + filepath.ToSlash(many) + "/*; " + cd + cp,
+	} {
+		got, unknown := Targets(command, cwd)
+		for _, tg := range got {
+			if strings.Contains(tg.Path, "*") || strings.HasPrefix(tg.Path, dst) {
+				t.Errorf("%s: target %s", name, tg.Path)
+			}
+		}
+		if unknown == 0 {
+			t.Errorf("%s: no unknown", name)
+		}
+	}
+}
+
 // The budgets span a command: once one is spent no glob reads anything, however
 // many follow. A directory with nothing in it spends steps, as does a path.
 func TestTargetsGlobBudgetHolds(t *testing.T) {
