@@ -497,9 +497,8 @@ func TestPowerShellTargetsExpandBudget(t *testing.T) {
 	}
 }
 
-// Copy-Item and Move-Item copy what a wildcard matches, each under its own
-// name, not a file named as the wildcard is; one that cannot be resolved is
-// unknown (#208). -LiteralPath takes it as written.
+// Copy-Item and Move-Item with a wildcard source are unknown, not a copy to
+// a file named as the wildcard is; -LiteralPath takes it as written (#208).
 func TestPowerShellTargetsCopyWildcard(t *testing.T) {
 	g := t.TempDir()
 	dst := filepath.Join(g, "dst")
@@ -517,8 +516,13 @@ func TestPowerShellTargetsCopyWildcard(t *testing.T) {
 		want         []Target
 		unknown      int
 	}{
-		{"Copy-Item *.go -Destination dst", g, []Target{{filepath.Join(dst, "a.go"), Copy}, {filepath.Join(dst, "b.go"), Copy}}, 0},
-		{"Copy-Item '" + g + "/*.go'", other, []Target{{filepath.Join(other, "a.go"), Copy}, {filepath.Join(other, "b.go"), Copy}}, 0},
+		{"Copy-Item a.go -Destination dst", g, []Target{{filepath.Join(dst, "a.go"), Copy}}, 0},
+		{"Copy-Item *.go -Destination dst", g, nil, 1},
+		{"Copy-Item a?go, b.go dst", g, []Target{{filepath.Join(dst, "b.go"), Copy}}, 1},
+		// The removal is Remove-Item's glob; the copy is unknown.
+		{"Move-Item *.go dst", g, []Target{{filepath.Join(g, "a.go"), Remove}, {filepath.Join(g, "b.go"), Remove}}, 1},
+		{"Copy-Item '" + g + "/*.go'", other, nil, 1},
+		{"Copy-Item '" + g + "/a.go'", other, []Target{{filepath.Join(other, "a.go"), Copy}}, 0},
 		{"Copy-Item -LiteralPath '*.go' -Destination dst", g, []Target{{filepath.Join(dst, "*.go"), Copy}}, 0},
 		{"cd $x; Copy-Item *.go -Destination '" + dst + "'", g, nil, 1},
 		{"cd " + strings.Repeat("a/", maxPath/2) + "; Copy-Item *.go -Destination '" + dst + "'", g, nil, 1},

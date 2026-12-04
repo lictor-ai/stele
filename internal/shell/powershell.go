@@ -1191,8 +1191,10 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 		dest := p.second(named, "destination", at)
 		if len(dest) == 0 {
 			// Into the current directory, each under its own name.
-			for _, n := range p.names(ps, lit) {
-				p.addTok(psTok{text: n, quoted: true}, Copy, true)
+			for _, s := range ps {
+				if n, ok := p.name(s, lit); ok {
+					p.addTok(psTok{text: n, quoted: true}, Copy, true)
+				}
 			}
 			return
 		}
@@ -1212,8 +1214,10 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 			dpath, dok := p.abs(dv)
 			if ok && dok && isDir(dpath) {
 				// Into a directory that is there: each under its own name.
-				for _, n := range p.names(ps, lit) {
-					p.res.add(filepath.Join(dpath, n), Copy)
+				for _, s := range ps {
+					if n, ok := p.name(s, lit); ok {
+						p.res.add(filepath.Join(dpath, n), Copy)
+					}
 				}
 				continue
 			}
@@ -1692,42 +1696,17 @@ func (p *psReader) glob(pattern string, k Kind) {
 	}
 }
 
-// names returns the names of the files the sources ps name, a wildcard's
-// matches unless lit. A source not known, or a wildcard not resolved or past
-// the glob budget, counts as unknown: the name as written is not what is
+// name is the name a source of Copy-Item or Move-Item is copied under. One
+// not known is unknown, and so is a wildcard unless lit: stele does not match
+// wildcards as PowerShell does here, and the name as written is not what is
 // copied (#208).
-func (p *psReader) names(ps []psTok, lit bool) []string {
-	var out []string
-	for _, s := range ps {
-		v, ok := p.value(s)
-		if !ok {
-			p.res.unknown++
-			continue
-		}
-		if lit || !strings.ContainsAny(v, "*?[") {
-			out = append(out, filepath.Base(psPath(v)))
-			continue
-		}
-		path, ok := p.abs(v)
-		if !ok {
-			p.res.unknown++
-			continue
-		}
-		matches, err := filepath.Glob(path)
-		if err != nil {
-			p.res.unknown++
-			continue
-		}
-		for _, m := range matches {
-			if p.res.globbed >= maxGlob { // as glob counts it
-				p.res.unknown++
-				break
-			}
-			p.res.globbed++
-			out = append(out, filepath.Base(m))
-		}
+func (p *psReader) name(s psTok, lit bool) (string, bool) {
+	v, ok := p.value(s)
+	if !ok || !lit && strings.ContainsAny(v, "*?[") {
+		p.res.unknown++
+		return "", false
 	}
-	return out
+	return filepath.Base(psPath(v)), true
 }
 
 // psPath is a PowerShell path in the OS's separators: PowerShell takes \ and
