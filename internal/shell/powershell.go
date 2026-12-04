@@ -42,7 +42,7 @@ func PowerShellTargets(command, cwd string) (ts []Target, unknown int) {
 		return nil, 1
 	}
 	r := &results{seen: map[string]int{}}
-	p := &psReader{res: r, vars: map[string]string{}, set: map[string]bool{}, dir: cwd, dirOK: cwd != ""}
+	p := &psReader{res: r, vars: map[string]string{}, set: map[string]bool{}, dir: clean(cwd), dirOK: cwd != ""}
 	p.run(command)
 	return r.out, r.unknown
 }
@@ -1714,10 +1714,10 @@ func (p *psReader) abs(v string) (string, bool) {
 		if home == "" || !p.res.expand(len(home)) {
 			return "", false
 		}
-		return filepath.Join(home, v[1:]), true
+		return short(filepath.Join(home, v[1:]))
 	}
 	if filepath.IsAbs(v) {
-		return filepath.Clean(v), true
+		return short(filepath.Clean(v))
 	}
 	if strings.HasPrefix(v, string(filepath.Separator)) || (len(v) >= 2 && v[1] == ':') {
 		return "", false
@@ -1725,5 +1725,5 @@ func (p *psReader) abs(v string) (string, bool) {
 	if !p.dirOK {
 		return "", false
 	}
-	return filepath.Join(p.dir, v), true
+	return join(p.dir, v, p.res)
 }

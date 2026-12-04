@@ -1748,7 +1748,7 @@ func TestTargetsExpandBudget(t *testing.T) {
 		"X='" + big + "'; echo" + strings.Repeat(" $X", 20000) + " > f",
 		"X='" + big + "'; echo" + strings.Repeat(` "${X}"`, 20000) + " > f",
 		"X='" + big + "'; " + strings.Repeat("X=$X$X; ", 30) + "echo > $X",
-		"cd '" + big + "'; echo" + strings.Repeat(" $PWD", 20000) + " > f",
+		"cd '" + big[:2000] + "'; echo" + strings.Repeat(" $PWD", 20000) + " > f", // a directory within maxPath
 		"echo" + strings.Repeat(" $BIG", 7000) + " > f",
 		spend + " echo" + strings.Repeat(" $BIG", 7000) + " > f",
 		spend + " echo" + strings.Repeat(" ~/", 20000) + " > f",
@@ -1774,10 +1774,12 @@ func TestTargetsExpandBudget(t *testing.T) {
 	if got, unknown := Targets(over, cwd); len(got) != 1 || filepath.Base(got[0].Path) != "b.go" || unknown != 2 {
 		t.Errorf("past the budget: %v, unknown %d; want b.go and 2 unknown", got, unknown)
 	}
-	// Within it, a long value named a few times is still read.
-	within := "X='" + strings.Repeat("a", 100<<10) + "'; echo" + strings.Repeat(" $X", 9) + " > $X.go"
-	if got, unknown := Targets(within, cwd); len(got) != 1 || unknown != 0 {
-		t.Errorf("within the budget: %d targets, unknown %d; want 1 and none", len(got), unknown)
+	// Within it, a long value named a few times is still read: the path it
+	// makes is longer than maxPath, so the one unknown is that path's.
+	x := strings.Repeat("a", 100<<10)
+	within := "X='" + x + "'; echo" + strings.Repeat(" $X", 9) + " > $X.go"
+	if r := globRun(within, cwd); len(r.out) != 0 || r.unknown != 1 || r.grown != 10*len(x) {
+		t.Errorf("within the budget: %d targets, unknown %d, expanded %d; want none, 1 and %d", len(r.out), r.unknown, r.grown, 10*len(x))
 	}
 }
 
@@ -1804,6 +1806,111 @@ func TestAbs(t *testing.T) {
 	}
 	if _, ok := Abs("", "a"); ok {
 		t.Error("a relative path with no directory resolved")
+	}
+}
+
+// join is filepath.Join for a clean, absolute directory, though it cleans
+// only the word (#203).
+func TestJoin(t *testing.T) {
+	dirs := []string{"/", "/a", "/a/b", "/a/b/c", "a/b", "."}
+	if runtime.GOOS == "windows" {
+		dirs = []string{`C:\`, `C:\a`, `C:\a\b`, `C:\a\b\c`, `\\h\s`, `\\h\s\a`, `\\h\s\a\b`, `C:`, `C:a`, `a\b`}
+	}
+	words := []string{"x", "x/y", "./x", ".", "./", "x/", "x//y", "x/.", "..", "../", "../..", "../../..",
+		"../../../..", "../x", "../../x/y", "x/../..", "x/../../y", "..x", "...", ".x", "a:b", "x/a:b",
+		`x\y`, `..\x`, `x\..\..`, "名/x"}
+	for _, dir := range dirs {
+		for _, word := range words {
+			want := filepath.Join(dir, word)
+			if got, ok := join(dir, word, &results{}); !ok || got != want {
+				t.Errorf("join(%q, %q) = %q, %v; want %q", dir, word, got, ok, want)
+			}
+		}
+	}
+}
+
+// A path longer than maxPath is unknown, never cut short: the directory cd
+// moves past it is unknown, and so is every relative path after, .. too, as
+// after any cd stele cannot follow (#203). An absolute path is still known.
+func TestTargetsMaxPath(t *testing.T) {
+	// fit is the name that makes cwd/name exactly maxPath bytes long.
+	fit := strings.Repeat("a", maxPath-len(cwd)-1)
+	deep := strings.Repeat("a/", (maxPath-len(cwd))/2+1)
+	root := filepath.ToSlash(cwd) // bash reads a backslash as an escape
+	for _, tt := range []struct {
+		command string
+		want    []Target
+		unknown int
+	}{
+		{"echo > " + fit, []Target{at(fit, Redirect)}, 0},
+		{"echo > " + fit + "b", nil, 1},
+		{"echo > " + fit + "/../b", []Target{at("b", Redirect)}, 0},
+		{"cd " + fit + "; echo > ../b", []Target{at("b", Redirect)}, 0},
+		{"cd " + fit + "b; echo > ../b", nil, 1},
+		{"cd " + deep + "; echo > f", nil, 1},
+		{"cd " + deep + "; cd ..; cd ..; echo > f", nil, 1},
+		{"cd " + deep + "; cd " + root + "; echo > f", nil, 1},
+		{"cd " + deep + "; echo > " + root + "/f", []Target{at("f", Redirect)}, 0},
+		{"(cd " + deep + "); echo > f", []Target{at("f", Redirect)}, 0},
+		{"cd " + fit[:len(fit)-2] + "; cd b; echo > f", nil, 1},
+		{"cd " + fit[:len(fit)-2] + "; cd b/..; echo > f", []Target{at(fit[:len(fit)-2]+"/f", Redirect)}, 0},
+	} {
+		got, unknown := Targets(tt.command, cwd)
+		if !slices.Equal(got, tt.want) || unknown != tt.unknown {
+			t.Errorf("%.30s…%s: %v, unknown %d; want %v, %d", tt.command, tt.command[max(0, len(tt.command)-30):], got, unknown, tt.want, tt.unknown)
+		}
+	}
+	// The directory is copied into each path resolved against it, within
+	// maxJoined: 100 copies of a directory near maxPath fit, 300 do not.
+	for _, tt := range []struct {
+		n       int
+		unknown bool
+	}{{100, false}, {300, true}} {
+		got, unknown := Targets(deepDir+strings.Repeat("echo > f; ", tt.n), cwd)
+		if len(got) != 1 || filepath.Base(got[0].Path) != "f" || (unknown > 0) != tt.unknown {
+			t.Errorf("%d targets in a deep directory: %v, unknown %d", tt.n, got, unknown)
+		}
+	}
+	// An absolute path past it is unknown too.
+	long := filepath.Join(cwd, strings.Repeat("a", maxPath))
+	if got, unknown := Targets("echo > "+filepath.ToSlash(long), cwd); len(got) != 0 || unknown != 1 {
+		t.Errorf("an absolute path of %d bytes: %v, unknown %d; want none, 1", len(long), got, unknown)
+	}
+}
+
+// deepDir is a cd to a directory a few bytes short of maxPath: each target or
+// cd after it costs that much again if the directory is cleaned each time.
+var deepDir = "cd " + strings.Repeat("a/", (maxPath-len(cwd)-8)/2) + "; "
+
+// fill repeats unit to fill a command of nearly maxCommand bytes after prefix.
+func fill(prefix, unit string) string {
+	return prefix + strings.Repeat(unit, (maxCommand-1-len(prefix))/len(unit))
+}
+
+// Resolving against a deep directory cleans each word, not the directory
+// again at each cd and target: cd a; echo > f repeated to the length of a
+// command took 8 s (#203). The bytes cleaned are counted, not timed: twice
+// the command's, and the bytes variables expanded to, which maxExpand bounds.
+func TestTargetsDeepDirLinear(t *testing.T) {
+	n := maxCommand / len("{ X=b; cd a; } > $X/f 2> g; ")
+	for _, command := range []string{
+		fill("", "cd a; echo > f; "),
+		fill("", "cd a; "),
+		fill("", "cd a/b/..; "),
+		strings.Repeat("{ X=b; cd a; ", n) + strings.Repeat("} > $X/f 2> g; ", n),
+		fill("", "cd b; { cat <<E; } <<F\nE\nF\n"),
+		fill(deepDir, "echo > f; "),
+		fill(deepDir, "cd ..; cd a; "),
+		fill(deepDir, "cd a/..; "),
+		fill(deepDir, "cd ../a; echo > ../b; "),
+		fill(deepDir, "(cd a); "),
+		fill(deepDir, "cd a:b; cd ..; "),
+		fill(deepDir, "echo > $PWD/f; "),
+	} {
+		r := globRun(command, cwd)
+		if r.cleaned > 2*len(command)+r.grown {
+			t.Errorf("%.20s…%s (%d bytes): %d bytes cleaned", command, command[len(command)-20:], len(command), r.cleaned)
+		}
 	}
 }
 

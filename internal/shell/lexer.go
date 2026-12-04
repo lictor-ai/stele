@@ -1840,7 +1840,7 @@ func (p *parser) cd(args []word) {
 	if p.dirOK {
 		dir = p.dir
 	}
-	if to, ok := Abs(dir, args[0].text); ok {
+	if to, ok := abs(dir, args[0].text, p.res); ok {
 		p.dir = to
 	} else {
 		p.dirOK = false
@@ -2116,7 +2116,7 @@ func (p *parser) resolve(w word) (string, bool) {
 	if p.dirOK {
 		dir = p.dir
 	}
-	return Abs(dir, w.text)
+	return abs(dir, w.text, p.res)
 }
 
 // maxGlobEntries caps the directory entries a command's globs read, in all, and

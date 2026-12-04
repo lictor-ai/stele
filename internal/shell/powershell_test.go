@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -442,7 +443,7 @@ func TestPowerShellTargetsExpandBudget(t *testing.T) {
 			spend + "echo 1 > \"" + strings.Repeat("$env:BIG", 7000) + "\"",
 			spend + "echo 1 > \"" + strings.Repeat("$HOME", 7000) + "\"",
 			spend + strings.Repeat("echo 1 > ~/x; ", 7000),
-			"cd '" + big + "'; echo 1 > \"" + strings.Repeat("$PWD", 20000) + "\"",
+			"cd '" + big[:2000] + "'; echo 1 > \"" + strings.Repeat("$PWD", 20000) + "\"", // a directory within maxPath
 		} {
 			clear(reads)
 			r := &results{seen: map[string]int{}}
@@ -485,10 +486,63 @@ func TestPowerShellTargetsExpandBudget(t *testing.T) {
 	if got, unknown := PowerShellTargets(over, cwd); len(got) != 1 || filepath.Base(got[0].Path) != "b.go" || unknown == 0 {
 		t.Errorf("past the budget: %v, unknown %d; want b.go and unknown", got, unknown)
 	}
-	// Within it, a long value named a few times is still read.
-	within := "$x = '" + strings.Repeat("a", 100<<10) + "'; Set-Content -Path \"" + strings.Repeat("$x", 9) + ".go\" -Value 1"
-	if got, unknown := PowerShellTargets(within, cwd); len(got) != 1 || unknown != 0 {
-		t.Errorf("within the budget: %d targets, unknown %d; want 1 and none", len(got), unknown)
+	// Within it, a long value named a few times is still read: the path it
+	// makes is longer than maxPath, so the one unknown is that path's.
+	x := strings.Repeat("a", 100<<10)
+	within := "$x = '" + x + "'; Set-Content -Path \"" + strings.Repeat("$x", 9) + ".go\" -Value 1"
+	r := &results{seen: map[string]int{}}
+	(&psReader{res: r, vars: map[string]string{}, set: map[string]bool{}, dir: cwd, dirOK: true}).run(within)
+	if len(r.out) != 0 || r.unknown != 1 || r.grown != 9*len(x) {
+		t.Errorf("within the budget: %d targets, unknown %d, expanded %d; want none, 1 and %d", len(r.out), r.unknown, r.grown, 9*len(x))
+	}
+}
+
+// A path longer than maxPath is unknown, never cut short, as in bash: the
+// directory Set-Location or Push-Location moves past it too, and Pop-Location
+// goes back to the one it left (#203).
+func TestPowerShellTargetsMaxPath(t *testing.T) {
+	fit := strings.Repeat("a", maxPath-len(cwd)-1)
+	deep := strings.Repeat("a/", (maxPath-len(cwd))/2+1)
+	for _, tt := range []struct {
+		command string
+		want    []Target
+		unknown int
+	}{
+		{"Set-Content " + fit + " x", []Target{at(fit, Redirect)}, 0},
+		{"Set-Content " + fit + "b x", nil, 1},
+		{"Set-Location " + fit + "b; Set-Content ../f x", nil, 1},
+		{"Set-Location " + deep + "; Set-Content f x", nil, 1},
+		{"cd " + deep + "; cd ..; cd ..; echo 1 > f", nil, 1},
+		{"Push-Location " + deep + "; Set-Content f x", nil, 1},
+		{"Push-Location " + deep + "; Pop-Location; Set-Content f x", []Target{at("f", Redirect)}, 0},
+		{"cd " + fit[:len(fit)-2] + "; cd b/..; echo 1 > f", []Target{at(fit[:len(fit)-2]+"/f", Redirect)}, 0},
+	} {
+		got, unknown := PowerShellTargets(tt.command, cwd)
+		if !slices.Equal(got, tt.want) || unknown != tt.unknown {
+			t.Errorf("%.30s…%s: %v, unknown %d; want %v, %d", tt.command, tt.command[max(0, len(tt.command)-30):], got, unknown, tt.want, tt.unknown)
+		}
+	}
+}
+
+// Resolving against a deep directory cleans each path, not the directory
+// again at each Set-Location and target (#203), as in bash.
+func TestPowerShellTargetsDeepDirLinear(t *testing.T) {
+	for _, command := range []string{
+		fill("", "Set-Location a; Set-Content f x; "),
+		fill("", "cd a; echo 1 > f; "),
+		fill("", "Push-Location a; echo 1 > f; "),
+		fill("", "cd a; "),
+		fill(deepDir, "echo 1 > f; "),
+		fill(deepDir, "cd ..; cd a; "),
+		fill(deepDir, "Push-Location a; Pop-Location; "),
+		fill(deepDir, "cd ../a; echo 1 > ../b; "),
+		fill(deepDir, `echo 1 > "$PWD/f"; `),
+	} {
+		r := &results{seen: map[string]int{}}
+		(&psReader{res: r, vars: map[string]string{}, set: map[string]bool{}, dir: cwd, dirOK: true}).run(command)
+		if r.cleaned > 2*len(command)+r.grown {
+			t.Errorf("%.20s…%s (%d bytes): %d bytes cleaned", command, command[len(command)-20:], len(command), r.cleaned)
+		}
 	}
 }
 
