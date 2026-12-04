@@ -2173,9 +2173,11 @@ func (p *parser) add(w word, k Kind) {
 
 // resolve returns w's absolute path. A path Git Bash would write under
 // another name is unknown (#202, #207).
+// Only the word is checked: the directory was checked when cd resolved it,
+// and the one the command starts in comes from the system.
 func (p *parser) resolve(w word) (string, bool) {
 	path, ok := p.abs(w)
-	if !ok || remapped(path) {
+	if !ok || p.remapped(w.text, false) {
 		return "", false
 	}
 	return path, true
@@ -2193,18 +2195,32 @@ func (p *parser) abs(w word) (string, bool) {
 	return abs(dir, w.text, p.res)
 }
 
-// remapped reports whether Git Bash would write path under another name: on
-// Windows it writes a control character or one of " * : < > ? | in a name as
-// U+F000 plus that character, as Windows forbids them.
-func remapped(path string) bool {
+// remapped reports whether Git Bash would write the path word names under
+// another name: on Windows it writes a control character or one of
+// " * : < > ? | in a name as U+F000 plus that character, as Windows forbids
+// them. A leading drive, C:, is not a name. pattern skips a glob's *, ? and
+// […], which match names rather than being written.
+func (p *parser) remapped(word string, pattern bool) bool {
 	if !windows {
 		return false
 	}
-	v := len(filepath.VolumeName(path))
-	if v == 0 && len(path) >= 2 && letter(path[0]) && path[1] == ':' {
-		v = 2 // the drive, as Abs writes it, read where filepath is not Windows' (tests)
+	p.res.named += len(word)
+	if len(word) >= 2 && letter(word[0]) && word[1] == ':' {
+		word = word[2:]
 	}
-	for _, c := range []byte(path[v:]) {
+	for i := 0; i < len(word); i++ {
+		c := word[i]
+		if pattern {
+			if c == '*' || c == '?' {
+				continue
+			}
+			if c == '[' {
+				if j := strings.IndexByte(word[i+1:], ']'); j >= 0 {
+					i += j + 1
+					continue
+				}
+			}
+		}
 		if c < 0x20 || strings.IndexByte(`"*:<>?|`, c) >= 0 {
 			return true
 		}
@@ -2238,6 +2254,11 @@ func (p *parser) glob(pattern string) (matches []string, ok bool) {
 	abs, ok := p.abs(word{text: pattern})
 	if !ok || p.res.globbed >= maxGlob {
 		return nil, false
+	}
+	// Fixed text Git Bash looks up under another name matches nothing: the
+	// word stays as written, and is unknown (#207).
+	if p.remapped(pattern, true) {
+		return nil, true
 	}
 	vol := filepath.VolumeName(abs)
 	sep := string(filepath.Separator)

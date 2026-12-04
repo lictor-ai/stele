@@ -27,14 +27,14 @@ func at(rel string, k Kind) Target {
 	return Target{Path: filepath.Join(cwd, filepath.FromSlash(rel)), Kind: k}
 }
 
-// written drops from want the targets Git Bash would write under another
-// name, as a glob matching nothing on Windows (#207), and counts them: those
-// are unknown.
+// written drops from want, on Windows, the targets holding a * or ?, as a
+// glob matching nothing, which Git Bash writes under another name (#207), and
+// counts them: those are unknown.
 func written(want []Target) ([]Target, int) {
 	var out []Target
 	n := 0
 	for _, t := range want {
-		if remapped(t.Path) {
+		if windows && strings.ContainsAny(t.Path, "*?") {
 			n++
 			continue
 		}
@@ -1129,6 +1129,25 @@ func TestTargetsAnsiC(t *testing.T) {
 	}
 }
 
+// Checking for names Git Bash remaps costs the word, not the directory it
+// resolves in: a cd before each target grows the directory, which checked
+// every time made a long command quadratic (#207). The bytes checked are
+// counted, not timed.
+func TestTargetsRemappedLinear(t *testing.T) {
+	old := windows
+	windows = true
+	t.Cleanup(func() { windows = old })
+	for _, command := range []string{
+		strings.Repeat("cd a; echo > f; ", 16<<10),
+		strings.Repeat("cd a; cp x y/; ", 16<<10),
+	} {
+		r := globRun(command, cwd)
+		if r.named == 0 || r.named > len(command) {
+			t.Errorf("%.20q… (%d bytes): checked %d bytes for remapped names", command, len(command), r.named)
+		}
+	}
+}
+
 // With no directory to resolve against, a relative target is unknown.
 func TestTargetsNoCwd(t *testing.T) {
 	got, unknown := Targets("echo > a", "")
@@ -1169,15 +1188,36 @@ func TestTargetsGlob(t *testing.T) {
 	// No match: the word stays as written, as in bash; unknown on Windows,
 	// where Git Bash writes its star as another character.
 	got, unknown := Targets("sed -i s/a/b/ src/*.ts", dir)
-	want, n := written([]Target{{Path: filepath.Join(dir, "src", "*.ts"), Kind: SedInPlace}})
+	want, n := []Target{{Path: filepath.Join(dir, "src", "*.ts"), Kind: SedInPlace}}, 0
+	if runtime.GOOS == "windows" {
+		want, n = nil, 1
+	}
 	if diff := cmp.Diff(want, got); diff != "" || unknown != n {
 		t.Errorf("no match (-want +got):\n%s, unknown %d, want %d", diff, unknown, n)
 	}
 	// A quoted star is a character.
 	got, unknown = Targets(`echo > "src/*.go"`, dir)
-	want, n = written([]Target{{Path: filepath.Join(dir, "src", "*.go"), Kind: Redirect}})
+	want, n = []Target{{Path: filepath.Join(dir, "src", "*.go"), Kind: Redirect}}, 0
+	if runtime.GOOS == "windows" {
+		want, n = nil, 1
+	}
 	if diff := cmp.Diff(want, got); diff != "" || unknown != n {
 		t.Errorf("quoted (-want +got):\n%s, unknown %d, want %d", diff, unknown, n)
+	}
+	// Fixed text Git Bash looks up under another name matches nothing, even
+	// where Windows has it, as a file's stream: unknown there (#207).
+	if runtime.GOOS == "windows" {
+		if err := os.WriteFile(filepath.Join(dir, "src", "a.go:s"), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, unknown = Targets("rm */a.go:s", dir)
+	want, n = []Target{{Path: filepath.Join(dir, "*", "a.go:s"), Kind: Remove}}, 0
+	if runtime.GOOS == "windows" {
+		want, n = nil, 1
+	}
+	if diff := cmp.Diff(want, got); diff != "" || unknown != n {
+		t.Errorf("remapped fixed text (-want +got):\n%s, unknown %d, want %d", diff, unknown, n)
 	}
 }
 
@@ -1783,7 +1823,7 @@ func TestTargetsGlobTooLong(t *testing.T) {
 			var targets []string
 			unknown := tt.unknown
 			for _, rel := range tt.targets {
-				if remapped(filepath.Join(d, filepath.FromSlash(rel))) {
+				if windows && strings.ContainsAny(rel, "*?") {
 					unknown++
 				} else {
 					targets = append(targets, rel)
@@ -1798,7 +1838,9 @@ func TestTargetsGlobTooLong(t *testing.T) {
 }
 
 // On Windows a segment can name a file's stream, 255 UTF-16 units each for the
-// name and the stream: 1,531 bytes of UTF-8 that exist (#143).
+// name and the stream: 1,531 bytes of UTF-8 that exist, not too long (#143).
+// Git Bash looks the colon up as another character, so the glob matches
+// nothing, and the word is unknown (#207).
 func TestTargetsGlobStream(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("streams are NTFS's")
@@ -1817,10 +1859,12 @@ func TestTargetsGlobStream(t *testing.T) {
 	if len(name+":"+stream) <= maxName {
 		t.Fatalf("a segment of %d bytes is not past maxName", len(name+":"+stream))
 	}
+	if tooLong(name + ":" + stream) {
+		t.Errorf("a stream that exists is too long")
+	}
 	got, unknown := Targets("rm */"+name+":"+stream, dir)
-	want := filepath.Join(dir, "d0", name+":"+stream)
-	if len(got) != 1 || got[0].Path != want || unknown != 0 {
-		t.Errorf("targets %v, unknown %d; want the stream in d0", got, unknown)
+	if len(got) != 0 || unknown != 1 {
+		t.Errorf("targets %v, unknown %d; want none, 1 unknown", got, unknown)
 	}
 }
 
