@@ -1008,6 +1008,86 @@ func TestTargetsContinuationLinear(t *testing.T) {
 	}
 }
 
+// $'…' decodes bash 5.2's escapes, as Git Bash does (#202). One whose result
+// is not certain, as a NUL that ends the string, a byte past ASCII or \x with
+// no digit, makes the word unknown.
+func TestTargetsAnsiC(t *testing.T) {
+	R := Redirect
+	tests := []struct {
+		os      string // "" for every system, else "windows" or "unix"
+		command string
+		want    []Target
+		unknown int
+	}{
+		{command: `echo > $'a\x41b'`, want: []Target{at("aAb", R)}},
+		{command: `echo > $'a\x414'`, want: []Target{at("aA4", R)}},
+		{command: `echo > $'a\X41b'`, want: []Target{at(`a\X41b`, R)}, os: "unix"},
+		{command: `echo > $'a\101b'`, want: []Target{at("aAb", R)}},
+		{command: `echo > $'a\1018'`, want: []Target{at("aA8", R)}},
+		{command: `echo > $'a\'b'`, want: []Target{at("a'b", R)}},
+		{command: `echo > $'a\u` + `0041b'`, want: []Target{at("aAb", R)}},
+		{command: `echo > $'a\u41'`, want: []Target{at("aA", R)}},
+		{command: `echo > $'a\U00000041b'`, want: []Target{at("aAb", R)}},
+		{command: `echo > $'a\U000000411'`, want: []Target{at("aA1", R)}},
+		{command: `echo > $'a\?b' $'\"'`, want: []Target{at("a?b", R)}, os: "unix"},
+		{command: `echo > $'a\\b'`, want: []Target{at(`a\b`, R)}, os: "unix"},
+		// An escape bash does not know keeps its backslash.
+		{command: `echo > $'a\zb'`, want: []Target{at(`a\zb`, R)}, os: "unix"},
+		{command: `echo > $'a\8b'`, want: []Target{at(`a\8b`, R)}, os: "unix"},
+		{command: "echo > $'a\\\nb'", want: []Target{at("a\\\nb", R)}, os: "unix"},
+		// Control characters: bash writes them; Git Bash writes another
+		// character in their place, so on Windows the name is unknown.
+		{command: `echo > $'a\nb'`, want: []Target{at("a\nb", R)}, os: "unix"},
+		{command: `echo > $'a\tb'`, want: []Target{at("a\tb", R)}, os: "unix"},
+		{command: `echo > $'a\eb\Ec\ad\be\ff\vg\rh'`, want: []Target{at("a\x1bb\x1bc\ad\be\ff\vg\rh", R)}, os: "unix"},
+		{command: `echo > $'a\cAb\czc'`, want: []Target{at("a\x01b\x1ac", R)}, os: "unix"},
+		{command: `echo > $'a\x4g'`, want: []Target{at("a\x04g", R)}, os: "unix"},
+		{command: `echo > $'a\18'`, want: []Target{at("a\x018", R)}, os: "unix"},
+		{command: `echo > $'a\nb'`, unknown: 1, os: "windows"},
+		{command: `echo > $'a\tb'`, unknown: 1, os: "windows"},
+		{command: `echo > $'a\cAb'`, unknown: 1, os: "windows"},
+		{command: "echo > \"a\tb\"", unknown: 1, os: "windows"},
+		// Not certain: unknown.
+		{command: `echo > $'a\0b'`, unknown: 1},
+		{command: `echo > $'a\400'`, unknown: 1},
+		{command: `echo > $'a\777'`, unknown: 1},
+		{command: `echo > $'a\xff'`, unknown: 1},
+		{command: `echo > $'a\xg'`, unknown: 1},
+		{command: `echo > $'a\x'`, unknown: 1},
+		{command: `echo > $'a\u'`, unknown: 1},
+		{command: `echo > $'a\u` + `00e9'`, unknown: 1},
+		{command: `echo > $'a\u41b'`, unknown: 1},
+		{command: `echo > $'a\U0001F600'`, unknown: 1},
+		{command: `echo > $'a\c@'`, unknown: 1},
+		{command: `echo > $'a\c?'`, unknown: 1},
+		{command: `echo > $'a\c1'`, unknown: 1},
+		{command: `echo > $'a\c\\x'`, unknown: 1},
+		// A heredoc ends at its decoded delimiter.
+		{command: "cat <<$'E\\x4fF'\necho > a\nEOF\necho > b", want: []Target{at("b", R)}},
+		{command: "cat <<$'E\\0F'\necho > a\nE\necho > b", unknown: 1},
+		// A nested script is read as decoded.
+		{command: `bash -c $'echo > a\necho > b'`, want: []Target{at("a", R), at("b", R)}},
+		{command: `bash -c $'echo > \x61'`, want: []Target{at("a", R)}},
+		{command: `eval $'echo > a\x3b echo > b'`, want: []Target{at("a", R), at("b", R)}},
+		// And the CR LF guard sees the decoded text.
+		{command: `echo > a; bash -c $'X=a; X\\\r\n=b; echo > $X.f'`, want: []Target{at("a", R)}, unknown: 1},
+		{command: `X=$'\\\r\n'; eval "echo > c${X}d"`, unknown: 1},
+		{command: `echo > a; eval $'echo > b\\\r\nc'`, want: []Target{at("a", R)}, unknown: 1},
+	}
+	for _, tt := range tests {
+		if tt.os == "unix" && runtime.GOOS == "windows" || tt.os == "windows" && runtime.GOOS != "windows" {
+			continue
+		}
+		got, unknown := Targets(tt.command, cwd)
+		if diff := cmp.Diff(tt.want, got); diff != "" {
+			t.Errorf("Targets(%q) (-want +got):\n%s", tt.command, diff)
+		}
+		if unknown != tt.unknown {
+			t.Errorf("Targets(%q): unknown = %d, want %d", tt.command, unknown, tt.unknown)
+		}
+	}
+}
+
 // With no directory to resolve against, a relative target is unknown.
 func TestTargetsNoCwd(t *testing.T) {
 	got, unknown := Targets("echo > a", "")
