@@ -42,9 +42,14 @@ func PowerShellTargets(command, cwd string) (ts []Target, unknown int) {
 		return nil, 1
 	}
 	r := &results{seen: map[string]int{}}
+	// A bash -c in it sources BASH_ENV first, which the command may set
+	// ($env:BASH_ENV), and which may set IFS (#224); readBash looks for
+	// one in the environment.
+	r.ifs = strings.Contains(command, "BASH_ENV")
+	from := r.ifs
 	p := &psReader{res: r, vars: map[string]string{}, set: map[string]bool{}, dir: clean(cwd), dirOK: cwd != ""}
 	p.run(command)
-	if r.ifs {
+	if r.ifs && !from {
 		// A bash script in it noted IFS as set: read it again with IFS
 		// set from the start, as Targets does (#224).
 		r = &results{seen: map[string]int{}, ifs: true}

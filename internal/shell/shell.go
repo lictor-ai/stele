@@ -84,6 +84,7 @@ func Targets(command, cwd string) (ts []Target, unknown int) {
 // budgets of its own, so a command costs at most twice its reading (#224).
 func readCommand(command, cwd string, ifs bool) *results {
 	r := &results{seen: map[string]int{}, ifs: ifs}
+	r.bashEnv()
 	r.readIFS(command)
 	from := r.ifs
 	p := &parser{src: command, res: r, vars: map[string]string{}, dyn: map[string]bool{}, dir: clean(cwd), dirOK: cwd != ""}
@@ -133,10 +134,23 @@ type results struct {
 }
 
 // readIFS notes a bash script about to be read that names IFS, a line
-// continuation inside the name too. bash takes none from the environment.
+// continuation inside the name too, or BASH_ENV, the script a bash -c
+// sources first, which may set IFS. bash takes no IFS from the environment.
 // A name an expansion builds is noted where the parser assigns or forgets it.
 func (r *results) readIFS(script string) {
-	if !r.ifs && strings.Contains(joinLines(script), "IFS") {
+	if r.ifs {
+		return
+	}
+	if s := joinLines(script); strings.Contains(s, "IFS") || strings.Contains(s, "BASH_ENV") {
+		r.ifs = true
+	}
+}
+
+// bashEnv notes a BASH_ENV in stele's own environment: the agent's bash -c,
+// the command itself, and a bash -c in it source that script first, which
+// may set IFS, and stele does not read it.
+func (r *results) bashEnv() {
+	if r.env("BASH_ENV") != "" {
 		r.ifs = true
 	}
 }

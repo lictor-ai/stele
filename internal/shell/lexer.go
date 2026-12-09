@@ -1558,6 +1558,7 @@ func readBash(res *results, script, dir string, dirOK bool, depth int, dyn, fold
 	if crlfContinued(script) {
 		return false
 	}
+	res.bashEnv()
 	res.readIFS(script)
 	q := &parser{src: script, res: res, vars: map[string]string{}, dyn: dyn, fold: fold, dir: dir, dirOK: dirOK, depth: depth}
 	// A shell of its own: what it assigns is not this one's (#198).

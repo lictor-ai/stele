@@ -200,6 +200,12 @@ func TestTargetsSplitExpansion(t *testing.T) {
 		// A trap's action runs later, as eval does.
 		{command: `X=IF; trap "${X}S=x" DEBUG; Y=axb; rm $Y`, unknown: 1},
 		{command: "X=IF; trap `echo ${X}S=x` DEBUG; Y=axb; rm $Y", unknown: 1},
+		// A bash -c sources BASH_ENV first, which may set IFS.
+		{command: `BASH_ENV=./e.sh bash -c 'Y=axb; rm $Y'`, unknown: 1},
+		{command: `export BASH_ENV=./e.sh; bash -c 'Y=axb; rm $Y'`, unknown: 1},
+		{command: `env BASH_ENV=./e.sh bash -c 'Y=axb; rm $Y'`, unknown: 1},
+		{command: `X=./e.sh; export BASH_ENV=$X; bash -c 'Y=axb; rm $Y'`, unknown: 1},
+		{command: "export BASH_\\\nENV=./e.sh; bash -c 'Y=axb; rm $Y'", unknown: 1},
 		// A sourced script may set IFS.
 		{command: `source f; Y=axb; rm $Y`, unknown: 1},
 		{command: `. ./f; Y=axb; rm $Y`, unknown: 1},
@@ -250,6 +256,35 @@ func TestTargetsGlobMarkInDirectory(t *testing.T) {
 func TestPowerShellBashLateIFS(t *testing.T) {
 	dir := t.TempDir()
 	command := `bash -c 'for i in 1 2; do Y=axb; rm $Y; X=IF; declare ${X}S=x; done'`
+	if got, unknown := PowerShellTargets(command, dir); len(got) != 0 || unknown != 1 {
+		t.Errorf("PowerShellTargets(%q) = %v, unknown %d; want none, unknown 1", command, got, unknown)
+	}
+}
+
+// A BASH_ENV in stele's own environment is sourced first by the agent's
+// bash -c and by a bash -c in the command: stele does not read it, so every
+// unquoted expansion is unknown, a quoted one still known (#224).
+func TestTargetsBashEnvFromEnvironment(t *testing.T) {
+	dir := t.TempDir()
+	env(t, map[string]string{"BASH_ENV": filepath.Join(dir, "e.sh")})
+	for _, command := range []string{`Y=axb; rm $Y`, `bash -c 'Y=axb; rm $Y'`} {
+		if got, unknown := Targets(command, dir); len(got) != 0 || unknown != 1 {
+			t.Errorf("Targets(%q) = %v, unknown %d; want none, unknown 1", command, got, unknown)
+		}
+	}
+	if got, unknown := PowerShellTargets(`bash -c 'Y=axb; rm $Y'`, dir); len(got) != 0 || unknown != 1 {
+		t.Errorf("PowerShellTargets = %v, unknown %d; want none, unknown 1", got, unknown)
+	}
+	want := []Target{{Path: filepath.Join(dir, "axb"), Kind: Remove}}
+	if got, unknown := Targets(`Y=axb; rm "$Y"`, dir); !cmp.Equal(got, want) || unknown != 0 {
+		t.Errorf("quoted: %v, unknown %d; want %v", got, unknown, want)
+	}
+}
+
+// A PowerShell command that sets BASH_ENV for a bash -c in it (#224).
+func TestPowerShellBashEnvSet(t *testing.T) {
+	dir := t.TempDir()
+	command := `$env:BASH_ENV = 'e.sh'; bash -c 'Y=axb; rm $Y'`
 	if got, unknown := PowerShellTargets(command, dir); len(got) != 0 || unknown != 1 {
 		t.Errorf("PowerShellTargets(%q) = %v, unknown %d; want none, unknown 1", command, got, unknown)
 	}
