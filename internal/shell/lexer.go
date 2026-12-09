@@ -2413,8 +2413,9 @@ func (p *parser) eachRole(cmd string, base []word, ms []string, dir bool) {
 	// Each role adds the match into every other, a pair for each ordered two
 	// of the matches, and the sources into each: only while all that fits a
 	// quarter of the targets left, or later writes would not be seen.
+	// A source that is a glob is expanded again in each role: matches only.
 	n, b := len(ms), len(base)
-	if n > maxRoles || n*(n-1+b)+n+b > (maxTargets-len(p.res.out))/4 {
+	if n > maxRoles || n*(n-1+b)+n+b > (maxTargets-len(p.res.out))/4 || slices.ContainsFunc(base, func(w word) bool { return w.glob }) {
 		for _, s := range base {
 			if cmd == "mv" {
 				p.add(s, Remove)

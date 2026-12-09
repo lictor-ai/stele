@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"testing"
 
@@ -31,12 +32,33 @@ func TestTargetsGlobFolderOrDestination(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	var srcGo []string // sorted, as the glob matches them
+	for i := range 40 {
+		srcGo = append(srcGo, fmt.Sprint("f", i, ".go"))
+		if err := os.MkdirAll(filepath.Join(dir, "wide", "src"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "wide", "src", srcGo[i]), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, d := range []string{"wide/d1", "wide/d2"} {
+		if err := os.MkdirAll(filepath.Join(dir, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sort.Strings(srcGo)
 	type target struct {
 		path string // relative to dir
 		kind Kind
 	}
 	rm := func(p string) target { return target{p, Remove} }
 	cp := func(p string) target { return target{p, Copy} }
+	var one []target // cp src/*.go d1: each source into the one match
+	for _, f := range srcGo {
+		one = append(one, cp("wide/d1/"+f))
+	}
+	one = append(one, target{"wide/x.go", Redirect})
 	tests := []struct {
 		os      string // "" for every system, else "windows" or "unix"
 		cwd     string // relative to dir
@@ -107,13 +129,17 @@ func TestTargetsGlobFolderOrDestination(t *testing.T) {
 		{command: `cp n1 m/d[1-8]; echo > zz.go`, want: []target{cp("m/d1"), cp("m/d2"), cp("m/d3"), cp("m/d4"), cp("m/d5"), cp("m/d6"), cp("m/d7"), cp("m/d8"), {"zz.go", Redirect}}, unknown: 1},
 		{command: `cp n1 n2 m/d[1-8]; echo > m/d8/r.go`, want: []target{cp("m/d1"), cp("m/d2"), cp("m/d3"), cp("m/d4"), cp("m/d5"), cp("m/d6"), cp("m/d7"), cp("m/d8"), {"m/d8/r.go", Redirect}}, unknown: 1},
 		{command: `mv n1 n2 m/d[1-8]; echo > zz.go`, want: []target{rm("n1"), rm("n2"), rm("m/d1"), rm("m/d2"), rm("m/d3"), rm("m/d4"), rm("m/d5"), rm("m/d6"), rm("m/d7"), rm("m/d8"), {"zz.go", Redirect}}, unknown: 1},
+		// A glob among the sources is expanded in each role: the matches
+		// only, so the 40 files cannot crowd out the redirect after them.
+		{cwd: "wide", command: `cp src/*.go d[12]; echo > x.go`, want: []target{cp("wide/d1"), cp("wide/d2"), {"wide/x.go", Redirect}}, unknown: 1},
+		{cwd: "wide", command: `cp src/*.go d1; echo > x.go`, want: one},
 		// The last may be a file: bash fails for several sources, stele
 		// reports the file, what mv removes, and each folder.
 		{command: `cp x [bf]*`, want: []target{cp("b1/x"), cp("b1/b2"), cp("b1/file.txt"), cp("b2/x"), cp("b2/b1"), cp("b2/file.txt"), cp("file.txt")}, unknown: 1},
 		{command: `mv x [bf]*`, want: []target{rm("x"), cp("b1/x"), rm("b2"), cp("b1/b2"), rm("file.txt"), cp("b1/file.txt"), cp("b2/x"), rm("b1"), cp("b2/b1"), cp("b2/file.txt")}, unknown: 1},
 		// Past maxRoles matches the matches themselves are reported.
-		{command: `cp x ?*`, want: []target{cp("abc"), cp("b1"), cp("b2"), cp("dash"), cp("file.txt"), cp("m"), cp("mix"), cp("plus"), cp("st.json"), cp("st_old")}, unknown: 1},
-		{command: `mv x ?*`, want: []target{rm("x"), rm("abc"), rm("b1"), rm("b2"), rm("dash"), rm("file.txt"), rm("m"), rm("mix"), rm("plus"), rm("st.json"), rm("st_old")}, unknown: 1},
+		{command: `cp x ?*`, want: []target{cp("abc"), cp("b1"), cp("b2"), cp("dash"), cp("file.txt"), cp("m"), cp("mix"), cp("plus"), cp("st.json"), cp("st_old"), cp("wide")}, unknown: 1},
+		{command: `mv x ?*`, want: []target{rm("x"), rm("abc"), rm("b1"), rm("b2"), rm("dash"), rm("file.txt"), rm("m"), rm("mix"), rm("plus"), rm("st.json"), rm("st_old"), rm("wide")}, unknown: 1},
 		// A file and a folder: bash runs mv x st.json st_old.
 		{command: `mv x st*`, want: []target{rm("x"), rm("st_old"), cp("st.json"), cp("st_old/x"), cp("st_old/st.json")}, unknown: 1},
 		{command: `ln x y st*`, want: []target{cp("st.json"), cp("st_old/x"), cp("st_old/y"), cp("st_old/st.json")}, unknown: 1},
