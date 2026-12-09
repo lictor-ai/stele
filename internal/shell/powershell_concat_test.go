@@ -128,6 +128,12 @@ func TestPowerShellConcat(t *testing.T) {
 		{`$y='a'; ($y, $z) = 1, 2; echo x > $y`, nil, 1},
 		{`$y='a'; echo a = b; echo x > $y`, []tg{{"a", Redirect}}, 0},
 		{`Set-Content out.txt = x`, []tg{{"out.txt", Redirect}}, 0},
+		// The right side runs first: a group in it may assign the variable too.
+		{`$n='a'; $y, $n = ($n = 'q'), 'b'; Set-Content $n y`, nil, 1},
+		{`$n='a'; ($y, $n) = ($n = 'q'), 'b'; Set-Content $n y`, nil, 1},
+		{`$n='a'; $n = ($n = 'q') + 'r'; Set-Content $n y`, nil, 1},
+		{`$n='a'; $n = ($n = 'q'); Set-Content $n y`, nil, 1},
+		{`$n='a'; $n += ($n = 'q'); Set-Content $n y`, nil, 1},
 		// Others stay known.
 		{`$m='ok'; [int]$n=1; echo x > $m`, []tg{{"ok", Redirect}}, 0},
 		{`New-Variable n 'z'; $n='ab'; echo x > $n`, []tg{{"ab", Redirect}}, 0},

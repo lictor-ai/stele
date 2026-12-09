@@ -1373,15 +1373,13 @@ func (p *psReader) statement(st psStmt) {
 		multi = multi && (w.kind == psGroupK || strings.IndexByte(w.text, 0) >= 0) // all variables
 	}
 	if multi {
-		// $y, $n = 1, 2 assigns each of them, what stele does not follow.
+		// $y, $n = 1, 2 assigns each of them, what stele does not follow: after
+		// the right side, which may assign them too, as ($n = 'q'), 'b'.
+		p.statement(psStmt{toks: words[opIdx+1:], depth: st.depth, piped: st.piped})
 		for _, w := range targets {
 			p.forgetTarget(w)
 		}
-		p.statement(psStmt{toks: words[opIdx+1:], depth: st.depth, piped: st.piped})
 		return
-	}
-	if opIdx == 1 && len(words) > 1 && words[0].kind == psGroupK {
-		p.forgetAll() // ($a, $b) = 1, 2
 	}
 	if len(words) > 0 && !envSetHead(words[0]) {
 		for _, w := range words {
@@ -1411,6 +1409,9 @@ func (p *psReader) statement(st psStmt) {
 				p.groups(w, st.depth)
 			}
 		}
+		if opIdx == 1 {
+			p.forgetAll() // ($a, $b) = 1, 2, after the right side, which may assign them
+		}
 		return
 	}
 	// An assignment: a literal sets the variable at the top level; anything
@@ -1434,6 +1435,11 @@ func (p *psReader) statement(st psStmt) {
 				}
 			}
 			p.statement(psStmt{toks: rhs, depth: st.depth, piped: st.piped})
+			// A group on the right may have assigned it: $n = ($n = 'q') + 'r'.
+			delete(p.vars, name)
+			if automatic(name) {
+				p.unset(name)
+			}
 			return
 		}
 	}
