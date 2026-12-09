@@ -74,10 +74,25 @@ func Targets(command, cwd string) (ts []Target, unknown int) {
 	if len(command) > maxCommand || crlfContinued(command) {
 		return nil, 1
 	}
-	r := &results{seen: map[string]int{}}
+	r := readCommand(command, cwd, false)
+	return r.out, r.unknown
+}
+
+// readCommand reads command as bash from cwd. A command may set IFS after
+// an expansion it runs later, in a loop or a function: when one first noted
+// IFS as set midway, it is read again with IFS set from the start, with
+// budgets of its own, so a command costs at most twice its reading (#224).
+func readCommand(command, cwd string, ifs bool) *results {
+	r := &results{seen: map[string]int{}, ifs: ifs}
+	r.bashEnv()
+	r.readIFS(command)
+	from := r.ifs
 	p := &parser{src: command, res: r, vars: map[string]string{}, dyn: map[string]bool{}, dir: clean(cwd), dirOK: cwd != ""}
 	p.list("")
-	return r.out, r.unknown
+	if r.ifs && !from {
+		return readCommand(command, cwd, true)
+	}
+	return r
 }
 
 // clean is cwd cleaned once, as Abs and join take a directory: "" stays "".
@@ -114,6 +129,31 @@ type results struct {
 	seq   int
 	setAt map[string]int
 	envs  map[string]string
+	// ifs is set once a bash script read names IFS: an assignment to it
+	// changes how bash splits every unquoted expansion after it (#224).
+	ifs bool
+}
+
+// readIFS notes a bash script about to be read that names IFS, a line
+// continuation inside the name too, or BASH_ENV, the script a bash -c
+// sources first, which may set IFS. bash takes no IFS from the environment.
+// A name an expansion builds is noted where the parser assigns or forgets it.
+func (r *results) readIFS(script string) {
+	if r.ifs {
+		return
+	}
+	if s := joinLines(script); strings.Contains(s, "IFS") || strings.Contains(s, "BASH_ENV") {
+		r.ifs = true
+	}
+}
+
+// bashEnv notes a BASH_ENV in stele's own environment: the agent's bash -c,
+// the command itself, and a bash -c in it source that script first, which
+// may set IFS, and stele does not read it.
+func (r *results) bashEnv() {
+	if r.env("BASH_ENV") != "" {
+		r.ifs = true
+	}
 }
 
 // env reads an environment variable once a command: on Windows each read

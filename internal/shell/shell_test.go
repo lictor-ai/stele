@@ -555,12 +555,16 @@ func TestTargetsVarsSetByCommand(t *testing.T) {
 		// A sourced script or an eval of what stele can't read may set any.
 		{command: "X=a; source env.sh; echo > $X/b", unknown: 1},
 		{command: "X=a; . ./env.sh; echo > $E/b", unknown: 1},
-		{command: "source env.sh; X=c; echo > $X/b", want: []Target{at("c/b", R)}},
+		{command: `source env.sh; X=c; echo > "$X/b"`, want: []Target{at("c/b", R)}},
 		// HOME is taken to stay: source venv/bin/activate doesn't move it.
+		// IFS is not: an unquoted expansion after a source may split (#224).
 		{command: "source env.sh; echo > ~/b", want: []Target{at("home/b", R)}},
-		{command: "source env.sh; echo > $HOME/b", want: []Target{at("home/b", R)}},
+		{command: `source env.sh; echo > "$HOME/b"`, want: []Target{at("home/b", R)}},
 		{command: "HOME=/q; source env.sh; echo > ~/b", unknown: 1},
-		{command: "HOME=c; source env.sh; echo > $HOME/b", want: []Target{at("c/b", R)}},
+		{command: `HOME=c; source env.sh; echo > "$HOME/b"`, want: []Target{at("c/b", R)}},
+		{command: "source env.sh; X=c; echo > $X/b", unknown: 1},
+		{command: "source env.sh; echo > $HOME/b", unknown: 1},
+		{command: ". ./env.sh; echo > $HOME/b", unknown: 1},
 		{command: "unset $n; echo > ~/b", unknown: 1},
 		{command: "source env.sh; echo > $PWD/b", unknown: 1},
 		{command: "X=a; eval \"$cmd\"; echo > $X/b", unknown: 2},
@@ -1324,9 +1328,6 @@ func TestTargetsGlobSets(t *testing.T) {
 		{os: "unix", command: "rm []]x", want: []string{"]x"}},
 		{os: "unix", command: "rm [!]]x", want: []string{"!x"}},
 		{os: "unix", command: "rm []!]x", want: []string{"!x", "]x"}},
-		// filepath.Match has no escape on Windows, so no ] in a set: such a
-		// pattern matches nothing there and stays as written.
-		{os: "windows", command: "rm []]x", want: []string{"[]]x"}},
 	}
 	for _, tt := range tests {
 		if tt.os == "windows" && runtime.GOOS != "windows" || tt.os == "unix" && runtime.GOOS == "windows" {
@@ -1342,6 +1343,15 @@ func TestTargetsGlobSets(t *testing.T) {
 		}
 		if unknown != 0 {
 			t.Errorf("Targets(%q): unknown = %d", tt.command, unknown)
+		}
+	}
+	// filepath.Match has no escape on Windows, so no ] in a set: such a
+	// glob is unknown there, never the word as written (#211).
+	if runtime.GOOS == "windows" {
+		for _, command := range []string{"rm []]x", "rm [!]]x", "rm []!]x"} {
+			if got, unknown := Targets(command, dir); len(got) != 0 || unknown != 1 {
+				t.Errorf("Targets(%q) = %v, unknown %d; want none, unknown 1", command, got, unknown)
+			}
 		}
 	}
 	if got, _ := Targets("sed -i s/a/b/ [!_]*.go", dir); len(got) != 1 || got[0].Kind != SedInPlace {
@@ -1361,18 +1371,27 @@ func TestChild(t *testing.T) {
 func TestMatchPattern(t *testing.T) {
 	old := windows
 	t.Cleanup(func() { windows = old })
+	// "" stands for a segment filepath.Match cannot be told on Windows.
+	// \x01 marks a quoted *, \x03 a quoted [, \x04 a quoted ], \x06 a quoted !
+	// and \x08 a quoted - (#211).
 	for _, tt := range []struct{ seg, unix, windows string }{
 		{"*.go", "*.go", "*.go"},
 		{"[!_]*.go", "[^_]*.go", "[^_]*.go"},
 		{"[^_]x", "[^_]x", "[^_]x"},
 		{"[a!]", "[a!]", "[a!]"},
 		{"a[!b]c[!d]", "a[^b]c[^d]", "a[^b]c[^d]"},
-		{"[]]x", `[\]]x`, "[]]x"},
-		{"[!]]x", `[^\]]x`, "[^]]x"},
-		{"[]!]x", `[\]!]x`, "[]!]x"},
-		{"[!x", "[!x", "[!x"},
-		{"[!]", "[!]", "[!]"},
-		{"[]", "[]", "[]"},
+		{"[]]x", `[\]]x`, ""},
+		{"[!]]x", `[^\]]x`, ""},
+		{"[]!]x", `[\]!]x`, ""},
+		{"[!x", `\[!x`, "[[]!x"},
+		{"[!]", `\[!]`, "[[]!]"},
+		{"[]", `\[]`, "[[]]"},
+		{"a\x01b*", `a\*b*`, "a[*]b*"},
+		{"a\x03b*", `a\[b*`, "a[[]b*"},
+		{"[a\x04]x", `[a\]]x`, ""},
+		{"[\x06a]x", `[\!a]x`, "[!a]x"},
+		{"[a\x08c]x", `[a\-c]x`, ""},
+		{"x\x04", `x\]`, "x]"},
 		{"[![!x]", "[^[!x]", "[^[!x]"},
 		{`\[!x]`, `\[!x]`, `\[^x]`},
 		{`[!\]]x`, `[^\]]x`, `[^\]]x`},
@@ -1381,12 +1400,12 @@ func TestMatchPattern(t *testing.T) {
 		{`a\`, `a\`, `a\`},
 	} {
 		windows = false
-		if got := matchPattern(tt.seg); got != tt.unix {
-			t.Errorf("matchPattern(%q) = %q, want %q", tt.seg, got, tt.unix)
+		if got, ok := matchPattern(tt.seg); got != tt.unix || !ok {
+			t.Errorf("matchPattern(%q) = %q, %v, want %q", tt.seg, got, ok, tt.unix)
 		}
 		windows = true
-		if got := matchPattern(tt.seg); got != tt.windows {
-			t.Errorf("on Windows, matchPattern(%q) = %q, want %q", tt.seg, got, tt.windows)
+		if got, ok := matchPattern(tt.seg); got != tt.windows || ok != (tt.windows != "") {
+			t.Errorf("on Windows, matchPattern(%q) = %q, %v, want %q", tt.seg, got, ok, tt.windows)
 		}
 	}
 }
@@ -1917,11 +1936,12 @@ func TestTargetsCaps(t *testing.T) {
 		t.Errorf("bash -c past the nesting cap: %v, %d", got, unknown)
 	}
 	// A variable that holds itself, evaluated four times a level, stops at
-	// the budget of nested script read, well before the depth would.
+	// the budget of nested script read, well before the depth would. It is
+	// quoted: unquoted, bash splits a value with spaces, which is unknown.
 	start := time.Now()
 	for _, cmd := range []string{
-		"X='eval $X;eval $X;eval $X;eval $X'; eval $X",
-		`X='eval $X; bash -c "eval x"; sh -c "echo > a"; eval $X'; eval $X`,
+		`X='eval "$X";eval "$X";eval "$X";eval "$X"'; eval "$X"`,
+		`X='eval "$X"; bash -c "eval x"; sh -c "echo > a"; eval "$X"'; eval "$X"`,
 	} {
 		r := globRun(cmd, cwd)
 		if r.unknown == 0 || r.nested <= maxNested {
@@ -2151,6 +2171,7 @@ func FuzzTargets(f *testing.F) {
 		"X=a; unset -v X; read -rp p -a Y; mapfile -t Z; printf -vW x; getopts a: V; echo > $X$Y$Z$W$V",
 		"for X in a; do :; done; for ((i=0;i<2;i++)); do let j++; done; ((k[1]+=2)); echo ${X:=b}$[y=1] > $X",
 		"declare -n r=X; declare -iu Y=1; r=c; source f; eval \"$c\"; echo > ~/$X$Y",
+		`rm "a?"b* a\?[x"]"]* ["!"a"-"]* 'f*'* $'[\x01'*`, `X='a\b*'; Y='[!f]*'; rm $X $Y "$Y"* ~/"*"*`,
 	} {
 		f.Add(s)
 	}
