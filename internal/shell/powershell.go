@@ -44,6 +44,13 @@ func PowerShellTargets(command, cwd string) (ts []Target, unknown int) {
 	r := &results{seen: map[string]int{}}
 	p := &psReader{res: r, vars: map[string]string{}, set: map[string]bool{}, dir: clean(cwd), dirOK: cwd != ""}
 	p.run(command)
+	if r.ifs {
+		// A bash script in it noted IFS as set: read it again with IFS
+		// set from the start, as Targets does (#224).
+		r = &results{seen: map[string]int{}, ifs: true}
+		p = &psReader{res: r, vars: map[string]string{}, set: map[string]bool{}, dir: clean(cwd), dirOK: cwd != ""}
+		p.run(command)
+	}
 	return r.out, r.unknown
 }
 

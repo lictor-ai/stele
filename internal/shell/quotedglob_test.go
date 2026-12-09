@@ -191,6 +191,19 @@ func TestTargetsSplitExpansion(t *testing.T) {
 		{command: `X=IF; mapfile -t ${X}S; Y=axb; rm $Y`, unknown: 1},
 		{command: `X=IF; readarray ${X}S; Y=axb; rm $Y`, unknown: 1},
 		{command: `X=IF; getopts a: ${X}S; Y=axb; rm $Y`, unknown: 1},
+		// IFS set later in the text but before the expansion runs: in a
+		// loop's next turn, or by a function called first.
+		{command: `for i in 1 2; do Y=axb; rm $Y; X=IF; declare ${X}S=x; done`, unknown: 1},
+		{command: `while true; do Y=axb; rm $Y; X=IF; declare ${X}S=x; done`, unknown: 1},
+		{command: `g() { Y=axb; rm $Y; }; f() { declare -g ${X}S=x; }; X=IF; f; g`, unknown: 1},
+		{command: `Y=axb; bash -c 'rm $0' $Y; X=IF; read ${X}S`, unknown: 1},
+		// A trap's action runs later, as eval does.
+		{command: `X=IF; trap "${X}S=x" DEBUG; Y=axb; rm $Y`, unknown: 1},
+		{command: "X=IF; trap `echo ${X}S=x` DEBUG; Y=axb; rm $Y", unknown: 1},
+		// A sourced script may set IFS.
+		{command: `source f; Y=axb; rm $Y`, unknown: 1},
+		{command: `. ./f; Y=axb; rm $Y`, unknown: 1},
+		{command: `source f; Y=axb; rm "$Y"`, want: []string{"axb"}},
 		// Through command or builtin, bash 5.2 splits NAME=$X of export.
 		{command: `X='a b'; command export Y=$X; rm "$Y"`, unknown: 1},
 		{command: `X='a b'; builtin export Y=$X; rm "$Y"`, unknown: 1},
@@ -229,5 +242,15 @@ func TestTargetsGlobMarkInDirectory(t *testing.T) {
 	cwd := filepath.Join(t.TempDir(), "a\x01b")
 	if got, unknown := Targets("rm *", cwd); len(got) != 0 || unknown != 1 {
 		t.Errorf("Targets(rm *) in %q = %v, unknown %d; want none, unknown 1", cwd, got, unknown)
+	}
+}
+
+// A bash script PowerShell runs is read again with IFS set from the start
+// when it notes IFS as set midway (#224).
+func TestPowerShellBashLateIFS(t *testing.T) {
+	dir := t.TempDir()
+	command := `bash -c 'for i in 1 2; do Y=axb; rm $Y; X=IF; declare ${X}S=x; done'`
+	if got, unknown := PowerShellTargets(command, dir); len(got) != 0 || unknown != 1 {
+		t.Errorf("PowerShellTargets(%q) = %v, unknown %d; want none, unknown 1", command, got, unknown)
 	}
 }

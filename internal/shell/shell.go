@@ -74,11 +74,24 @@ func Targets(command, cwd string) (ts []Target, unknown int) {
 	if len(command) > maxCommand || crlfContinued(command) {
 		return nil, 1
 	}
-	r := &results{seen: map[string]int{}}
+	r := readCommand(command, cwd, false)
+	return r.out, r.unknown
+}
+
+// readCommand reads command as bash from cwd. A command may set IFS after
+// an expansion it runs later, in a loop or a function: when one first noted
+// IFS as set midway, it is read again with IFS set from the start, with
+// budgets of its own, so a command costs at most twice its reading (#224).
+func readCommand(command, cwd string, ifs bool) *results {
+	r := &results{seen: map[string]int{}, ifs: ifs}
 	r.readIFS(command)
+	from := r.ifs
 	p := &parser{src: command, res: r, vars: map[string]string{}, dyn: map[string]bool{}, dir: clean(cwd), dirOK: cwd != ""}
 	p.list("")
-	return r.out, r.unknown
+	if r.ifs && !from {
+		return readCommand(command, cwd, true)
+	}
+	return r
 }
 
 // clean is cwd cleaned once, as Abs and join take a directory: "" stays "".

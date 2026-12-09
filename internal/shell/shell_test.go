@@ -555,12 +555,16 @@ func TestTargetsVarsSetByCommand(t *testing.T) {
 		// A sourced script or an eval of what stele can't read may set any.
 		{command: "X=a; source env.sh; echo > $X/b", unknown: 1},
 		{command: "X=a; . ./env.sh; echo > $E/b", unknown: 1},
-		{command: "source env.sh; X=c; echo > $X/b", want: []Target{at("c/b", R)}},
+		{command: `source env.sh; X=c; echo > "$X/b"`, want: []Target{at("c/b", R)}},
 		// HOME is taken to stay: source venv/bin/activate doesn't move it.
+		// IFS is not: an unquoted expansion after a source may split (#224).
 		{command: "source env.sh; echo > ~/b", want: []Target{at("home/b", R)}},
-		{command: "source env.sh; echo > $HOME/b", want: []Target{at("home/b", R)}},
+		{command: `source env.sh; echo > "$HOME/b"`, want: []Target{at("home/b", R)}},
 		{command: "HOME=/q; source env.sh; echo > ~/b", unknown: 1},
-		{command: "HOME=c; source env.sh; echo > $HOME/b", want: []Target{at("c/b", R)}},
+		{command: `HOME=c; source env.sh; echo > "$HOME/b"`, want: []Target{at("c/b", R)}},
+		{command: "source env.sh; X=c; echo > $X/b", unknown: 1},
+		{command: "source env.sh; echo > $HOME/b", unknown: 1},
+		{command: ". ./env.sh; echo > $HOME/b", unknown: 1},
 		{command: "unset $n; echo > ~/b", unknown: 1},
 		{command: "source env.sh; echo > $PWD/b", unknown: 1},
 		{command: "X=a; eval \"$cmd\"; echo > $X/b", unknown: 2},

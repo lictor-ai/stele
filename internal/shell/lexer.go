@@ -1433,6 +1433,15 @@ func (p *parser) finish(c *command, inPipe bool) {
 			p.vars["HOME"] = home
 		}
 		p.dyn[sourced] = true
+		p.res.ifs = true // the script may set IFS (#224)
+	case "trap":
+		// The action runs later, as eval does: one built by an
+		// expansion may set IFS (#224).
+		for _, a := range args {
+			if a.dynamic || strings.ContainsAny(a.raw, "$`") {
+				p.res.ifs = true
+			}
+		}
 	case "tee":
 		for _, a := range operands(args, nil) {
 			p.add(a, Tee)
