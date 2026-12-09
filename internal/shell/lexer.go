@@ -2083,14 +2083,24 @@ func (p *parser) copyTo(cmd string, args []word) {
 		}
 		last := ops[len(ops)-1]
 		srcs = ops[:len(ops)-1]
-		if to, ok := p.resolve(last); !ok || !isDir(to) {
+		dir, known := false, true
+		if to, ok := p.resolve(last); ok {
+			dir, known = p.res.isDir(to)
+		}
+		if !dir {
 			if cmd == "mv" {
 				for _, s := range srcs {
 					p.add(s, Remove)
 				}
 			}
 			p.add(last, Copy)
-			return
+			if known {
+				return
+			}
+			// Past the budget it may be a directory or not: both are
+			// targets, each source's name in it too. A copy only asks for
+			// stele's own files, so one too many is harmless (#209).
+			p.res.unknown++
 		}
 		dirWord = &last
 	}

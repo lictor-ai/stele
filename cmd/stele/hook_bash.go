@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"path/filepath"
 	"strings"
 
@@ -25,46 +26,32 @@ func beforeBash(ev adapter.Event, sw adapter.Switches) adapter.Answer {
 		read = shell.PowerShellTargets // Codex's shell on Windows (D77)
 	}
 	targets, _ := read(ev.Command, ev.Cwd)
-	var asks, roots []string
+	var asks, unchecked, roots []string
 	folders := 0 // asks for a folder that holds stele's signing key
 	rels := map[string][]string{}
 	for _, t := range targets {
-		root, rel, ok := target(t.Path)
-		// The agent's settings the session loads, wherever they are (#56).
-		if !(ok && guarded(root, rel, t.Path)) && loadsSettings(ev, t.Path) {
-			asks = append(asks, filepath.ToSlash(t.Path))
+		var o bashOutcome
+		if !spent() {
+			o = bashTarget(ev, t)
+		}
+		// Past the call's looks what was found may be wrong: the target may
+		// be one of stele's own, so it is asked for (#209).
+		if spent() {
+			unchecked = append(unchecked, filepath.ToSlash(t.Path))
 			continue
 		}
-		if !ok {
-			// stele's signing key, outside every project (#152).
-			r := resolved(t.Path)
-			if hit := signingKey(t.Path, r); hit != keyMissed {
-				asks = append(asks, filepath.ToSlash(t.Path))
-				if hit == keyAbove {
-					folders++
-				}
-				continue
+		switch {
+		case o.ask != "":
+			asks = append(asks, o.ask)
+			if o.folder {
+				folders++
 			}
-			// Outside every project, but a link may lead into one.
-			if r != "" {
-				if rroot, rrel, ok := target(r); ok && guarded(rroot, rrel, r) {
-					asks = append(asks, rrel)
-				}
+		case o.root != "":
+			if _, seen := rels[o.root]; !seen {
+				roots = append(roots, o.root)
 			}
-			continue
+			rels[o.root] = append(rels[o.root], o.rel)
 		}
-		// Before stele.json is read, as for a Write.
-		if guarded(root, rel, t.Path) {
-			asks = append(asks, rel)
-			continue
-		}
-		if !t.Kind.Writes() {
-			continue // a removal or a copy matters only for stele's own files
-		}
-		if _, seen := rels[root]; !seen {
-			roots = append(roots, root)
-		}
-		rels[root] = append(rels[root], rel)
 	}
 
 	// One answer for the command: any deny wins, as it does in the agent. The
@@ -87,7 +74,61 @@ func beforeBash(ev adapter.Event, sw adapter.Switches) adapter.Answer {
 		}
 		a.Ask = ask(agent.Words(), showPath(strings.Join(asks, ", ")))
 	}
+	if !a.Deny && len(unchecked) > 0 {
+		a.Ask = joinNotes(a.Ask, install.AskUncheckedMessage(agent.Words(), showPath(shownPaths(unchecked))))
+	}
 	return a
+}
+
+// bashOutcome is what one target of a shell command needs: an ask naming
+// it, or the project it writes in and its path there, or neither.
+type bashOutcome struct {
+	ask       string
+	folder    bool // the ask is for a folder that holds stele's signing key
+	root, rel string
+}
+
+// bashTarget decides one target of a shell command.
+func bashTarget(ev adapter.Event, t shell.Target) bashOutcome {
+	root, rel, ok := target(t.Path)
+	// The agent's settings the session loads, wherever they are (#56).
+	if !(ok && guarded(root, rel, t.Path)) && loadsSettings(ev, t.Path) {
+		return bashOutcome{ask: filepath.ToSlash(t.Path)}
+	}
+	if !ok {
+		// stele's signing key, outside every project (#152).
+		r := resolved(t.Path)
+		if hit := signingKey(t.Path, r); hit != keyMissed {
+			return bashOutcome{ask: filepath.ToSlash(t.Path), folder: hit == keyAbove}
+		}
+		// Outside every project, but a link may lead into one.
+		if r != "" {
+			if rroot, rrel, ok := target(r); ok && guarded(rroot, rrel, r) {
+				return bashOutcome{ask: rrel}
+			}
+		}
+		return bashOutcome{}
+	}
+	// Before stele.json is read, as for a Write.
+	if guarded(root, rel, t.Path) {
+		return bashOutcome{ask: rel}
+	}
+	if !t.Kind.Writes() {
+		return bashOutcome{} // a removal or a copy matters only for stele's own files
+	}
+	return bashOutcome{root: root, rel: rel}
+}
+
+// maxShownPaths is how many paths a message for paths stele could not check
+// names; the rest are counted. Each can be 4 KiB.
+const maxShownPaths = 3
+
+// shownPaths is paths joined for a message, past maxShownPaths counted.
+func shownPaths(paths []string) string {
+	if len(paths) <= maxShownPaths {
+		return strings.Join(paths, ", ")
+	}
+	return fmt.Sprintf("%s and %d more", strings.Join(paths[:maxShownPaths], ", "), len(paths)-maxShownPaths)
 }
 
 // bashRoot decides the files, relative to root, that a shell command writes

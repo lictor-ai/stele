@@ -35,8 +35,23 @@ func findRoot(dir string) (string, error) {
 // repository's, so it must not end a project here either. Only files are
 // read, no git is run: the hook calls this.
 func holdsGit(dir string) bool {
+	if view == nil {
+		return lookGit(dir)
+	}
+	if g, ok := view.gits[dir]; ok {
+		return g
+	}
+	g := lookGit(dir)
+	if !view.spent {
+		view.gits[dir] = g
+	}
+	return g
+}
+
+// lookGit is holdsGit, looking.
+func lookGit(dir string) bool {
 	dotgit := filepath.Join(dir, ".git")
-	info, err := os.Stat(dotgit)
+	info, err := stat(dotgit)
 	switch {
 	case err != nil:
 		return false
@@ -103,7 +118,7 @@ func isGitDir(d string) bool {
 		common = p
 	}
 	for _, sub := range []string{"objects", "refs"} {
-		if info, err := os.Stat(filepath.Join(common, sub)); err != nil || !info.IsDir() {
+		if info, err := stat(filepath.Join(common, sub)); err != nil || !info.IsDir() {
 			return false
 		}
 	}
@@ -114,12 +129,12 @@ func isGitDir(d string) bool {
 // validate_headref does: a symlink into refs/, a "ref: refs/..." line, or an
 // object id of 40 or 64 hex digits.
 func validHead(head string) bool {
-	info, err := os.Lstat(head)
+	info, err := lstat(head)
 	if err != nil {
 		return false
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		to, err := os.Readlink(head)
+		to, err := readlink(head)
 		return err == nil && strings.HasPrefix(filepath.ToSlash(to), "refs/")
 	}
 	data, ok := readSmall(head)
@@ -142,9 +157,10 @@ func validHead(head string) bool {
 }
 
 // readSmall reads a regular file of at most maxGitFile bytes. It looks
-// before it opens: opening a fifo would block the hook.
+// before it opens: opening a fifo would block the hook. The open and the
+// read count as two calls of the hook call's looks.
 func readSmall(file string) ([]byte, bool) {
-	if info, err := os.Stat(file); err != nil || !info.Mode().IsRegular() || info.Size() > maxGitFile {
+	if info, err := stat(file); err != nil || !info.Mode().IsRegular() || info.Size() > maxGitFile || !spend(2) {
 		return nil, false
 	}
 	f, err := os.Open(file)
@@ -165,9 +181,43 @@ func readSmall(file string) ([]byte, bool) {
 // walkUp returns the first directory from dir upwards that holds any of
 // names. Any entry counts, a dangling link too, except .git, which counts
 // only as holdsGit counts it: the hook and stele check must agree on where a
-// project ends.
+// project ends. The levels below the deepest that exists hold nothing, and
+// are not looked at (#209). Once the hook call's looks are spent it finds
+// nothing.
 func walkUp(dir string, names ...string) (string, bool) {
-	for {
+	if view == nil {
+		return walkFrom(existing(dir), names, nil)
+	}
+	pre := strings.Join(names, "\x00") + "\x00"
+	if r, ok := view.roots[pre+dir]; ok {
+		return r.dir, r.ok
+	}
+	// Every folder walked has the same answer: a later walk stops at one.
+	var walked []string
+	root, ok := walkFrom(existing(dir), names, func(d string) (rootFound, bool) {
+		r, ok := view.roots[pre+d]
+		if !ok {
+			walked = append(walked, d)
+		}
+		return r, ok
+	})
+	if !view.spent {
+		for _, w := range append(walked, dir) {
+			view.roots[pre+w] = rootFound{root, ok}
+		}
+	}
+	return root, ok
+}
+
+// walkFrom is walkUp from dir, a folder that may be there; known, when not
+// nil, answers for a folder already walked.
+func walkFrom(dir string, names []string, known func(string) (rootFound, bool)) (string, bool) {
+	for !spent() {
+		if known != nil {
+			if r, ok := known(dir); ok {
+				return r.dir, r.ok
+			}
+		}
 		for _, name := range names {
 			if name == ".git" {
 				if holdsGit(dir) {
@@ -175,7 +225,7 @@ func walkUp(dir string, names ...string) (string, bool) {
 				}
 				continue
 			}
-			if _, err := os.Lstat(filepath.Join(dir, name)); err == nil {
+			if _, err := lstat(filepath.Join(dir, name)); err == nil {
 				return dir, true
 			}
 		}
@@ -185,4 +235,5 @@ func walkUp(dir string, names ...string) (string, bool) {
 		}
 		dir = parent
 	}
+	return "", false
 }

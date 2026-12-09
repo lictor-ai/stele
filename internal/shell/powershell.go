@@ -1211,9 +1211,20 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 				p.res.unknown++
 				continue
 			}
+			dir, known := false, true
 			dpath, dok := p.abs(dv)
-			if ok && dok && isDir(dpath) {
-				// Into a directory that is there: each under its own name.
+			if ok && dok {
+				dir, known = p.res.isDir(dpath)
+			}
+			if !known {
+				// Past the budget it may be a directory or not: both are
+				// targets. A copy only asks for stele's own files, so one
+				// too many is harmless (#209).
+				p.res.unknown++
+				p.addTok(d, Copy, true)
+			}
+			if dir || !known {
+				// Into a directory: each under its own name.
 				for _, s := range ps {
 					if n, ok := p.name(s, lit); ok {
 						p.res.add(filepath.Join(dpath, n), Copy)

@@ -533,3 +533,36 @@ func TestPluginEnvCutsLoadPaths(t *testing.T) {
 		t.Errorf("Env, for git, changed LD_LIBRARY_PATH: %q", g)
 	}
 }
+
+// A link on the way is followed when a long path below it does not exist,
+// a dangling one too: Resolve stops at the first missing part only after the
+// link (#209).
+func TestResolveLinkAboveMissing(t *testing.T) {
+	dir, out := t.TempDir(), t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "x", "y"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "x", "y", "link")
+	dirLink(t, out, link)
+	rest := filepath.Join(strings.Repeat("no"+string(filepath.Separator), 500), "c.txt")
+	n := 0
+	got, ok := safefile.ResolveWith(filepath.Join(link, rest), func(p string) (os.FileInfo, error) {
+		n++
+		return os.Lstat(p)
+	}, os.Readlink)
+	base, found := strings.CutSuffix(got, string(filepath.Separator)+rest)
+	if !ok || !found || !sameDir(t, base, out) {
+		t.Errorf("through a link = %q, %v, want %s below %s", got, ok, rest, out)
+	}
+	if n > 200 {
+		t.Errorf("looked %d times: past the missing part", n)
+	}
+
+	gone := filepath.Join(t.TempDir(), "gone")
+	dangling := filepath.Join(dir, "x", "dangling")
+	dirLink(t, gone, dangling)
+	got, ok = safefile.Resolve(filepath.Join(dangling, rest))
+	if !ok || !strings.HasSuffix(got, filepath.Join("gone", rest)) {
+		t.Errorf("through a dangling link = %q, %v, want %s below %s", got, ok, rest, gone)
+	}
+}
