@@ -9,7 +9,6 @@ import (
 	"github.com/lictor-ai/stele/internal/adapter"
 	"github.com/lictor-ai/stele/internal/enforce"
 	"github.com/lictor-ai/stele/internal/install"
-	"github.com/lictor-ai/stele/internal/safefile"
 	"github.com/lictor-ai/stele/internal/scope"
 	"github.com/lictor-ai/stele/internal/sign"
 )
@@ -80,9 +79,14 @@ func guarded(root, rel, file string) bool {
 		return true
 	}
 	// The root's .stele under another name, such as an 8.3 short name.
-	if dot, err := os.Stat(filepath.Join(root, ".stele")); err == nil {
-		for d := filepath.Dir(file); ; d = filepath.Dir(d) {
-			if info, err := os.Stat(d); err == nil && os.SameFile(info, dot) {
+	if dot, err := stat(filepath.Join(root, ".stele")); err == nil {
+		// Levels that are not there are no .stele (#209).
+		from := filepath.Dir(file)
+		if l := lowest(root, file); l != file {
+			from = l
+		}
+		for d := from; !spent(); d = filepath.Dir(d) {
+			if info, err := stat(d); err == nil && os.SameFile(info, dot) {
 				return true
 			}
 			if d == root || filepath.Dir(d) == d {
@@ -92,10 +96,10 @@ func guarded(root, rel, file string) bool {
 	}
 	// A new settings file in the root's settings directory under another
 	// name.
-	if info, err := os.Stat(filepath.Dir(file)); err == nil {
+	if info, err := stat(filepath.Dir(file)); err == nil {
 		base := cleanRel(filepath.Base(file))
 		for _, p := range allSettings() {
-			dir, err := os.Stat(filepath.Join(root, filepath.FromSlash(path.Dir(p))))
+			dir, err := stat(filepath.Join(root, filepath.FromSlash(path.Dir(p))))
 			if err == nil && os.SameFile(info, dir) && strings.EqualFold(base, path.Base(p)) {
 				return true
 			}
@@ -103,7 +107,7 @@ func guarded(root, rel, file string) bool {
 	}
 	// The root's own files under another name: a hard link, or an 8.3 short
 	// name.
-	info, err := os.Stat(file)
+	info, err := stat(file)
 	if err != nil {
 		return false
 	}
@@ -112,7 +116,7 @@ func guarded(root, rel, file string) bool {
 		names = append(names, filepath.FromSlash(p))
 	}
 	for _, name := range names {
-		if own, err := os.Stat(filepath.Join(root, name)); err == nil && os.SameFile(info, own) {
+		if own, err := stat(filepath.Join(root, name)); err == nil && os.SameFile(info, own) {
 			return true
 		}
 	}
@@ -137,7 +141,9 @@ func ownName(rel string) bool {
 func gitName(root, rel string) bool {
 	segs := strings.Split(cleanRel(rel), "/")
 	for i, s := range segs {
-		if !scope.Match("/.git", s) {
+		// Only a name of four letters can be .git: Match cleans and folds
+		// the case of a whole path, a cost at each of a deep path's names.
+		if len(s) != len(".git") || !scope.Match("/.git", s) {
 			continue
 		}
 		if i == 0 && len(segs) > 1 && holdsGit(root) {
@@ -154,12 +160,13 @@ func gitName(root, rel string) bool {
 // leaves it.
 func inGit(root, file string) bool {
 	rootGit := root != "" && holdsGit(root)
-	for d := file; d != root && filepath.Dir(d) != d; d = filepath.Dir(d) {
-		info, err := os.Stat(d)
+	// Levels that are not there are no .git (#209).
+	for d := lowest(root, file); d != root && filepath.Dir(d) != d && !spent(); d = filepath.Dir(d) {
+		info, err := stat(d)
 		if err != nil {
 			continue
 		}
-		git, err := os.Stat(filepath.Join(filepath.Dir(d), ".git"))
+		git, err := stat(filepath.Join(filepath.Dir(d), ".git"))
 		if err != nil || !os.SameFile(info, git) {
 			continue
 		}
@@ -233,7 +240,7 @@ func loadsSettings(ev adapter.Event, file string) bool {
 	if sessionSettings(ev.Cwd, file) {
 		return true
 	}
-	r, ok := safefile.Resolve(file)
+	r, ok := resolve(file)
 	return ok && r != file && sessionSettings(ev.Cwd, r)
 }
 
@@ -331,7 +338,7 @@ func loadKeySide() *keySide {
 // resolved is file after the links on its way, or "" when they lead nowhere
 // else.
 func resolved(file string) string {
-	if r, ok := safefile.Resolve(file); ok && r != file {
+	if r, ok := resolve(file); ok && r != file {
 		return r
 	}
 	return ""
@@ -365,7 +372,7 @@ func signingKey(file, r string) keyHit {
 			}
 		}
 	}
-	if info, err := os.Stat(file); err == nil {
+	if info, err := stat(file); err == nil {
 		if k.info != nil && os.SameFile(info, k.info) {
 			return keyItself // the key under another name
 		}
@@ -379,7 +386,7 @@ func signingKey(file, r string) keyHit {
 	}
 	// A new key in the key's folder under another name.
 	if k.folder != nil && strings.EqualFold(cleanRel(filepath.Base(file)), k.base) {
-		if parent, err := os.Stat(filepath.Dir(file)); err == nil && os.SameFile(parent, k.folder) {
+		if parent, err := stat(filepath.Dir(file)); err == nil && os.SameFile(parent, k.folder) {
 			return keyItself
 		}
 	}

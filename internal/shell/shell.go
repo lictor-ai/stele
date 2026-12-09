@@ -104,6 +104,10 @@ type results struct {
 	cleaned int // bytes of paths cleaned, a cost tests bound
 	joined  int // bytes of directories copied into paths; maxJoined+1 once spent
 	named   int // bytes of words checked for names Git Bash remaps, a cost tests bound
+	// looked counts the paths the copy checks looked at on disk,
+	// maxDirLooks+1 once spent; dirs holds what each found: a directory or not.
+	looked int
+	dirs   map[string]bool
 	// seq numbers the assignments made; setAt maps a variable to the
 	// number of the last one to it (#198).
 	seq   int
@@ -278,6 +282,32 @@ func join(dir, word string, r *results) (string, bool) {
 		return "", false
 	}
 	return dir + sep + w, true // dir is no root: it has no separator at its end
+}
+
+// maxDirLooks caps the paths a command's copies look at on disk to tell
+// whether they copy into a directory, in all: cp a b c .. repeated to 256 KiB
+// looked 21,000 times, 1.9 s on Windows (#209). Each path is looked at once.
+// Past it a copy's destination is taken as written, and a copy into it is
+// unknown. Tests lower it.
+var maxDirLooks = 256
+
+// isDir reports whether path is a directory, for a cp, mv or Copy-Item into
+// it. known is false past maxDirLooks.
+func (r *results) isDir(path string) (dir, known bool) {
+	if d, ok := r.dirs[path]; ok {
+		return d, true
+	}
+	if r.looked >= maxDirLooks {
+		r.looked = maxDirLooks + 1
+		return false, false
+	}
+	r.looked++
+	if r.dirs == nil {
+		r.dirs = map[string]bool{}
+	}
+	d := isDir(path)
+	r.dirs[path] = d
+	return d, true
 }
 
 // join counts n bytes of a directory about to be copied into a path and

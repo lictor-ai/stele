@@ -86,6 +86,11 @@ func runHook(args []string, stdout, _ io.Writer) (code int) {
 	started = now()
 	// The version and switches stele init wrote on the command (ADR-0006).
 	installed, sw := agent.HookArgs(args)
+	// What the call looks at on disk is looked at once, and bounded (#209).
+	if !ev.Kind.Starts() {
+		defer func(prev *disk) { view = prev }(view)
+		view = newView()
+	}
 	var a adapter.Answer
 	switch {
 	case ev.Kind == adapter.PreShell:
@@ -95,6 +100,7 @@ func runHook(args []string, stdout, _ io.Writer) (code int) {
 		// A tool call that is also a shell command, such as a patch run
 		// inside a longer command line: what the rest writes counts too.
 		if ev.Command != "" {
+			view.forget() // the write's decision may have made .stele/
 			a = mergeAnswers(a, beforeBash(ev, sw))
 		}
 		if len(ev.Edits) > 0 {
@@ -159,19 +165,39 @@ func target(file string) (root, rel string, ok bool) {
 // one decision per project for the rules of all its files, any deny winning
 // (ADR-0012).
 func beforeWrite(ev adapter.Event, sw adapter.Switches) adapter.Answer {
-	var asks, roots []string
+	var asks, unchecked, roots []string
 	rels := map[string][]string{}
 	for _, e := range ev.Edits {
 		touches := e.Writes || e.Removes
-		root, rel, ok := target(e.File)
-		if !ok {
-			if a := askOutside(ev, e); a.Ask != "" {
-				asks = append(asks, a.Ask)
+		if spent() {
+			if touches {
+				unchecked = append(unchecked, filepath.ToSlash(e.File))
 			}
 			continue
 		}
-		// Before stele.json is read: it is one of the files that would change.
-		if touches && (guarded(root, rel, e.File) || loadsSettings(ev, e.File)) {
+		root, rel, ok := target(e.File)
+		ask, own := "", false
+		if !ok {
+			ask = askOutside(ev, e).Ask
+		} else {
+			// Before stele.json is read: it is one of the files that would change.
+			own = touches && (guarded(root, rel, e.File) || loadsSettings(ev, e.File))
+		}
+		// Past the call's looks what was found may be wrong: the file may be
+		// one of stele's own, so it is asked for (#209).
+		if spent() {
+			if touches {
+				unchecked = append(unchecked, filepath.ToSlash(e.File))
+			}
+			continue
+		}
+		if !ok {
+			if ask != "" {
+				asks = append(asks, ask)
+			}
+			continue
+		}
+		if own {
 			asks = append(asks, install.AskMessage(agent.Words(), showPath(rel)))
 			continue
 		}
@@ -182,6 +208,9 @@ func beforeWrite(ev adapter.Event, sw adapter.Switches) adapter.Answer {
 			roots = append(roots, root)
 		}
 		rels[root] = append(rels[root], rel)
+	}
+	if len(unchecked) > 0 {
+		asks = append(asks, install.AskUncheckedMessage(agent.Words(), showPath(shownPaths(unchecked))))
 	}
 	if len(asks) > 0 {
 		return adapter.Answer{Ask: joinNotes(asks...)}
@@ -286,7 +315,7 @@ func blockRules(rules []backstop.Rule) []install.BlockRule {
 // stele.lock or a .stele/ from a hook registered user-wide.
 func usesStele(root string) bool {
 	for _, name := range []string{"stele.md", enforce.FileName} {
-		if _, err := os.Stat(filepath.Join(root, name)); err == nil {
+		if _, err := stat(filepath.Join(root, name)); err == nil {
 			return true
 		}
 	}
@@ -390,6 +419,10 @@ func afterWrites(ev adapter.Event, sw adapter.Switches) adapter.Answer {
 // state, so parallel writes cannot race.
 func afterWrite(ev adapter.Event, e adapter.Edit, sw adapter.Switches, reasonRoom, contextRoom int, noted map[string]bool) (a adapter.Answer) {
 	root, rel, ok := target(e.File)
+	if spent() {
+		// Its project could not be told within the call's looks (#209).
+		return adapter.Answer{Context: unchecked(showPath(filepath.ToSlash(e.File)), "stele could not tell its project within the checks on disk it makes for one call. Run stele check on it")}
+	}
 	if !ok {
 		return adapter.Answer{}
 	}

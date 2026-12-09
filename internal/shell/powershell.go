@@ -1211,8 +1211,12 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 				p.res.unknown++
 				continue
 			}
+			dir, known := false, true
 			dpath, dok := p.abs(dv)
-			if ok && dok && isDir(dpath) {
+			if ok && dok {
+				dir, known = p.res.isDir(dpath)
+			}
+			if dir {
 				// Into a directory that is there: each under its own name.
 				for _, s := range ps {
 					if n, ok := p.name(s, lit); ok {
@@ -1220,6 +1224,9 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 					}
 				}
 				continue
+			}
+			if !known {
+				p.res.unknown++ // past the budget: a copy into it is not seen
 			}
 			p.addTok(d, Copy, true)
 		}

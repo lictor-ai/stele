@@ -2083,13 +2083,20 @@ func (p *parser) copyTo(cmd string, args []word) {
 		}
 		last := ops[len(ops)-1]
 		srcs = ops[:len(ops)-1]
-		if to, ok := p.resolve(last); !ok || !isDir(to) {
+		dir, known := false, true
+		if to, ok := p.resolve(last); ok {
+			dir, known = p.res.isDir(to)
+		}
+		if !dir {
 			if cmd == "mv" {
 				for _, s := range srcs {
 					p.add(s, Remove)
 				}
 			}
 			p.add(last, Copy)
+			if !known {
+				p.res.unknown++ // past the budget: a copy into it is not seen
+			}
 			return
 		}
 		dirWord = &last
