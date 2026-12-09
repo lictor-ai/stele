@@ -182,7 +182,7 @@ func TestTargetsGlobFolderOrDestination(t *testing.T) {
 		{cwd: "abc", command: `bash -O dotglob -c 'cd *; rm f'`, unknown: 1},
 		{os: "unix", cwd: "abc", command: `shopt -s dotglob; cp x *`, want: []target{cp("abc/*"), cp("abc/sub/x")}, unknown: 1},
 		{os: "unix", cwd: "abc", command: `GLOBIGNORE=x; cp -t * x`, want: []target{cp("abc/*"), cp("abc/sub/x")}, unknown: 1},
-		{os: "unix", cwd: "abc", command: `shopt -s nullglob; cp x z*`, want: []target{cp("abc/z*")}, unknown: 1},
+		{os: "unix", cwd: "abc", command: `shopt -s nullglob; cp x z*`, want: []target{cp("abc/z*"), cp("abc/x")}, unknown: 1},
 		// noglob is read from the text, so a set in a function, a trap or a
 		// built word counts wherever it runs; other set options do not.
 		{command: `g(){ cd a*; rm f; }; set -f; g`, unknown: 1},
