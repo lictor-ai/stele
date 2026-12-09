@@ -1562,14 +1562,9 @@ func readBash(res *results, script, dir string, dirOK bool, depth int, dyn, fold
 	res.bashEnv()
 	// A PowerShell command around it that set BASH_ENV, or an environment
 	// variable it could not name, as Set-Item "env:$n", or named as no
-	// variable is (#224). fold is built for this read, as long as what the
-	// command set.
-	for k := range fold {
-		if k == "bash_env" || nameLen(k) != len(k) {
-			res.ifs = true
-			break
-		}
-	}
+	// variable is, has set res.ifs (#224): results.fold notes it as the
+	// command sets it, not at each read, which costs the variables set times
+	// the scripts read.
 	res.readIFS(script)
 	q := &parser{src: script, res: res, vars: map[string]string{}, dyn: dyn, fold: fold, dir: dir, dirOK: dirOK, depth: depth}
 	// A shell of its own: what it assigns is not this one's (#198).

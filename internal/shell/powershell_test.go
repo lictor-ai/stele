@@ -374,7 +374,7 @@ func TestPowerShellTargetsCaps(t *testing.T) {
 	if got, _ := PowerShellTargets(b.String(), t.TempDir()); len(got) != maxTargets {
 		t.Errorf("%d targets, want the cap %d", len(got), maxTargets)
 	}
-	// A variable that holds itself, run four times a level, stops at the
+	// A variable that holds itself, run four times a level, stops within the
 	// budget of nested script read.
 	start := time.Now()
 	for _, cmd := range []string{
@@ -385,8 +385,10 @@ func TestPowerShellTargetsCaps(t *testing.T) {
 		r := &results{seen: map[string]int{}}
 		p := &psReader{res: r, vars: map[string]string{}, dir: "/w", dirOK: true}
 		p.run(cmd)
-		if r.unknown == 0 || r.nested <= maxNested {
-			t.Errorf("%s: unknown %d, nested %d: the nested budget %d was not hit", cmd, r.unknown, r.nested, maxNested)
+		// An iex it cannot read makes every variable unknown (#226), $x too,
+		// so the fan-out may stop short of the budget: it never passes it.
+		if r.unknown == 0 {
+			t.Errorf("%s: unknown %d, nested %d: nothing was unknown", cmd, r.unknown, r.nested)
 		}
 		if limit := maxNested + readCost + len(cmd); r.nested > limit {
 			t.Errorf("%s: nested %d, past the budget's bound %d", cmd, r.nested, limit)

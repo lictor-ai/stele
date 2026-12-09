@@ -132,9 +132,32 @@ type results struct {
 	// ifs is set once a bash script read names IFS: an assignment to it
 	// changes how bash splits every unquoted expansion after it (#224).
 	ifs bool
+	// folded are the environment variables a PowerShell command set, lower
+	// case, unknown in a bash it runs; "\x00" stands for all. foldIFS is set
+	// once one is BASH_ENV, which a bash -c sources first and which may set
+	// IFS, or a name no variable has, as an expression builds (#224, #226).
+	folded   map[string]bool
+	foldIFS  bool
+	foldGlob bool // GLOBIGNORE, SHELLOPTS or BASHOPTS: a glob in a bash it runs is not matched as stele does (#225)
 	// globOpt is set when the command names shopt or GLOBIGNORE, or the
 	// environment sets one: they change what a glob matches.
 	globOpt bool
+}
+
+// fold notes an environment variable a PowerShell command set, once.
+func (r *results) fold(name string) {
+	if r.folded == nil {
+		r.folded = map[string]bool{}
+	}
+	if k := strings.ToLower(name); !r.folded[k] {
+		r.folded[k] = true
+		if k == "bash_env" || nameLen(k) != len(k) {
+			r.foldIFS = true
+		}
+		if k == "globignore" || k == "shellopts" || k == "bashopts" {
+			r.foldGlob = true
+		}
+	}
 }
 
 // globOpts reports whether bash may match globs other than as stele does: the
@@ -152,7 +175,7 @@ func (r *results) readIFS(script string) {
 	if r.ifs && r.globOpt {
 		return
 	}
-	if s := joinLines(script); strings.Contains(s, "shopt") || strings.Contains(s, "GLOBIGNORE") || strings.Contains(s, "SHELLOPTS") || setsNoglob(s) {
+	if s := joinLines(script); strings.Contains(s, "shopt") || strings.Contains(s, "GLOBIGNORE") || strings.Contains(s, "SHELLOPTS") || strings.Contains(s, "BASHOPTS") || setsNoglob(s) {
 		r.globOpt = true
 	}
 	if r.ifs {
@@ -167,7 +190,7 @@ func (r *results) readIFS(script string) {
 // the command itself, and a bash -c in it source that script first, which
 // may set IFS, and stele does not read it.
 func (r *results) bashEnv() {
-	if r.env("GLOBIGNORE") != "" || r.env("SHELLOPTS") != "" {
+	if r.env("GLOBIGNORE") != "" || r.env("SHELLOPTS") != "" || r.env("BASHOPTS") != "" {
 		r.globOpt = true
 	}
 	if r.env("BASH_ENV") != "" {
