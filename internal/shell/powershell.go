@@ -25,8 +25,10 @@ import (
 // parameters and the common ones; [IO.File]'s write, copy, move and delete
 // methods, their Async forms, and an IO.StreamWriter made on a path. It
 // follows Set-Location, Push-Location and Pop-Location, and variables set to
-// a literal at the top level: one set in a block, from a command, or added
-// to, is unknown from then on. A command assigned, cast, or in parentheses
+// a string at the top level, in quotes or joined by +: one set in a block, from
+// a command, to anything else, or added to, is unknown from then on. A word
+// that has more after its closing quote, 'a'b or 'a'+'b' as an argument, is
+// unknown: PowerShell reads it as two. In an expression 'a'+'b' is ab (#226). A command assigned, cast, or in parentheses
 // is read as a command. A parameter may start with an en dash, em dash or
 // horizontal bar, as PowerShell allows. Here-strings, array literals, nested
 // powershell, pwsh (-EncodedCommand too), bash, sh, zsh and cmd commands with
@@ -41,7 +43,8 @@ import (
 // bash's variables share; one the command sets is unknown from then on, in a
 // nested bash too: by assignment, any cmdlet on env: or variable:,
 // Set-Variable and its kin, foreach, [Environment]::SetEnvironmentVariable,
-// or a write after cd env: (#181). A cmd /c script with %VAR% is unknown.
+// or a write after cd env: (#181). A cmdlet that writes items given a name
+// stele cannot read sets every one (#226). A cmd /c script with %VAR% is unknown.
 // Expressions as paths ($x.Name too), splatting, $(...), other automatic variables such as
 // $PSHOME, unknown variables, paths bound from the pipeline, any other
 // Invoke-Expression, Start-Process and scripts are unknown or not seen.
@@ -87,6 +90,14 @@ type psTok struct {
 	comma   bool   // followed by a comma: an array goes on
 	array   bool   // a group written @( … )
 	group   []psStmt
+	// lit is a string written whole in quotes (or a here-string), with
+	// nothing glued to it: in an expression it is that string. chain is
+	// 'a'+'b'+$x written with no spaces, text holding the joined string: in
+	// an expression it is that string, as a command's argument it is
+	// several (PowerShell ends a word that starts with a quote at the
+	// closing one), so it is dynamic there and read only by exprValue.
+	lit   bool
+	chain bool
 }
 
 // psStmt is one statement: its tokens, how deep in blocks it is, and
@@ -255,6 +266,7 @@ func (l *psLexer) hereString() psTok {
 	} else {
 		t.text = text
 	}
+	t.lit = !t.dynamic
 	l.i = start + end + 2
 	return t
 }
@@ -323,43 +335,31 @@ func psWord(s string) (psTok, int) {
 		case lone() && !t.quoted && (c == '=' || (strings.ContainsRune("+-*/%?", rune(c)) && i+1 < len(s) && (s[i+1] == '=' || s[i+1] == '?'))):
 			t.text = b.String()
 			return t, i
-		case c == '\'':
-			t.quoted = true
-			i++
-			for i < len(s) {
-				if s[i] == '\'' {
-					if i+1 < len(s) && s[i+1] == '\'' {
-						b.WriteByte('\'')
-						i += 2
-						continue
-					}
-					i++
-					break
-				}
-				b.WriteByte(s[i])
-				i++
+		case c == '\'' || c == '"':
+			// A word that starts with a quote, or -Name:'…', ends at the
+			// closing one: 'a'b is two arguments, a and b, and 'a'+'b' is a and
+			// +b. As an expression, 'a'+'b' is ab, and 'a'.b a member. Which
+			// it is depends on where the word is, so one with anything glued
+			// to it is dynamic, but for a + chain, which an expression reads
+			// (exprValue).
+			starts := !t.quoted && !t.dynamic && (b.Len() == 0 || (t.param && strings.Count(b.String(), ":") == 1 && strings.HasSuffix(b.String(), ":")))
+			if c == '\'' {
+				i = psSingle(s, i, &b)
+			} else {
+				var dyn bool
+				i, dyn = psDouble(s, i, &b)
+				t.dynamic = t.dynamic || dyn
 			}
-		case c == '"':
 			t.quoted = true
-			i++
-			for i < len(s) && s[i] != '"' {
-				switch {
-				case s[i] == '`' && i+1 < len(s):
-					b.WriteByte(psEscape(s[i+1]))
-					i += 2
-				case s[i] == '$' && i+1 < len(s) && s[i+1] == '(':
-					t.dynamic = true
-					i = psSkipParen(s, i+1)
-				case s[i] == '$' && i+1 < len(s) && psVarStart(s[i+1]):
-					name, n := psVarName(s[i+1:])
-					b.WriteString("\x00" + name + "\x00")
-					i += 1 + n
-				default:
-					b.WriteByte(s[i])
-					i++
+			if starts && !t.dynamic && i < len(s) && !psEnds(s, i) {
+				if j, text, ok := psChain(s, i, b.String()); ok && !t.param {
+					t.text, t.chain, t.dynamic = text, true, true
+					return t, j
 				}
+				t.dynamic = true
+			} else if starts && !t.dynamic && !t.param {
+				t.lit = true
 			}
-			i++
 		case c == '`' && i+1 < len(s):
 			b.WriteByte(s[i+1])
 			i += 2
@@ -386,6 +386,105 @@ func psWord(s string) (psTok, int) {
 	}
 	t.text = b.String()
 	return t, i
+}
+
+// psSingle reads a single-quoted string from its quote at i into b, and
+// returns the index after it; two quotes in a row are a quote.
+func psSingle(s string, i int, b *strings.Builder) int {
+	i++
+	for i < len(s) {
+		if s[i] == '\'' {
+			if i+1 < len(s) && s[i+1] == '\'' {
+				b.WriteByte('\'')
+				i += 2
+				continue
+			}
+			return i + 1
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return i
+}
+
+// psDouble reads a double-quoted string from its quote at i into b, variables
+// as \x00name\x00, and returns the index after it. dynamic is set when it
+// holds a $(...).
+func psDouble(s string, i int, b *strings.Builder) (end int, dynamic bool) {
+	i++
+	for i < len(s) && s[i] != '"' {
+		switch {
+		case s[i] == '`' && i+1 < len(s):
+			b.WriteByte(psEscape(s[i+1]))
+			i += 2
+		case s[i] == '$' && i+1 < len(s) && s[i+1] == '(':
+			dynamic = true
+			i = psSkipParen(s, i+1)
+		case s[i] == '$' && i+1 < len(s) && psVarStart(s[i+1]):
+			name, n := psVarName(s[i+1:])
+			b.WriteString("\x00" + name + "\x00")
+			i += 1 + n
+		default:
+			b.WriteByte(s[i])
+			i++
+		}
+	}
+	return i + 1, dynamic
+}
+
+// psEnds reports whether the word being read ends at s[i], after a quoted
+// part: where psWord stops.
+func psEnds(s string, i int) bool {
+	switch s[i] {
+	case ' ', '\t', '\n', '\r', ';', '|', ',', '{', '}', '(', ')', '>':
+		return true
+	case '&':
+		return i+1 < len(s) && s[i+1] == '&'
+	}
+	return false
+}
+
+// psChain reads the rest of 'a'+'b'+$x from the + at i, after the first
+// string, whose text is first: more strings, single or double quoted without
+// $(...), and variables with no member or index, joined by +, up to the end
+// of the word. It returns the index after it and the joined text. ok is
+// false for anything else, as 'a'+1, 'a'*2 or 'a'+'b'.Length: in an
+// expression the operator's precedence and the types matter, and stele reads
+// none of it.
+func psChain(s string, i int, first string) (end int, text string, ok bool) {
+	var b strings.Builder
+	b.WriteString(first)
+	for i < len(s) && s[i] == '+' {
+		i++
+		if i >= len(s) {
+			return 0, "", false
+		}
+		switch {
+		case s[i] == '\'':
+			i = psSingle(s, i, &b)
+		case s[i] == '"':
+			var dyn bool
+			if i, dyn = psDouble(s, i, &b); dyn {
+				return 0, "", false
+			}
+		case s[i] == '$' && i+1 < len(s) && psVarStart(s[i+1]):
+			name, n := psVarName(s[i+1:])
+			i += 1 + n
+			if psMembers(s, i) > i {
+				return 0, "", false
+			}
+			b.WriteString("\x00" + name + "\x00")
+		default:
+			return 0, "", false
+		}
+		if i < len(s) && !psEnds(s, i) && s[i] != '+' {
+			return 0, "", false
+		}
+	}
+	if i < len(s) && !psEnds(s, i) {
+		return 0, "", false
+	}
+	return i, b.String(), true
 }
 
 // psMembers is the end of the members and indexes after a variable at i, as
@@ -517,6 +616,7 @@ type psReader struct {
 	stack []psLoc // Push-Location's
 	depth int     // nested shells read
 	wild  psWild  // how the command being read takes a wildcard
+	expr  bool    // the words read are an expression's, as a method's arguments: a + chain is one string
 }
 
 // psWild is how a command takes a wildcard: force matches hidden entries too
@@ -542,7 +642,7 @@ func (p *psReader) run(command string) {
 // value expands the variables in a word. ok is false when it holds one
 // stele does not know, or what it cannot know.
 func (p *psReader) value(t psTok) (string, bool) {
-	if t.dynamic || t.kind != psWordK {
+	if (t.dynamic && !(t.chain && p.expr)) || t.kind != psWordK {
 		return "", false
 	}
 	if !strings.Contains(t.text, "\x00") {
@@ -635,7 +735,13 @@ func (p *psReader) unset(name string) {
 	if p.set == nil {
 		p.set = map[string]bool{}
 	}
+	if p.set[name] {
+		return
+	}
 	p.set[name] = true
+	if env, ok := strings.CutPrefix(name, "env:"); ok {
+		p.res.fold(env)
+	}
 }
 
 // allEnv in psReader.set stands for every $env: variable: the command set
@@ -669,7 +775,9 @@ func (p *psReader) setItem(drive, item string) {
 
 // forgetAll forgets every variable but $env:, as when Remove-Variable * runs.
 func (p *psReader) forgetAll() {
-	clear(p.vars)
+	if len(p.vars) > 0 { // clear costs the map's size, even when it is empty
+		clear(p.vars)
+	}
 	p.unset("home")
 	p.unset("pwd")
 }
@@ -703,43 +811,159 @@ func psProvider(v string) (prefix, drive, item string, ok bool) {
 // whatever the command: Set-Item, si, Clear-Item, Rename-Item, New-Item and
 // the rest write them in ways stele does not follow one by one (#181). Its
 // arguments, -Path:x included, and the elements of an array are read.
-func (p *psReader) markItems(args []psTok) {
-	for _, t := range args {
-		if t.kind == psGroupK {
-			if t.array {
-				p.markItems(groupArgs(t))
-			}
-			continue
-		}
-		if t.kind != psWordK {
-			continue
-		}
-		if t.param { // -Path:env:X
-			_, rest, has := strings.Cut(t.text, ":")
-			if !has {
-				continue
-			}
-			t.text, t.param = rest, false
-		}
-		if !p.mayName(t) {
-			continue
-		}
-		v, ok := p.peek(t)
-		if !ok {
-			// env:$x, env:$(…): an item of the drive stele cannot name.
-			lit := t.text
-			if j := strings.IndexByte(lit, 0); j >= 0 {
-				lit = lit[:j]
-			}
-			if _, drive, _, ok := psProvider(lit); ok {
-				p.setItem(drive, "")
-			}
-			continue
-		}
-		if _, drive, item, ok := psProvider(v); ok {
-			p.setItem(drive, item)
+//
+// A command that writes items (wide) may be given a name stele cannot read:
+// a group or expression it cannot evaluate, a $(...), a splat, a variable it
+// does not know, or none, as the pipeline gives it. That is any item of any
+// drive, so every environment variable and variable is unknown from then on,
+// BASH_ENV included (#226). Only the arguments that name a path are asked:
+// the first (the second for a copy, move or rename), and the values of
+// -Path, -LiteralPath, -Name, -Destination and -NewName.
+func (p *psReader) markItems(args []psTok, wide, two, piped bool) {
+	var path map[int]bool
+	if wide {
+		path = pathArgs(args, two)
+		if piped && len(path) == 0 {
+			p.unknownItem()
 		}
 	}
+	for i, t := range args {
+		p.markItem(t, path[i])
+	}
+}
+
+// unknownItem is a write to an item stele cannot name: of any drive.
+func (p *psReader) unknownItem() {
+	p.setItem("env", "")
+	p.setItem("variable", "")
+}
+
+// markItem is markItems for one argument; wide when it names a path of a
+// command that writes items.
+func (p *psReader) markItem(t psTok, wide bool) {
+	if t.kind == psGroupK {
+		switch {
+		case t.array:
+			for _, e := range groupArgs(t) {
+				p.markItem(e, wide)
+			}
+		case len(t.group) == 1:
+			// ('env:'+'X'): the string it holds, as a word.
+			if v, ok := p.concat(t.group[0].toks); ok {
+				if _, drive, item, ok := psProvider(v); ok {
+					p.setItem(drive, item)
+				}
+				return
+			}
+			fallthrough
+		default:
+			if wide {
+				p.unknownItem()
+			}
+		}
+		return
+	}
+	if t.kind != psWordK {
+		return
+	}
+	if t.param { // -Path:env:X
+		_, rest, has := strings.Cut(t.text, ":")
+		if !has {
+			return
+		}
+		t.text, t.param = rest, false
+	}
+	if !p.mayName(t) && !(wide && (t.dynamic || strings.IndexByte(t.text, 0) >= 0)) {
+		return
+	}
+	v, ok, long := p.peek(t)
+	if !ok {
+		// env:$x, env:$(…): an item of the drive stele cannot name. $x, "$x\a"
+		// or $(…) with nothing before it that tells the drive may name any.
+		lit := t.text
+		if j := strings.IndexByte(lit, 0); j >= 0 {
+			lit = lit[:j]
+		}
+		if _, drive, _, ok := psProvider(lit); ok {
+			p.setItem(drive, "")
+		} else if wide && !long && (t.dynamic || !strings.Contains(lit, ":")) {
+			// (a word too long for an item's name is not one)
+			p.unknownItem()
+		}
+		return
+	}
+	if _, drive, item, ok := psProvider(v); ok {
+		p.setItem(drive, item)
+	} else if wide && p.loc != "" && !filepath.IsAbs(psPath(v)) {
+		p.setItem(p.loc, v) // after cd env:, Set-Item BASH_ENV x names an item there
+	}
+}
+
+// psPathParams are the parameters, by full name, that take the path or name
+// of an item.
+var psPathParams = []string{"path", "literalpath", "filepath", "name", "destination", "newname", "target"}
+
+// psParamNames are the parameters stele knows, of every kind of command.
+var psParamNames = func() []string {
+	var out []string
+	for _, ps := range psParams {
+		out = append(out, ps...)
+	}
+	out = append(out, psCommon...)
+	slices.Sort(out)
+	return slices.Compact(out)
+}()
+
+// pathArgs are the indexes in args of the arguments that name a path of a
+// command that writes items: the first positional one, or the first two when
+// the command takes a source and a destination, and the values of the path
+// parameters. A parameter stele does not know takes the next argument, which
+// is counted too.
+func pathArgs(args []psTok, two bool) map[int]bool {
+	out := map[int]bool{}
+	positional := 0
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		take := false
+		if a.kind == psWordK && a.param {
+			name, _, inline, known := psParam(a.text, psParamNames)
+			if !known && psSwitches[name] && !inline {
+				continue
+			}
+			if inline {
+				if !known || slices.Contains(psPathParams, name) {
+					out[i] = true
+				}
+				continue
+			}
+			take = !known || slices.Contains(psPathParams, name)
+			if i+1 < len(args) && !args[i+1].param {
+				i++
+				for {
+					if take {
+						out[i] = true
+					}
+					if !args[i].comma || i+1 >= len(args) {
+						break
+					}
+					i++
+				}
+			}
+			continue
+		}
+		// A positional argument, and the elements an array of commas makes.
+		for {
+			if positional < btoi(two)+1 {
+				out[i] = true
+			}
+			if !args[i].comma || i+1 >= len(args) {
+				break
+			}
+			i++
+		}
+		positional++
+	}
+	return out
 }
 
 // maxItem is the longest word markItems reads as an item: a variable's name
@@ -747,10 +971,15 @@ func (p *psReader) markItems(args []psTok) {
 const maxItem = 4 << 10
 
 // peek is value for markItems: a word up to maxItem bytes, not counted
-// against the budget, which reading it as a path counts.
-func (p *psReader) peek(t psTok) (string, bool) {
-	if t.dynamic || len(t.text) > maxItem {
-		return "", false
+// against the budget, which reading it as a path counts. long is set for a
+// word that is longer: no name of an item, but one a variable's value may
+// have made.
+func (p *psReader) peek(t psTok) (v string, ok, long bool) {
+	if t.dynamic {
+		return "", false, false
+	}
+	if len(t.text) > maxItem {
+		return "", false, true
 	}
 	parts := strings.Split(t.text, "\x00")
 	n := 0
@@ -761,10 +990,10 @@ func (p *psReader) peek(t psTok) (string, bool) {
 		}
 		v, ok := p.lookup(part)
 		if !ok {
-			return "", false
+			return "", false, false
 		}
 		if n += len(v); n > maxItem {
-			return "", false
+			return "", false, true
 		}
 	}
 	var b strings.Builder
@@ -776,7 +1005,7 @@ func (p *psReader) peek(t psTok) (string, bool) {
 			b.WriteString(v)
 		}
 	}
-	return b.String(), true
+	return b.String(), true, false
 }
 
 // mayName reports whether a word may name a drive: a colon written in it,
@@ -819,6 +1048,65 @@ func varName(t psTok) (string, bool) {
 	return strings.ToLower(w[1 : len(w)-1]), true
 }
 
+// exprValue is value for a word read as an expression: a + chain is its
+// joined string there.
+func (p *psReader) exprValue(t psTok) (string, bool) {
+	was := p.expr
+	p.expr = true
+	defer func() { p.expr = was }()
+	return p.value(t)
+}
+
+// concat evaluates an expression that is strings: quoted strings, + chains,
+// variables and groups of the same, joined by +, with spaces or none. The
+// first must be a string, as a number or an array on the left makes + add or
+// join: 1+'a' fails, 'a','b'+'c' is an array, 1+1 is 2. A comma, any other
+// operator, a member or an index, a bare word, which is a command, or a
+// variable stele does not know is not read (ok false): the value is unknown,
+// never the text as written (#226).
+func (p *psReader) concat(ts []psTok) (string, bool) {
+	if len(ts) == 0 || len(ts)%2 == 0 {
+		return "", false
+	}
+	var parts []string
+	for i, t := range ts {
+		if t.comma {
+			return "", false
+		}
+		if i%2 == 1 {
+			if t.kind != psWordK || t.quoted || t.dynamic || t.text != "+" {
+				return "", false
+			}
+			continue
+		}
+		var v string
+		var ok bool
+		switch {
+		case t.kind == psGroupK:
+			if t.array || len(t.group) != 1 {
+				return "", false
+			}
+			v, ok = p.concat(t.group[0].toks)
+		case t.lit || t.chain:
+			v, ok = p.exprValue(t)
+		default:
+			name, isVar := varName(t)
+			if !isVar {
+				return "", false
+			}
+			if _, known := p.vars[name]; i == 0 && len(ts) > 1 && !known && !strings.HasPrefix(name, "env:") && name != "home" {
+				return "", false // its type is not known to be a string
+			}
+			v, ok = p.value(t)
+		}
+		if !ok {
+			return "", false
+		}
+		parts = append(parts, v)
+	}
+	return strings.Join(parts, ""), true
+}
+
 // psAssign are the assignment operators.
 var psAssign = map[string]bool{"=": true, "+=": true, "-=": true, "*=": true, "/=": true, "%=": true, "??=": true}
 
@@ -849,6 +1137,18 @@ var psCommands = map[string]string{
 	"set-variable": "var", "sv": "var", "new-variable": "var", "nv": "var",
 	"clear-variable": "var", "clv": "var", "remove-variable": "var", "rv": "var",
 }
+
+// psItemKinds are the kinds of command in psCommands that may write the items
+// of a drive: env:, variable:.
+var psItemKinds = map[string]bool{"set": true, "new": true, "mkdir": true, "clear": true, "copy": true, "move": true, "rename": true, "remove": true}
+
+// psItemCmds are the cmdlets, by every name and alias, that write items and
+// are no other kind of command here: Set-Item env:X v, Clear-Item, and the
+// item properties.
+var psItemCmds = map[string]bool{"set-item": true, "si": true, "clear-item": true, "cli": true,
+	"set-itemproperty": true, "sp": true, "new-itemproperty": true, "clear-itemproperty": true, "clp": true,
+	"remove-itemproperty": true, "rp": true, "rename-itemproperty": true, "rnp": true,
+	"copy-itemproperty": true, "cpp": true, "move-itemproperty": true, "mp": true}
 
 // psReadOnly are common commands that read env: and variable: without
 // setting them, as in Get-ChildItem env:.
@@ -941,6 +1241,9 @@ func (p *psReader) statement(st psStmt) {
 	}
 	if words[0].kind == psGroupK {
 		p.groups(words[0], st.depth)
+		if len(words) > 1 && strings.HasPrefix(words[1].text, "::") {
+			p.setItem("env", "") // ([Environment])::SetEnvironmentVariable(…): a type stele does not name
+		}
 		for _, w := range words[1:] {
 			if w.kind == psGroupK {
 				p.groups(w, st.depth)
@@ -959,7 +1262,9 @@ func (p *psReader) statement(st psStmt) {
 				// from then on, rather than read from outside.
 				p.unset(name)
 			}
-			if v, ok := p.value(firstOr(rhs)); ok && words[1].text == "=" && st.depth == 0 && len(rhs) == 1 && rhs[0].kind == psWordK && !strings.Contains(name, ":") {
+			// A string, written in quotes or joined by +, or a variable's value;
+			// a bare word is a command, a number a number (#226).
+			if v, ok := p.concat(rhs); ok && words[1].text == "=" && st.depth == 0 && !strings.Contains(name, ":") {
 				if _, cmd := psCommands[strings.ToLower(v)]; !cmd || rhs[0].quoted {
 					p.vars[name] = v
 					return
@@ -974,8 +1279,18 @@ func (p *psReader) statement(st psStmt) {
 		words = words[1:]
 	}
 	head := words[0]
+	if head.kind == psGroupK && len(words) > 1 {
+		// & (Get-Command Set-Item) env:X v: a command stele cannot name.
+		p.markItems(words[1:], true, true, st.piped)
+	}
+	if head.kind == psWordK && head.dynamic && strings.Contains(head.text, "::") {
+		p.setItem("env", "") // $t::SetEnvironmentVariable(…): a type in a variable (#226)
+	}
 	if head.kind != psWordK || head.dynamic {
 		return
+	}
+	if h := strings.ToLower(head.text); strings.HasPrefix(h, "[") && strings.Contains(h, "environment]") && !strings.Contains(h, "]::") {
+		p.setItem("env", "") // [Environment].GetMethod(…).Invoke(…): reflection
 	}
 	name := head.text
 	if strings.EqualFold(name, "foreach") && !head.quoted && len(words) > 1 && words[1].kind == psGroupK {
@@ -1000,7 +1315,8 @@ func (p *psReader) statement(st psStmt) {
 	}
 	kind, ok := psCommands[strings.ToLower(name)]
 	if !psReadOnly[strings.ToLower(name)] && kind != "cd" && kind != "pushd" && kind != "popd" {
-		p.markItems(words[1:])
+		wide := psItemKinds[kind] || (!ok && (psItemCmds[strings.ToLower(name)] || strings.IndexByte(name, 0) >= 0))
+		p.markItems(words[1:], wide, kind == "copy" || kind == "move" || kind == "rename" || (!ok && wide), st.piped)
 	}
 	if !ok {
 		// A program run by its path, such as C:\Windows\System32\cmd.exe.
@@ -1298,6 +1614,11 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 				nv, ok := p.value(n)
 				if !ok || !sok {
 					p.res.unknown++
+					if _, drive, _, prov := psProvider(sv); sok && prov {
+						p.setItem(drive, "") // Rename-Item env:A ('B'+$x): an item stele cannot name
+					} else if sok && p.loc != "" && !filepath.IsAbs(psPath(sv)) {
+						p.setItem(p.loc, "")
+					}
 					continue
 				}
 				if _, drive, _, prov := psProvider(sv); prov || (p.loc != "" && !filepath.IsAbs(psPath(sv))) {
@@ -1441,6 +1762,7 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 		}
 		if !ok || p.depth >= maxDepth || !p.res.reread(len(v)) {
 			p.res.unknown++ // from the pipeline, or what stele cannot know
+			p.unknownItem() // and it may set any variable (#226)
 			return
 		}
 		p.depth++
@@ -1563,13 +1885,12 @@ func (p *psReader) nestedText(script string, bash bool) {
 		// Its depth adds to this one's; a script it cannot read whole is
 		// unknown. An environment variable this command set is unknown there,
 		// in any case: bash's names are the same ones (#181).
-		fold := map[string]bool{}
-		for k := range p.set {
-			if name, ok := strings.CutPrefix(k, "env:"); ok {
-				fold[name] = true
-			}
+		// The set is kept as the command sets, not built for each read, which
+		// would cost the variables set times the scripts read (#226).
+		if p.res.foldIFS {
+			p.res.ifs = true
 		}
-		if !readBash(p.res, script, p.dir, p.dirOK, p.depth, map[string]bool{}, fold) {
+		if !readBash(p.res, script, p.dir, p.dirOK, p.depth, map[string]bool{}, p.res.folded) {
 			p.res.unknown++
 		}
 		return
@@ -1597,14 +1918,42 @@ func streamType(name string) bool {
 	return false
 }
 
-// groupArgs are the comma-separated arguments in a group, a method call's.
-func groupArgs(g psTok) []psTok {
-	if len(g.group) == 0 {
-		return nil
-	}
+// groupArgs are the comma-separated arguments in a group, a method call's or
+// an array's. One written as an expression of several words, 'a' + 'b' or
+// Get-Item x, is one dynamic word: it is not the first of them.
+func groupArgs(g psTok) []psTok { return argsOf(g, nil) }
+
+// methodArgs is groupArgs for a method call's arguments, where a comma ends
+// an argument and + joins strings within it: an argument that is strings
+// joined is their string.
+func (p *psReader) methodArgs(g psTok) []psTok { return argsOf(g, p) }
+
+func argsOf(g psTok, p *psReader) []psTok {
 	var out []psTok
 	for _, st := range g.group {
-		out = append(out, st.toks...)
+		var cur []psTok
+		emit := func() {
+			switch {
+			case len(cur) == 1:
+				out = append(out, cur[0])
+			case len(cur) > 1:
+				arg := psTok{kind: psWordK, dynamic: true}
+				if p != nil {
+					cur[len(cur)-1].comma = false // what ended the argument
+					if v, ok := p.concat(cur); ok {
+						arg = psTok{kind: psWordK, text: v, quoted: true, lit: true}
+					}
+				}
+				out = append(out, arg)
+			}
+			cur = nil
+		}
+		for _, t := range st.toks {
+			if cur = append(cur, t); t.comma {
+				emit()
+			}
+		}
+		emit()
 	}
 	return out
 }
@@ -1631,17 +1980,29 @@ func (p *psReader) dotnet(head string, rest []psTok) {
 	method = strings.TrimSuffix(strings.ToLower(method), "async")
 	var args []psTok
 	if len(rest) > 0 && rest[0].kind == psGroupK {
-		args = groupArgs(rest[0])
+		// A method's arguments are an expression each, a comma between
+		// them: 'a'+'b' is one string.
+		args = p.methodArgs(rest[0])
+		was := p.expr
+		p.expr = true
+		defer func() { p.expr = was }()
 	} else {
 		args = rest
 	}
-	if (typ == "environment" || typ == "system.environment") && method == "setenvironmentvariable" {
-		// [Environment]::SetEnvironmentVariable('X', …) sets $env:X.
-		name := ""
-		if len(args) > 0 {
-			name, _ = p.value(args[0])
+	if typ == "environment" || typ == "system.environment" {
+		switch {
+		case method == "setenvironmentvariable":
+			// [Environment]::SetEnvironmentVariable('X', …) sets $env:X.
+			name := ""
+			if len(args) > 0 {
+				name, _ = p.value(args[0])
+			}
+			p.setItem("env", name) // a name stele cannot read: every one
+		case method == "" || strings.Contains(method, "\x00"):
+			// [Environment]::('Set'+'EnvironmentVariable')(…), ::$m(…): a
+			// method stele cannot name may set any (#226).
+			p.setItem("env", "")
 		}
-		p.setItem("env", name) // a name stele cannot read: every one
 		return
 	}
 	var kinds []Kind
@@ -1692,9 +2053,14 @@ func (p *psReader) addTok(t psTok, k Kind, literal bool) {
 			p.res.unknown++
 			return
 		}
+		// An array's elements bind commas tighter than +: 'a','b'+'c' is
+		// an array of three.
+		was := p.expr
+		p.expr = false
 		for _, e := range groupArgs(t) {
 			p.addTok(e, k, literal)
 		}
+		p.expr = was
 		return
 	}
 	if strings.EqualFold(t.text, "\x00null\x00") {

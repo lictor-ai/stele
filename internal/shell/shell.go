@@ -132,6 +132,25 @@ type results struct {
 	// ifs is set once a bash script read names IFS: an assignment to it
 	// changes how bash splits every unquoted expansion after it (#224).
 	ifs bool
+	// folded are the environment variables a PowerShell command set, lower
+	// case, unknown in a bash it runs; "\x00" stands for all. foldIFS is set
+	// once one is BASH_ENV, which a bash -c sources first and which may set
+	// IFS, or a name no variable has, as an expression builds (#224, #226).
+	folded  map[string]bool
+	foldIFS bool
+}
+
+// fold notes an environment variable a PowerShell command set, once.
+func (r *results) fold(name string) {
+	if r.folded == nil {
+		r.folded = map[string]bool{}
+	}
+	if k := strings.ToLower(name); !r.folded[k] {
+		r.folded[k] = true
+		if k == "bash_env" || nameLen(k) != len(k) {
+			r.foldIFS = true
+		}
+	}
 }
 
 // readIFS notes a bash script about to be read that names IFS, a line
