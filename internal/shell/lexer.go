@@ -1387,7 +1387,7 @@ func (p *parser) finish(c *command, inPipe bool) {
 	switch name(words[0]) {
 	case "cd", "pushd":
 		if !inPipe {
-			p.cd(args)
+			p.cd(name(words[0]) == "pushd", args)
 			p.moved()
 		}
 	case "popd":
@@ -1468,7 +1468,18 @@ func (p *parser) finish(c *command, inPipe bool) {
 		}
 	case "git":
 		p.gitAdd(args)
+	case "set":
+		for _, a := range args {
+			if a.text == "noglob" || len(a.text) > 1 && a.text[0] == '-' && a.text[1] != '-' && strings.Contains(a.text, "f") {
+				p.res.globOpt = true // -f: no glob is expanded
+			}
+		}
 	case "bash", "sh", "zsh", "dash", "ksh":
+		for _, a := range args {
+			if strings.HasPrefix(a.text, "-O") || strings.HasPrefix(a.text, "+O") {
+				p.res.globOpt = true // -O dotglob, as shopt -s
+			}
+		}
 		if i, ok := shellScript(args); ok {
 			p.nestedShell(args[i])
 		}
@@ -2086,28 +2097,33 @@ func assignOp(s string) bool {
 }
 
 // cd moves the directory relative paths resolve against. A glob is the one
-// folder it matches, as bash changes into it; no match, several, a file, or a
-// name bash would read as an option leave the directory unknown: bash's cd
-// then fails or is given more than a folder, and the commands after it run
-// elsewhere (#225). So does a cd given more than one word.
-func (p *parser) cd(args []word) {
+// folder it matches, as bash changes into it; no match, several, a file, a
+// name bash would read as an option, a .. after the glob, or a shell whose
+// matching stele does not follow (see globOpts) leave the directory unknown:
+// bash's cd then fails or is given more than a folder, and the commands after
+// it run elsewhere (#225). So does a cd given more than one word.
+func (p *parser) cd(pushd bool, args []word) {
 	args = operands(args, nil)
-	if len(args) != 1 || args[0].dynamic || args[0].text == "-" {
+	if len(args) != 1 || args[0].dynamic || args[0].text == "-" || pushd && rotates(args[0].text) {
 		p.dirOK = false
 		return
 	}
 	w := args[0]
 	if w.glob {
-		m, ok := p.soleMatch(w)
-		if !ok || m == "" {
+		if p.res.globOpts() || dotdotAfterGlob(w.text) {
 			p.dirOK = false
 			return
 		}
-		if dir, known := p.res.isDir(m); !dir || !known {
+		ms, ok := p.glob(w)
+		if !ok || len(ms) != 1 || p.optionLike(w, ms[0], pushd) {
 			p.dirOK = false
 			return
 		}
-		p.dir = m
+		if dir, known := p.res.isDir(ms[0]); !dir || !known {
+			p.dirOK = false
+			return
+		}
+		p.dir = ms[0]
 		return
 	}
 	if to, ok := p.resolve(w); ok {
@@ -2117,31 +2133,39 @@ func (p *parser) cd(args []word) {
 	}
 }
 
-// soleMatch expands the glob w, the word of a folder or a destination.
-// ok is false when stele cannot tell what bash makes of it: past a budget or
-// unresolved, matching more than one name, or a name starting with -, which
-// the command would read as an option. No match gives "" and ok: bash then
-// passes the word as written, and the caller takes it so.
-func (p *parser) soleMatch(w word) (match string, ok bool) {
-	matches, ok := p.glob(w)
-	if !ok || len(matches) > 1 {
-		return "", false
-	}
-	if len(matches) == 0 {
-		return "", true
-	}
-	m := matches[0]
-	// A pattern starting with a wildcard may match a name starting with -.
-	if strings.ContainsRune("*?[", rune(w.text[0])) {
-		here, ok := p.abs(word{text: "."})
-		if !ok {
-			return "", false
+// rotates reports whether pushd reads s as +N or -N, a rotation of its stack.
+func rotates(s string) bool {
+	return len(s) > 1 && (s[0] == '+' || s[0] == '-') && strings.Trim(s[1:], "0123456789") == ""
+}
+
+// dotdotAfterGlob reports whether the path text has a .. part after a part
+// with a wildcard: bash needs the glob's match to be a folder before it goes
+// back up, and the cleaned path stele matches has dropped both.
+func dotdotAfterGlob(text string) bool {
+	seen := false
+	for _, seg := range strings.FieldsFunc(text, func(r rune) bool { return r == '/' || windows && r == '\\' }) {
+		if seg == ".." && seen {
+			return true
 		}
-		if rel, found := strings.CutPrefix(m, here); found && strings.HasPrefix(strings.TrimLeft(rel, `/\`), "-") {
-			return "", false
-		}
+		seen = seen || strings.ContainsAny(seg, "*?[")
 	}
-	return m, true
+	return false
+}
+
+// optionLike reports whether the command would read the match m of the glob w
+// as an option: a name starting with -, or + for pushd. A pattern that does
+// not start with a wildcard only matches names starting as it does.
+func (p *parser) optionLike(w word, m string, pushd bool) bool {
+	if !strings.ContainsRune("*?[", rune(w.text[0])) {
+		return false
+	}
+	here, ok := p.abs(word{text: "."})
+	if !ok {
+		return true
+	}
+	rel, found := strings.CutPrefix(m, here)
+	rel = strings.TrimLeft(rel, `/\`)
+	return found && (strings.HasPrefix(rel, "-") || pushd && strings.HasPrefix(rel, "+"))
 }
 
 // operands returns the words after the options: those not starting with -,
@@ -2306,21 +2330,55 @@ func (p *parser) copyTo(cmd string, args []word) {
 			ops = append(ops, a)
 		}
 	}
-	srcs := ops
-	// A glob destination is the one name it matches. bash makes the last of
-	// several the destination and the others sources, and a glob inside
-	// --target-directory=… is no glob but part of that word: both unknown
-	// (#225). No match leaves the word as written, as bash passes it.
+	// A glob destination is what bash expands it to: the last of several
+	// matches is the destination of cp, mv or ln and the others are sources,
+	// and the first is the one of -t. A glob inside --target-directory=… is
+	// no glob but part of that word (#225).
 	if dirWord == nil && len(ops) > 0 {
-		last := &ops[len(ops)-1]
-		if !p.globDest(cmd, last, false, ops[:len(ops)-1]) {
-			return
+		last := ops[len(ops)-1]
+		if last.glob && !last.dynamic {
+			ms, unsure, done := p.destGlob(cmd, last, ops[:len(ops)-1])
+			if done {
+				return
+			}
+			ops = ops[:len(ops)-1]
+			if unsure {
+				p.res.unknown++
+			}
+			if len(ms) == 0 {
+				ops = append(ops, asWritten(last))
+			}
+			for _, m := range ms {
+				ops = append(ops, word{text: m})
+			}
 		}
-	} else if dirWord != nil {
-		if !p.globDest(cmd, dirWord, optForm, ops) {
-			return
+	} else if dirWord != nil && dirWord.glob && !dirWord.dynamic {
+		d := *dirWord
+		if optForm {
+			p.res.unknown++
+			d = asWritten(d)
+		} else {
+			ms, unsure, done := p.destGlob(cmd, d, ops)
+			if done {
+				return
+			}
+			if unsure {
+				p.res.unknown++
+			}
+			if len(ms) == 0 {
+				d = asWritten(d)
+			} else {
+				d = word{text: ms[0]}
+				var more []word
+				for _, m := range ms[1:] {
+					more = append(more, word{text: m})
+				}
+				ops = append(more, ops...)
+			}
 		}
+		dirWord = &d
 	}
+	srcs := ops
 	if dirWord == nil && len(ops) > 0 {
 		if len(ops) == 1 && cmd == "ln" {
 			// ln x makes x's name here
@@ -2386,34 +2444,44 @@ func (p *parser) copyTo(cmd string, args []word) {
 	}
 }
 
-// globDest replaces the glob word d, the destination of cmd, with the one name
-// it matches, or with itself written literally when it matches none. ok is
-// false when the destination is unknown: the sources, which mv removes, are
-// added and one unknown counted. optForm is a word inside an option, which
-// bash does not expand.
-func (p *parser) globDest(cmd string, d *word, optForm bool, srcs []word) (ok bool) {
-	if !d.glob || d.dynamic {
-		return true
-	}
-	m, known := "", !optForm
-	if known {
-		m, known = p.soleMatch(*d)
-	}
-	if !known {
-		if cmd == "mv" {
-			for _, s := range srcs {
-				p.add(s, Remove)
+// literal is the glob word w written as it is, no glob.
+func asWritten(w word) word {
+	w.glob, w.pat = false, ""
+	return w
+}
+
+// destGlob expands the glob word d, the destination of cmd, and reports what
+// bash makes of it: its matches. unsure is set when stele cannot say which is
+// the destination or what bash does: several matches, a name that is an
+// option, or a shell whose matching is not followed (see globOpts), when the
+// word as written is reported too. done is set when it has reported d itself,
+// as add reads it, and the sources which mv removes: past a budget, or a
+// .. after the glob, which the cleaned path loses.
+func (p *parser) destGlob(cmd string, d word, srcs []word) (ms []string, unsure, done bool) {
+	dotdot := dotdotAfterGlob(d.text)
+	if !dotdot {
+		var ok bool
+		if ms, ok = p.glob(d); ok {
+			unsure = len(ms) > 1 || p.res.globOpts()
+			for _, m := range ms {
+				unsure = unsure || p.optionLike(d, m, false)
 			}
+			if p.res.globOpts() {
+				p.add(asWritten(d), Copy) // nullglob, or other names than stele matched
+			}
+			return ms, unsure, false
 		}
+	}
+	if cmd == "mv" {
+		for _, s := range srcs {
+			p.add(s, Remove)
+		}
+	}
+	p.add(d, Copy) // past a budget it counts an unknown
+	if dotdot {
 		p.res.unknown++
-		return false
 	}
-	if m != "" {
-		*d = word{text: m}
-	} else {
-		d.glob, d.pat = false, ""
-	}
-	return true
+	return nil, true, true
 }
 
 // inDir is name in dir, with dir left as written for Abs to resolve:

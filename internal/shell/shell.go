@@ -132,13 +132,29 @@ type results struct {
 	// ifs is set once a bash script read names IFS: an assignment to it
 	// changes how bash splits every unquoted expansion after it (#224).
 	ifs bool
+	// globOpt is set when the command names shopt or GLOBIGNORE, or the
+	// environment sets one: they change what a glob matches.
+	globOpt bool
 }
+
+// globOpts reports whether bash may match globs other than as stele does: the
+// command names shopt, which sets dotglob, nocaseglob, extglob, globstar,
+// nullglob and failglob, or GLOBIGNORE, which turns dotglob on, or noglob is
+// set, or it sets IFS or a variable by a name an expansion builds, which may
+// be GLOBIGNORE (#224).
+func (r *results) globOpts() bool { return r.globOpt || r.ifs }
 
 // readIFS notes a bash script about to be read that names IFS, a line
 // continuation inside the name too, or BASH_ENV, the script a bash -c
 // sources first, which may set IFS. bash takes no IFS from the environment.
 // A name an expansion builds is noted where the parser assigns or forgets it.
 func (r *results) readIFS(script string) {
+	if r.ifs && r.globOpt {
+		return
+	}
+	if s := joinLines(script); strings.Contains(s, "shopt") || strings.Contains(s, "GLOBIGNORE") || strings.Contains(s, "SHELLOPTS") {
+		r.globOpt = true
+	}
 	if r.ifs {
 		return
 	}
@@ -151,6 +167,9 @@ func (r *results) readIFS(script string) {
 // the command itself, and a bash -c in it source that script first, which
 // may set IFS, and stele does not read it.
 func (r *results) bashEnv() {
+	if r.env("GLOBIGNORE") != "" || r.env("SHELLOPTS") != "" {
+		r.globOpt = true
+	}
 	if r.env("BASH_ENV") != "" {
 		r.ifs = true
 	}

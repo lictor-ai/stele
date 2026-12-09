@@ -19,13 +19,15 @@ import (
 // copies x and d1 into d2.
 func TestTargetsGlobFolderOrDestination(t *testing.T) {
 	dir := t.TempDir()
-	for _, d := range []string{"abc/sub", "b1", "b2", "dash/-d", "dash/.hid"} {
+	for _, d := range []string{"abc/sub", "b1", "b2", "dash/-d", "dash/.hid", "plus/+1", "st_old"} {
 		if err := os.MkdirAll(filepath.Join(dir, filepath.FromSlash(d)), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(dir, "file.txt"), nil, 0o644); err != nil {
-		t.Fatal(err)
+	for _, f := range []string{"file.txt", "st.json"} {
+		if err := os.WriteFile(filepath.Join(dir, f), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 	type target struct {
 		path string // relative to dir
@@ -85,23 +87,65 @@ func TestTargetsGlobFolderOrDestination(t *testing.T) {
 		{command: `mv -t a* x`, want: []target{rm("x"), cp("abc/x")}},
 		{command: `X='a*'; cp x $X`, want: []target{cp("abc/x")}},
 		// Several matches: the last is the destination and the others are
-		// sources; stele takes the destination as unknown.
-		{command: `cp x b*`, unknown: 1},
-		{command: `mv x b*`, want: []target{rm("x")}, unknown: 1},
-		{command: `cp -t b* x`, unknown: 1},
-		{command: `mv -t b* x`, want: []target{rm("x")}, unknown: 1},
-		{command: `cp x *`, unknown: 1},
+		// sources, as bash makes them; which is which is not sure, so one
+		// unknown, and every match is still reported.
+		{command: `cp x b*`, want: []target{cp("b2/x"), cp("b2/b1")}, unknown: 1},
+		{command: `mv x b*`, want: []target{rm("x"), cp("b2/x"), rm("b1"), cp("b2/b1")}, unknown: 1},
+		{command: `cp -t b* x`, want: []target{cp("b1/b2"), cp("b1/x")}, unknown: 1},
+		{command: `mv -t b* x`, want: []target{rm("b2"), cp("b1/b2"), rm("x"), cp("b1/x")}, unknown: 1},
+		// The last is a file: bash fails for several sources, stele reports
+		// the file and what mv removes.
+		{command: `cp x [bf]*`, want: []target{cp("file.txt")}, unknown: 1},
+		{command: `mv x [bf]*`, want: []target{rm("x"), rm("b1"), rm("b2"), cp("file.txt")}, unknown: 1},
+		// A file and a folder: bash runs mv x st.json st_old.
+		{command: `mv x st*`, want: []target{rm("x"), cp("st_old/x"), rm("st.json"), cp("st_old/st.json")}, unknown: 1},
+		{command: `ln x y st*`, want: []target{cp("st_old/x"), cp("st_old/y"), cp("st_old/st.json")}, unknown: 1},
 		// A glob in --target-directory= is not expanded by bash, which looks
 		// for a file of that name: unknown.
-		{command: `cp --target-directory=a* x`, unknown: 1},
+		{os: "unix", command: `cp --target-directory=a* x`, want: []target{cp("a*/x")}, unknown: 1},
+		{os: "windows", command: `cp --target-directory=a* x`, unknown: 2},
 		// None: the word as written, as bash passes it.
 		{os: "unix", command: `cp x z*`, want: []target{cp("z*")}},
 		{os: "unix", command: `mv x z*`, want: []target{rm("x"), cp("z*")}},
 		{os: "windows", command: `cp x z*`, unknown: 1},
 		{os: "unix", command: `cp x "a*"`, want: []target{cp("a*")}},
 		// A name starting with - is an option to cp.
-		{cwd: "dash", command: `cp x *`, unknown: 1},
+		{cwd: "dash", command: `cp x *`, want: []target{cp("dash/-d/x")}, unknown: 1},
+		{cwd: "dash", command: `cp -t * x`, want: []target{cp("dash/-d/x")}, unknown: 1},
+		{cwd: "dash", command: `mv x *`, want: []target{rm("dash/x"), cp("dash/-d/x")}, unknown: 1},
 		{cwd: "dash", command: `cp x ./*`, want: []target{cp("dash/-d/x")}},
+		// A .. after a glob: bash fails unless the glob matches a folder,
+		// which the cleaned path has lost. The folder is unknown; a
+		// destination is reported as the cleaned path reads it.
+		{command: `cd z*/../x; rm f`, unknown: 1},
+		{command: `cd b*/../x; rm f`, unknown: 1},
+		{command: `cd a*/../b1; rm f`, unknown: 1},
+		{command: `cd a*/sub/..; rm f`, unknown: 1},
+		{command: `cd a/../b*; rm f`, unknown: 1},
+		{command: `cp x z*/../b1`, want: []target{cp("b1")}, unknown: 1},
+		{command: `mv x z*/../b1`, want: []target{rm("x"), cp("b1")}, unknown: 1},
+		{command: `cp -t z*/../b1 x`, want: []target{cp("b1")}, unknown: 1},
+		// shopt and GLOBIGNORE change what a glob matches: dotglob makes
+		// cd * see .git too. The folder is unknown; a destination is
+		// reported as matched and as written.
+		{cwd: "abc", command: `cd *; rm f`, want: []target{rm("abc/sub/f")}},
+		{cwd: "abc", command: `shopt -s dotglob; cd *; rm f`, unknown: 1},
+		{cwd: "abc", command: `shopt -s nullglob; cd *; rm f`, unknown: 1},
+		{cwd: "abc", command: `GLOBIGNORE=x; cd *; rm f`, unknown: 1},
+		{cwd: "abc", command: `export GLOBIGNORE=x; cd *; rm f`, unknown: 1},
+		{cwd: "abc", command: `n=GLOBIGNORE; export $n=x; cd *; rm f`, unknown: 1},
+		{cwd: "abc", command: `bash -c 'shopt -s dotglob; cd *; rm f'`, unknown: 1},
+		{cwd: "abc", command: `set -f; cd *; rm f`, unknown: 1},
+		{cwd: "abc", command: `bash -O dotglob -c 'cd *; rm f'`, unknown: 1},
+		{os: "unix", cwd: "abc", command: `shopt -s dotglob; cp x *`, want: []target{cp("abc/*"), cp("abc/sub/x")}, unknown: 1},
+		{os: "unix", cwd: "abc", command: `GLOBIGNORE=x; cp -t * x`, want: []target{cp("abc/*"), cp("abc/sub/x")}, unknown: 1},
+		{os: "unix", cwd: "abc", command: `shopt -s nullglob; cp x z*`, want: []target{cp("abc/z*")}, unknown: 1},
+		// pushd reads +N as a rotation of its stack.
+		{cwd: "plus", command: `cd *; rm f`, want: []target{rm("plus/+1/f")}},
+		{cwd: "plus", command: `pushd *; rm f`, unknown: 1},
+		{cwd: "plus", command: `pushd ./*; rm f`, want: []target{rm("plus/+1/f")}},
+		{command: `pushd +1; rm f`, unknown: 1},
+		{command: `pushd +0; rm f`, unknown: 1},
 		// The glob's folder is where the following relative paths go.
 		{command: `cp x a*; rm f`, want: []target{cp("abc/x"), rm("f")}},
 	}
