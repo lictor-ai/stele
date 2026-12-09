@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -231,5 +232,46 @@ func TestHookSiblingFoldersWalkOnce(t *testing.T) {
 	}
 	if limit := 8*levels + 64*48; v.steps > limit {
 		t.Errorf("%d steps, want at most %d", v.steps, limit)
+	}
+}
+
+// A folder plainUp found nothing in above one start is still asked when a
+// later walk starts at it: inGit's hit for the file itself differs from its
+// hit for a folder above it.
+func TestPlainUpAsksItsStart(t *testing.T) {
+	view = newDisk()
+	t.Cleanup(func() { view = nil })
+	root := filepath.Join(t.TempDir(), "r")
+	x := filepath.Join(root, "x")
+	for _, start := range []string{filepath.Join(x, "child"), x} {
+		got := plainUp("test", root, start, func(d string) bool { return d == x && d == start })
+		if want := start == x; got != want {
+			t.Errorf("plainUp from %s = %v, want %v", start, got, want)
+		}
+	}
+}
+
+// The root's .git under its 8.3 short name asks when written as a file,
+// whether or not a write inside it came first in the command (#209).
+func TestHookAsksForRootGitShortNameInAnyOrder(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("8.3 short names are Windows only")
+	}
+	clock(t, time.Now())
+	root := project(t, hookRules)
+	if _, err := os.Stat(filepath.Join(root, "GIT~1")); err != nil {
+		t.Skipf("no 8.3 short name for .git on this volume: %v", err)
+	}
+	for _, pair := range [][2]string{
+		{"echo x > GIT~1/config", "rm -rf GIT~1"},
+		{"echo x > GIT~1/config", "echo x > GIT~1"},
+		{"rm -rf GIT~1/config", "rm -rf GIT~1"},
+		{"touch GIT~1/config", "touch GIT~1"},
+	} {
+		for _, cmd := range []string{pair[0] + "; " + pair[1], pair[1] + "; " + pair[0]} {
+			if o, out := hook(t, bash(cmd, root, "p1", "")); o.HookSpecificOutput.PermissionDecision != "ask" {
+				t.Errorf("%s: %s, want an ask", cmd, out)
+			}
+		}
 	}
 }

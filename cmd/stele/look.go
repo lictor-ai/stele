@@ -238,7 +238,11 @@ func resolveNew(file string) (string, bool) {
 // plainUp walks from d up to root, stopping at root or the top, and reports
 // whether hit holds for a folder on the way. With a view, the folders a walk
 // found nothing in are kept under kind and root, and a later walk stops at
-// them: files in one deep folder walk it once.
+// them: files in one deep folder walk it once. hit may answer d, where the
+// walk starts, otherwise than the folders above it, as inGit does for the
+// file itself: d is always asked, and only the folders above it are taken
+// from what earlier walks kept. A folder found nothing in as d finds nothing
+// above another d either.
 func plainUp(kind, root, d string, hit func(string) bool) bool {
 	var key func(string) string
 	if view != nil {
@@ -246,8 +250,8 @@ func plainUp(kind, root, d string, hit func(string) bool) bool {
 		key = func(d string) string { return pre + d }
 	}
 	var walked []string
-	for ; !spent(); d = filepath.Dir(d) {
-		if key != nil && view.clean[key(d)] {
+	for start := d; !spent(); d = filepath.Dir(d) {
+		if key != nil && d != start && view.clean[key(d)] {
 			break
 		}
 		if hit(d) {
