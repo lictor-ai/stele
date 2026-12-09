@@ -534,7 +534,7 @@ func TestPowerShellCurlyHereStrings(t *testing.T) {
 	}
 }
 
-// A PowerShell command that sets GLOBIGNORE or SHELLOPTS, by a name it
+// A PowerShell command that sets GLOBIGNORE, SHELLOPTS or BASHOPTS, by a name it
 // builds too, changes what a glob matches in the bash -c it runs: the folder
 // of a cd * is unknown there, as when the bash script names them (#225, #226).
 func TestPowerShellBashGlobEnv(t *testing.T) {
@@ -553,6 +553,9 @@ func TestPowerShellBashGlobEnv(t *testing.T) {
 	for _, command := range []string{
 		`$env:GLOBIGNORE = 'x'` + bash,
 		`$env:SHELLOPTS = 'noglob'` + bash,
+		`$env:BASHOPTS = 'dotglob'` + bash,
+		`Set-Item env:BASHOPTS dotglob` + bash,
+		`Set-Item ('env:BASH'+'OPTS') dotglob` + bash,
 		`Set-Item env:GLOBIGNORE x` + bash,
 		`[Environment]::SetEnvironmentVariable('GLOB'+'IGNORE', 'x')` + bash,
 		`Set-Item ('env:GLOB'+'IGNORE') x` + bash,
@@ -566,6 +569,29 @@ func TestPowerShellBashGlobEnv(t *testing.T) {
 	for _, command := range []string{`$env:FOO = 'x'` + bash, `Set-Item ('env:F'+'OO') x` + bash, `bash -c 'cd *; rm f'; $env:GLOBIGNORE = 'x'`} {
 		if got, unknown := PowerShellTargets(command, cwd); !cmp.Equal(got, want) || unknown != 0 {
 			t.Errorf("PowerShellTargets(%q) = %v, unknown %d; want %v", command, got, unknown, want)
+		}
+	}
+}
+
+// GLOBIGNORE, SHELLOPTS or BASHOPTS in stele's own environment is read by the
+// agent's bash and by a bash -c in the command: dotglob or nullglob in
+// BASHOPTS change what cd * matches (#225).
+func TestBashGlobOptsFromEnvironment(t *testing.T) {
+	cwd := t.TempDir()
+	for _, d := range []string{"sub", ".hid"} {
+		if err := os.Mkdir(filepath.Join(cwd, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"GLOBIGNORE", "SHELLOPTS", "BASHOPTS"} {
+		env(t, map[string]string{name: "dotglob"})
+		for _, run := range []func(string, string) ([]Target, int){Targets, PowerShellTargets} {
+			if got, unknown := run(`bash -c 'cd *; rm f'`, cwd); len(got) != 0 || unknown == 0 {
+				t.Errorf("%s: %v, unknown %d; want none, unknown", name, got, unknown)
+			}
+		}
+		if got, unknown := Targets(`cd *; rm f`, cwd); len(got) != 0 || unknown == 0 {
+			t.Errorf("%s: Targets cd * = %v, unknown %d; want none, unknown", name, got, unknown)
 		}
 	}
 }

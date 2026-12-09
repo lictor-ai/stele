@@ -138,7 +138,7 @@ type results struct {
 	// IFS, or a name no variable has, as an expression builds (#224, #226).
 	folded   map[string]bool
 	foldIFS  bool
-	foldGlob bool // GLOBIGNORE or SHELLOPTS: a glob in a bash it runs is not matched as stele does (#225)
+	foldGlob bool // GLOBIGNORE, SHELLOPTS or BASHOPTS: a glob in a bash it runs is not matched as stele does (#225)
 	// globOpt is set when the command names shopt or GLOBIGNORE, or the
 	// environment sets one: they change what a glob matches.
 	globOpt bool
@@ -154,7 +154,7 @@ func (r *results) fold(name string) {
 		if k == "bash_env" || nameLen(k) != len(k) {
 			r.foldIFS = true
 		}
-		if k == "globignore" || k == "shellopts" {
+		if k == "globignore" || k == "shellopts" || k == "bashopts" {
 			r.foldGlob = true
 		}
 	}
@@ -175,7 +175,7 @@ func (r *results) readIFS(script string) {
 	if r.ifs && r.globOpt {
 		return
 	}
-	if s := joinLines(script); strings.Contains(s, "shopt") || strings.Contains(s, "GLOBIGNORE") || strings.Contains(s, "SHELLOPTS") || setsNoglob(s) {
+	if s := joinLines(script); strings.Contains(s, "shopt") || strings.Contains(s, "GLOBIGNORE") || strings.Contains(s, "SHELLOPTS") || strings.Contains(s, "BASHOPTS") || setsNoglob(s) {
 		r.globOpt = true
 	}
 	if r.ifs {
@@ -190,7 +190,7 @@ func (r *results) readIFS(script string) {
 // the command itself, and a bash -c in it source that script first, which
 // may set IFS, and stele does not read it.
 func (r *results) bashEnv() {
-	if r.env("GLOBIGNORE") != "" || r.env("SHELLOPTS") != "" {
+	if r.env("GLOBIGNORE") != "" || r.env("SHELLOPTS") != "" || r.env("BASHOPTS") != "" {
 		r.globOpt = true
 	}
 	if r.env("BASH_ENV") != "" {
