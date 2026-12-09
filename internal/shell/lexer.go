@@ -1468,12 +1468,6 @@ func (p *parser) finish(c *command, inPipe bool) {
 		}
 	case "git":
 		p.gitAdd(args)
-	case "set":
-		for _, a := range args {
-			if a.text == "noglob" || len(a.text) > 1 && a.text[0] == '-' && a.text[1] != '-' && strings.Contains(a.text, "f") {
-				p.res.globOpt = true // -f: no glob is expanded
-			}
-		}
 	case "bash", "sh", "zsh", "dash", "ksh":
 		for _, a := range args {
 			if strings.HasPrefix(a.text, "-O") || strings.HasPrefix(a.text, "+O") {
@@ -2330,10 +2324,10 @@ func (p *parser) copyTo(cmd string, args []word) {
 			ops = append(ops, a)
 		}
 	}
-	// A glob destination is what bash expands it to: the last of several
-	// matches is the destination of cp, mv or ln and the others are sources,
-	// and the first is the one of -t. A glob inside --target-directory=… is
-	// no glob but part of that word (#225).
+	// A glob destination is what bash expands it to: with several matches,
+	// each may be the destination, the others being sources, as bash's order
+	// is the locale's, not stele's. A glob inside --target-directory=… is no
+	// glob but part of that word (#225).
 	if dirWord == nil && len(ops) > 0 {
 		last := ops[len(ops)-1]
 		if last.glob && !last.dynamic {
@@ -2341,43 +2335,96 @@ func (p *parser) copyTo(cmd string, args []word) {
 			if done {
 				return
 			}
-			ops = ops[:len(ops)-1]
+			base := ops[: len(ops)-1 : len(ops)-1]
 			if unsure {
 				p.res.unknown++
 			}
-			if len(ms) == 0 {
-				ops = append(ops, asWritten(last))
+			switch {
+			case len(ms) == 0:
+				if p.res.globOpts() {
+					p.copyOps(cmd, base, nil) // nullglob: the word is gone
+				}
+				p.copyOps(cmd, append(base, asWritten(last)), nil)
+			case len(ms) == 1:
+				p.copyOps(cmd, append(base, word{text: ms[0]}), nil)
+			default:
+				p.eachRole(cmd, base, ms, false)
 			}
-			for _, m := range ms {
-				ops = append(ops, word{text: m})
-			}
+			return
 		}
 	} else if dirWord != nil && dirWord.glob && !dirWord.dynamic {
 		d := *dirWord
 		if optForm {
 			p.res.unknown++
 			d = asWritten(d)
-		} else {
-			ms, unsure, done := p.destGlob(cmd, d, ops)
-			if done {
-				return
-			}
-			if unsure {
-				p.res.unknown++
-			}
-			if len(ms) == 0 {
-				d = asWritten(d)
-			} else {
-				d = word{text: ms[0]}
-				var more []word
-				for _, m := range ms[1:] {
-					more = append(more, word{text: m})
-				}
-				ops = append(more, ops...)
+			p.copyOps(cmd, ops, &d)
+			return
+		}
+		ms, unsure, done := p.destGlob(cmd, d, ops)
+		if done {
+			return
+		}
+		if unsure {
+			p.res.unknown++
+		}
+		switch len(ms) {
+		case 0:
+			d = asWritten(d)
+			p.copyOps(cmd, ops, &d)
+		case 1:
+			d = word{text: ms[0]}
+			p.copyOps(cmd, ops, &d)
+		default:
+			p.eachRole(cmd, ops, ms, true)
+		}
+		return
+	}
+	p.copyOps(cmd, ops, dirWord)
+}
+
+// maxRoles is the most matches of a destination glob stele tries as each
+// destination: that many times the sources are added. Past it the matches
+// themselves are reported.
+const maxRoles = 8
+
+// eachRole reports cmd for every way bash may read the several matches ms of a
+// destination glob: it orders them by the locale, which stele does not know,
+// so each may be the destination, the others sources. base are the other
+// operands, the sources when dir is set, by -t.
+func (p *parser) eachRole(cmd string, base []word, ms []string, dir bool) {
+	if len(ms) > maxRoles {
+		for _, s := range base {
+			if cmd == "mv" {
+				p.add(s, Remove)
 			}
 		}
-		dirWord = &d
+		for _, m := range ms {
+			if cmd == "mv" {
+				p.add(word{text: m}, Remove)
+			}
+			p.add(word{text: m}, Copy)
+		}
+		return
 	}
+	for i, d := range ms {
+		ops := slices.Clone(base)
+		for j, m := range ms {
+			if j != i {
+				ops = append(ops, word{text: m})
+			}
+		}
+		if dir {
+			dw := word{text: d}
+			p.copyOps(cmd, ops, &dw)
+		} else {
+			p.copyOps(cmd, append(ops, word{text: d}), nil)
+		}
+	}
+}
+
+// copyOps adds what cmd leaves behind given its operands, the last the
+// destination unless dirWord is, from -t.
+func (p *parser) copyOps(cmd string, ops []word, dirWord *word) {
 	srcs := ops
 	if dirWord == nil && len(ops) > 0 {
 		if len(ops) == 1 && cmd == "ln" {

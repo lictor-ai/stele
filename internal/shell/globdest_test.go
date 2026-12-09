@@ -1,9 +1,11 @@
 package shell
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -19,7 +21,7 @@ import (
 // copies x and d1 into d2.
 func TestTargetsGlobFolderOrDestination(t *testing.T) {
 	dir := t.TempDir()
-	for _, d := range []string{"abc/sub", "b1", "b2", "dash/-d", "dash/.hid", "plus/+1", "st_old"} {
+	for _, d := range []string{"abc/sub", "b1", "b2", "dash/-d", "dash/.hid", "plus/+1", "st_old", "mix/a2", "mix/a_b", "mix/ab", "mix/B1"} {
 		if err := os.MkdirAll(filepath.Join(dir, filepath.FromSlash(d)), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -86,20 +88,29 @@ func TestTargetsGlobFolderOrDestination(t *testing.T) {
 		{command: `cp -t a* x y`, want: []target{cp("abc/x"), cp("abc/y")}},
 		{command: `mv -t a* x`, want: []target{rm("x"), cp("abc/x")}},
 		{command: `X='a*'; cp x $X`, want: []target{cp("abc/x")}},
-		// Several matches: the last is the destination and the others are
-		// sources, as bash makes them; which is which is not sure, so one
-		// unknown, and every match is still reported.
-		{command: `cp x b*`, want: []target{cp("b2/x"), cp("b2/b1")}, unknown: 1},
-		{command: `mv x b*`, want: []target{rm("x"), cp("b2/x"), rm("b1"), cp("b2/b1")}, unknown: 1},
-		{command: `cp -t b* x`, want: []target{cp("b1/b2"), cp("b1/x")}, unknown: 1},
-		{command: `mv -t b* x`, want: []target{rm("b2"), cp("b1/b2"), rm("x"), cp("b1/x")}, unknown: 1},
-		// The last is a file: bash fails for several sources, stele reports
-		// the file and what mv removes.
-		{command: `cp x [bf]*`, want: []target{cp("file.txt")}, unknown: 1},
-		{command: `mv x [bf]*`, want: []target{rm("x"), rm("b1"), rm("b2"), cp("file.txt")}, unknown: 1},
+		// Several matches: bash orders them by the locale, which stele does
+		// not know, so each may be the destination, the others sources, and
+		// each may be a source (mv removes it): one unknown, every role
+		// reported. In en_US.UTF-8 bash puts a2 after B1, C puts B1 first:
+		// cp new.go [aB][12] writes B1/new.go there and a2/new.go in C, and
+		// cp -t [aB][12] new.go the other way round.
+		{command: `cp x b*`, want: []target{cp("b1/x"), cp("b1/b2"), cp("b2/x"), cp("b2/b1")}, unknown: 1},
+		{command: `mv x b*`, want: []target{rm("x"), cp("b1/x"), rm("b2"), cp("b1/b2"), cp("b2/x"), rm("b1"), cp("b2/b1")}, unknown: 1},
+		{command: `cp -t b* x`, want: []target{cp("b1/x"), cp("b1/b2"), cp("b2/x"), cp("b2/b1")}, unknown: 1},
+		{command: `mv -t b* x`, want: []target{rm("x"), cp("b1/x"), rm("b2"), cp("b1/b2"), cp("b2/x"), rm("b1"), cp("b2/b1")}, unknown: 1},
+		{cwd: "mix", command: `cp new.go [aB][12]`, want: []target{cp("mix/B1/new.go"), cp("mix/B1/a2"), cp("mix/a2/new.go"), cp("mix/a2/B1")}, unknown: 1},
+		{cwd: "mix", command: `cp -t [aB][12] new.go`, want: []target{cp("mix/B1/new.go"), cp("mix/B1/a2"), cp("mix/a2/new.go"), cp("mix/a2/B1")}, unknown: 1},
+		{cwd: "mix", command: `mv new.go a*`, want: []target{rm("mix/new.go"), cp("mix/a2/new.go"), rm("mix/a_b"), cp("mix/a2/a_b"), rm("mix/ab"), cp("mix/a2/ab"), cp("mix/a_b/new.go"), rm("mix/a2"), cp("mix/a_b/a2"), cp("mix/a_b/ab"), cp("mix/ab/new.go"), cp("mix/ab/a2"), cp("mix/ab/a_b")}, unknown: 1},
+		// The last may be a file: bash fails for several sources, stele
+		// reports the file, what mv removes, and each folder.
+		{command: `cp x [bf]*`, want: []target{cp("b1/x"), cp("b1/b2"), cp("b1/file.txt"), cp("b2/x"), cp("b2/b1"), cp("b2/file.txt"), cp("file.txt")}, unknown: 1},
+		{command: `mv x [bf]*`, want: []target{rm("x"), cp("b1/x"), rm("b2"), cp("b1/b2"), rm("file.txt"), cp("b1/file.txt"), cp("b2/x"), rm("b1"), cp("b2/b1"), cp("b2/file.txt")}, unknown: 1},
+		// Past maxRoles matches the matches themselves are reported.
+		{command: `cp x ?*`, want: []target{cp("abc"), cp("b1"), cp("b2"), cp("dash"), cp("file.txt"), cp("mix"), cp("plus"), cp("st.json"), cp("st_old")}, unknown: 1},
+		{command: `mv x ?*`, want: []target{rm("x"), rm("abc"), rm("b1"), rm("b2"), rm("dash"), rm("file.txt"), rm("mix"), rm("plus"), rm("st.json"), rm("st_old")}, unknown: 1},
 		// A file and a folder: bash runs mv x st.json st_old.
-		{command: `mv x st*`, want: []target{rm("x"), cp("st_old/x"), rm("st.json"), cp("st_old/st.json")}, unknown: 1},
-		{command: `ln x y st*`, want: []target{cp("st_old/x"), cp("st_old/y"), cp("st_old/st.json")}, unknown: 1},
+		{command: `mv x st*`, want: []target{rm("x"), rm("st_old"), cp("st.json"), cp("st_old/x"), cp("st_old/st.json")}, unknown: 1},
+		{command: `ln x y st*`, want: []target{cp("st.json"), cp("st_old/x"), cp("st_old/y"), cp("st_old/st.json")}, unknown: 1},
 		// A glob in --target-directory= is not expanded by bash, which looks
 		// for a file of that name: unknown.
 		{os: "unix", command: `cp --target-directory=a* x`, want: []target{cp("a*/x")}, unknown: 1},
@@ -140,6 +151,22 @@ func TestTargetsGlobFolderOrDestination(t *testing.T) {
 		{os: "unix", cwd: "abc", command: `shopt -s dotglob; cp x *`, want: []target{cp("abc/*"), cp("abc/sub/x")}, unknown: 1},
 		{os: "unix", cwd: "abc", command: `GLOBIGNORE=x; cp -t * x`, want: []target{cp("abc/*"), cp("abc/sub/x")}, unknown: 1},
 		{os: "unix", cwd: "abc", command: `shopt -s nullglob; cp x z*`, want: []target{cp("abc/z*")}, unknown: 1},
+		// noglob is read from the text, so a set in a function, a trap or a
+		// built word counts wherever it runs; other set options do not.
+		{command: `g(){ cd a*; rm f; }; set -f; g`, unknown: 1},
+		{command: `trap "set -f" DEBUG; cd a*; rm f`, unknown: 1},
+		{command: `set -$(echo f); cd a*; rm f`, unknown: 1},
+		{command: `set $(echo -f); cd a*; rm f`, unknown: 1},
+		{command: `set -euxfo pipefail; cd a*; rm f`, unknown: 1},
+		{command: `set -o noglob; cd a*; rm f`, unknown: 1},
+		{command: `set -o pipefail -f; cd a*; rm f`, unknown: 1},
+		{command: `set -o pipefail; cd a*; rm f`, want: []target{rm("abc/f")}},
+		{command: `set -euxo pipefail; cd a*; rm f`, want: []target{rm("abc/f")}},
+		{command: `set -e; cd a*; rm f`, want: []target{rm("abc/f")}},
+		// nullglob drops a glob that matches nothing: cp a.go b.go z* is
+		// cp a.go b.go.
+		{os: "unix", command: `shopt -s nullglob; cp a.go b.go z*`, want: []target{cp("z*"), cp("b.go")}, unknown: 1},
+		{os: "unix", command: `shopt -s nullglob; mv a.go b.go z*`, want: []target{cp("z*"), rm("a.go"), cp("b.go")}, unknown: 1},
 		// pushd reads +N as a rotation of its stack.
 		{cwd: "plus", command: `cd *; rm f`, want: []target{rm("plus/+1/f")}},
 		{cwd: "plus", command: `pushd *; rm f`, unknown: 1},
@@ -188,4 +215,21 @@ func TestTargetsGlobFolderOrDestination(t *testing.T) {
 			t.Errorf("%v, unknown %d; want none, 1 unknown", got, unknown)
 		}
 	})
+}
+
+// Each of up to maxRoles matches is tried as the destination, so the work is
+// a constant times the sources: the targets stay within their cap, and the
+// budget of joined directories, which a 4 KiB command can spend, ends it.
+func TestTargetsGlobDestinationRolesBound(t *testing.T) {
+	dir := t.TempDir()
+	for i := range maxRoles {
+		if err := os.Mkdir(filepath.Join(dir, fmt.Sprint("d", i)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cmd := "mv " + strings.Repeat("s ", 2000) + "d*"
+	got, unknown := Targets(cmd, dir)
+	if len(got) > maxTargets || unknown == 0 {
+		t.Errorf("%d targets, unknown %d; want at most %d and some unknown", len(got), unknown, maxTargets)
+	}
 }
