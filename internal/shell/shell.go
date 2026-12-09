@@ -96,6 +96,7 @@ type results struct {
 	globbed int // files matched by globs
 	entries int // directory entries globs read
 	steps   int // directories globs opened and fixed path segments they walked
+	matched int // characters PowerShell wildcards compared to names
 	nested  int // bytes of nested scripts read, each read counted readCost more
 	grown   int // bytes variables expanded to; maxExpand+1 once spent
 	arith   int // bytes arithmetic was scanned for assignments, a cost tests bound
