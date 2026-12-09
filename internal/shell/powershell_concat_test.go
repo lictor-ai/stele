@@ -113,6 +113,21 @@ func TestPowerShellConcat(t *testing.T) {
 		{`New-Variable n 'z' -Visibility Private; $n='ab'; echo x > $n`, nil, 1},
 		{`New-Variable $u 'z' -Option ReadOnly; $n='ab'; echo x > $n`, nil, 1},
 		{`New-Variable n* 'z' -Option ReadOnly; $n='ab'; echo x > $n`, nil, 1},
+		// A scope in front, or several variables assigned at once.
+		{`[int]$global:n = 0; $n='01'; echo x > $n`, nil, 1},
+		{`[int]$script:n = 0; $n='01'; echo x > $n`, nil, 1},
+		{`[int]$local:n=0; $n='01'; echo x > $n`, nil, 1},
+		{`[int]$private:n = 0; $n='01'; echo x > $n`, nil, 1},
+		{`[int]${script:n} = 0; $n='01'; echo x > $n`, nil, 1},
+		{`[int]${global:n}=0; $n='01'; echo x > $n`, nil, 1},
+		{`[string[]]$script:a = 'p'; $a='x'; $n=$a + 'b'; echo x > $n`, nil, 1},
+		{`$y, [int]$n = 1, 0; $n='01'; echo x > $n`, nil, 1},
+		{`$y,[int]$n = 1,0; $n='01'; echo x > $n`, nil, 1},
+		{`[int]$y, [int]$n = 1, 0; $n='01'; echo x > $n`, nil, 1},
+		{`$y='a'; $y, $z = 1, 2; echo x > $y`, nil, 1},
+		{`$y='a'; ($y, $z) = 1, 2; echo x > $y`, nil, 1},
+		{`$y='a'; echo a = b; echo x > $y`, []tg{{"a", Redirect}}, 0},
+		{`Set-Content out.txt = x`, []tg{{"out.txt", Redirect}}, 0},
 		// Others stay known.
 		{`$m='ok'; [int]$n=1; echo x > $m`, []tg{{"ok", Redirect}}, 0},
 		{`New-Variable n 'z'; $n='ab'; echo x > $n`, []tg{{"ab", Redirect}}, 0},
@@ -461,5 +476,53 @@ func TestPowerShellNestedBudget(t *testing.T) {
 		if d := time.Since(start); d > 5*time.Second {
 			t.Errorf("%s x 3000 took %v", one, d)
 		}
+	}
+}
+
+// A here-string opens with @ and a quote, and the curly quotes PowerShell
+// reads as quotes too: its body is text up to a line that starts with a quote
+// of the same kind and @, ASCII or curly. Read as an ordinary string that
+// any ' in the body closed, so the body was read as code: x for $n, and a cd
+// into its folder. Checked against Windows PowerShell 5.1: @‘ is closed by ’@
+// or '@, @' by ’@, @“ by ”@ or "@, @" by ”@; ‘ with ” is no here-string.
+func TestPowerShellCurlyHereStrings(t *testing.T) {
+	env(t, map[string]string{})
+	cwd := t.TempDir()
+	at := func(rel string) Target { return Target{Path: filepath.Join(cwd, rel), Kind: Redirect} }
+	const lq, rq, ld, rd = "\u2018", "\u2019", "\u201C", "\u201D"
+	tests := []struct {
+		name, open, close, quote string
+	}{
+		{"curly single", lq, rq, "'"},
+		{"curly single, ASCII closer", lq, "'", rq},
+		{"ASCII single, curly closer", "'", rq, "'"},
+		{"ASCII single", "'", "'", rq},
+		{"curly double", ld, rd, `"`},
+		{"curly double, ASCII closer", ld, `"`, rd},
+		{"ASCII double, curly closer", `"`, rd, `"`},
+		{"ASCII double", `"`, `"`, rd},
+	}
+	for _, tc := range tests {
+		// A quote in the body, on a line of its own, is no closer: no @ after it.
+		body := tc.quote + "\n$n = 'x'\n" + tc.quote + "\ncd C:\\other\n"
+		here := "@" + tc.open + "\n" + body + tc.close + "@"
+		for _, c := range []struct {
+			cmd  string
+			want []Target
+		}{
+			{"$n='a'; $s = " + here + "; Set-Content $n y", []Target{at("a")}},
+			{"$s = " + here + "; Set-Content f y", []Target{at("f")}},
+			{"$s = " + here + "\nSet-Content f y", []Target{at("f")}},
+		} {
+			if got, unknown := PowerShellTargets(c.cmd, cwd); !cmp.Equal(got, c.want) || unknown != 0 {
+				t.Errorf("%s: PowerShellTargets(%q) = %v, unknown %d; want %v", tc.name, c.cmd, got, unknown, c.want)
+			}
+		}
+	}
+	// A quote of the other kind does not close it: PowerShell finds no end and
+	// runs nothing, and stele reads the body on to the end, not as code.
+	cmd := "$s = @" + lq + "\nx\n" + rd + "@; Set-Content f y"
+	if got, _ := PowerShellTargets(cmd, cwd); len(got) != 0 {
+		t.Errorf("mixed kinds: PowerShellTargets(%q) = %v; want none", cmd, got)
 	}
 }

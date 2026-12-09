@@ -215,7 +215,7 @@ func (l *psLexer) statements(inGroup bool) []psStmt {
 			l.depth++
 			cur.depth = l.depth
 			l.i += 2
-		case c == '@' && i+1 < len(s) && (s[i+1] == '\'' || s[i+1] == '"') && hereOpens(s[i+2:]):
+		case c == '@' && i+1 < len(s) && psQuoteClass(s, i+1) != 0 && hereOpens(s[i+1+psQuoteLen(s, i+1):]):
 			cur.toks = append(cur.toks, l.hereString())
 		case c == '@' && i+1 < len(s) && (letter(s[i+1]) || s[i+1] == '_'):
 			// Splatting: @args passes what stele cannot see.
@@ -267,15 +267,30 @@ func hereOpens(s string) bool {
 }
 
 // hereString reads a here-string from its @: its body is every line up to
-// one that starts with its closer, '@ or "@.
+// one that starts with a quote of the opening kind and @: '@ or "@, or with
+// the curly quotes PowerShell reads as these, @‘ ends at ’@ or '@ (checked
+// against Windows PowerShell 5.1; ‘ with ” is no here-string).
 func (l *psLexer) hereString() psTok {
-	q := l.s[l.i+1]
+	cls := psQuoteClass(l.s, l.i+1)
 	nl := strings.IndexByte(l.s[l.i:], '\n')
 	start := l.i + nl + 1
 	t := psTok{quoted: true}
-	closer := "\n" + string(q) + "@"
 	body := l.s[start:]
-	end := strings.Index("\n"+body, closer)
+	pb := "\n" + body
+	end, qlen := -1, 0
+	for j := 0; j < len(pb); j++ {
+		k := strings.IndexByte(pb[j:], '\n')
+		if k < 0 {
+			break
+		}
+		j += k
+		if j+1 < len(pb) && psQuoteClass(pb, j+1) == cls {
+			if n := psQuoteLen(pb, j+1); j+1+n < len(pb) && pb[j+1+n] == '@' {
+				end, qlen = j, n
+				break
+			}
+		}
+	}
 	if end < 0 {
 		t.text, t.dynamic, l.i = body, true, len(l.s) // unclosed: not a value to trust
 		return t
@@ -284,14 +299,24 @@ func (l *psLexer) hereString() psTok {
 	if end == 0 {
 		text = ""
 	}
-	if q == '"' {
-		w, _ := psWord(`"` + strings.ReplaceAll(text, `"`, "`\"") + `"`)
+	if cls == '"' {
+		// An expandable one: its quotes are text, escaped for psWord.
+		var b strings.Builder
+		b.WriteByte('"')
+		for k := 0; k < len(text); k++ {
+			if psQuoteClass(text, k) == '"' {
+				b.WriteByte('`')
+			}
+			b.WriteByte(text[k])
+		}
+		b.WriteByte('"')
+		w, _ := psWord(b.String())
 		t.text, t.dynamic = w.text, w.dynamic
 	} else {
 		t.text = text
 	}
 	t.lit = !t.dynamic
-	l.i = start + end + 2
+	l.i = start + end + qlen + 1
 	return t
 }
 
@@ -771,7 +796,7 @@ func (p *psReader) value(t psTok) (string, bool) {
 // (results.env), and not at all once the budget is spent.
 func (p *psReader) lookup(name string) (string, bool) {
 	lower := strings.ToLower(name)
-	if p.typed[lower] || p.set[lower] || (p.set[allEnv] && strings.HasPrefix(lower, "env:")) {
+	if p.typed[unscoped(lower)] || p.set[lower] || (p.set[allEnv] && strings.HasPrefix(lower, "env:")) {
 		return "", false
 	}
 	if v, ok := p.vars[lower]; ok {
@@ -1318,8 +1343,45 @@ func (p *psReader) statement(st psStmt) {
 			words = append(words, t)
 		}
 	}
-	if len(words) > 0 && words[0].kind == psWordK && strings.HasPrefix(words[0].text, "[") && !strings.Contains(words[0].text, "]::") {
-		p.constrain(words) // [int]$n = 0, [ValidateLength(5,9)]$n = 'x'
+	// [int]$n = 0, [ValidateLength(5,9)]$n = 'x', $y, [int]$n = 1, 0: what is
+	// before the = are the variables assigned, and one may have a type.
+	opIdx, lead := len(words), 0
+	for i, w := range words {
+		if w.kind == psWordK && !w.quoted && psAssign[w.text] {
+			opIdx = i
+			break
+		}
+	}
+	for lead < len(words) && isCast(words[lead]) {
+		lead++
+	}
+	targets := words
+	if opIdx < len(words) {
+		targets = words[:opIdx]
+	}
+	for i, w := range targets {
+		if i > 0 && opIdx == len(words) {
+			break // with no =, only a statement that starts with a type or an attribute
+		}
+		if w.kind == psWordK && strings.HasPrefix(w.text, "[") && !strings.Contains(w.text, "]::") {
+			p.constrain(targets)
+			break
+		}
+	}
+	multi := opIdx < len(words) && opIdx-lead >= 2
+	for _, w := range targets[min(lead, len(targets)):] {
+		multi = multi && (w.kind == psGroupK || strings.IndexByte(w.text, 0) >= 0) // all variables
+	}
+	if multi {
+		// $y, $n = 1, 2 assigns each of them, what stele does not follow.
+		for _, w := range targets {
+			p.forgetTarget(w)
+		}
+		p.statement(psStmt{toks: words[opIdx+1:], depth: st.depth, piped: st.piped})
+		return
+	}
+	if opIdx == 1 && len(words) > 1 && words[0].kind == psGroupK {
+		p.forgetAll() // ($a, $b) = 1, 2
 	}
 	if len(words) > 0 && !envSetHead(words[0]) {
 		for _, w := range words {
@@ -1365,7 +1427,7 @@ func (p *psReader) statement(st psStmt) {
 			// A string, written in quotes or joined by +, or a variable's value;
 			// a bare word is a command, a number a number (#226).
 			// Not one whose output is piped on, not a typed or constrained one.
-			if v, ok := p.concat(rhs); ok && words[1].text == "=" && st.depth == 0 && !strings.Contains(name, ":") && !st.out && !p.typed[name] && !p.typedAll {
+			if v, ok := p.concat(rhs); ok && words[1].text == "=" && st.depth == 0 && !strings.Contains(name, ":") && !st.out && !p.typed[unscoped(name)] && !p.typedAll {
 				if _, cmd := psCommands[strings.ToLower(v)]; !cmd || rhs[0].quoted {
 					p.vars[name] = v
 					return
@@ -1443,9 +1505,37 @@ func (p *psReader) constrain(words []psTok) {
 		}
 		parts := strings.Split(w.text, "\x00")
 		for i := 1; i < len(parts); i += 2 {
-			name := strings.ToLower(parts[i])
+			name := unscoped(strings.ToLower(parts[i]))
 			p.typed[name] = true
 			delete(p.vars, name)
+		}
+	}
+}
+
+// unscoped is a variable's name, lower case, without a scope: global:n, and
+// ${script:n}, are n for a variable that was given a type.
+func unscoped(name string) string {
+	if s, rest, ok := strings.Cut(name, ":"); ok && psScope[s] {
+		return rest
+	}
+	return name
+}
+
+// forgetTarget makes the variables a word assigns unknown.
+func (p *psReader) forgetTarget(w psTok) {
+	if w.kind != psWordK {
+		if w.kind == psGroupK {
+			p.forgetAll()
+		}
+		return
+	}
+	parts := strings.Split(w.text, "\x00")
+	for i := 1; i < len(parts); i += 2 {
+		name := strings.ToLower(parts[i])
+		delete(p.vars, name)
+		delete(p.vars, unscoped(name))
+		if automatic(name) {
+			p.unset(name)
 		}
 	}
 }
