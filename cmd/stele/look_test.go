@@ -178,3 +178,58 @@ func TestHookAsksForALinkAboveMissingLevels(t *testing.T) {
 		t.Errorf("a write through a link to .stele/ below 500 missing levels: %s", out)
 	}
 }
+
+// Past the shell's budget of destinations looked at, a copy into a folder
+// is still seen: stele.md copied into the project's top or into .claude asks,
+// as it does within the budget (#209).
+func TestHookAsksForCopyPastDirLooks(t *testing.T) {
+	root := project(t, hookRules)
+	clock(t, time.Now())
+	if err := os.Mkdir(filepath.Join(root, ".claude"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var b strings.Builder
+	for i := range 300 {
+		if err := os.MkdirAll(filepath.Join(root, "d", fmt.Sprint(i)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprintf(&b, `cp "$X" d/%d; `, i)
+	}
+	for _, into := range []string{".", ".claude"} {
+		o, out := hook(t, bash(b.String()+"cp evil/stele.md "+into, root, "p1", ""))
+		if o.HookSpecificOutput.PermissionDecision != "ask" {
+			t.Errorf("cp evil/stele.md %s after 300 copies: %s, want ask", into, out)
+		}
+	}
+}
+
+// 64 files in as many folders of one deep folder walk it once: the folders
+// a walk found nothing in are kept, for the project, its .stele/ and .git
+// under other names, and the links on the way (#209).
+func TestHookSiblingFoldersWalkOnce(t *testing.T) {
+	root := project(t, hookRules)
+	clock(t, time.Now())
+	last := watch(t)
+	const depth = 100
+	base := deepDir(depth)
+	var cmd strings.Builder
+	for i := range 64 {
+		if err := os.MkdirAll(filepath.Join(root, filepath.FromSlash(base), fmt.Sprint("c", i)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprintf(&cmd, "echo > %s/c%d/f; ", base, i)
+	}
+	o, out := hook(t, bash(cmd.String(), root, "p1", ""))
+	v := last()
+	if o.HookSpecificOutput.PermissionDecision != "" || v.spent {
+		t.Fatalf("64 plain files: %s, %d calls, %d steps", out, v.calls, v.steps)
+	}
+	// Four calls a level, once, and some tens a file.
+	levels := depth + strings.Count(root[len(filepath.VolumeName(root)):], string(filepath.Separator))
+	if limit := 4*levels + 64*16; v.calls > limit {
+		t.Errorf("%d calls, want at most %d", v.calls, limit)
+	}
+	if limit := 8*levels + 64*48; v.steps > limit {
+		t.Errorf("%d steps, want at most %d", v.steps, limit)
+	}
+}

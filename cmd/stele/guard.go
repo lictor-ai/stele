@@ -85,13 +85,11 @@ func guarded(root, rel, file string) bool {
 		if l := lowest(root, file); l != file {
 			from = l
 		}
-		for d := from; !spent(); d = filepath.Dir(d) {
-			if info, err := stat(d); err == nil && os.SameFile(info, dot) {
-				return true
-			}
-			if d == root || filepath.Dir(d) == d {
-				break
-			}
+		if plainUp("stele", root, from, func(d string) bool {
+			info, err := stat(d)
+			return err == nil && os.SameFile(info, dot)
+		}) {
+			return true
 		}
 	}
 	// A new settings file in the root's settings directory under another
@@ -160,22 +158,23 @@ func gitName(root, rel string) bool {
 // leaves it.
 func inGit(root, file string) bool {
 	rootGit := root != "" && holdsGit(root)
-	// Levels that are not there are no .git (#209).
-	for d := lowest(root, file); d != root && filepath.Dir(d) != d && !spent(); d = filepath.Dir(d) {
+	// Levels that are not there are no .git (#209). A folder found plain as
+	// file is plain above another file too: only file itself escapes the
+	// exception for the root's own repository.
+	return plainUp("git", root, lowest(root, file), func(d string) bool {
+		if d == root {
+			return false
+		}
 		info, err := stat(d)
 		if err != nil {
-			continue
+			return false
 		}
 		git, err := stat(filepath.Join(filepath.Dir(d), ".git"))
 		if err != nil || !os.SameFile(info, git) {
-			continue
+			return false
 		}
-		if rootGit && filepath.Dir(d) == root && d != file {
-			continue
-		}
-		return true
-	}
-	return false
+		return !(rootGit && filepath.Dir(d) == root && d != file)
+	})
 }
 
 // cleanRel cleans each segment of a slash path as Windows cleans it: trailing

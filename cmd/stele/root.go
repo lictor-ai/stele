@@ -185,21 +185,39 @@ func readSmall(file string) ([]byte, bool) {
 // are not looked at (#209). Once the hook call's looks are spent it finds
 // nothing.
 func walkUp(dir string, names ...string) (string, bool) {
-	key := strings.Join(names, "\x00") + "\x00" + dir
-	if view != nil {
-		if r, ok := view.roots[key]; ok {
-			return r.dir, r.ok
-		}
+	if view == nil {
+		return walkFrom(existing(dir), names, nil)
 	}
-	root, ok := walkFrom(existing(dir), names)
-	if view != nil && !view.spent {
-		view.roots[key] = rootFound{root, ok}
+	pre := strings.Join(names, "\x00") + "\x00"
+	if r, ok := view.roots[pre+dir]; ok {
+		return r.dir, r.ok
+	}
+	// Every folder walked has the same answer: a later walk stops at one.
+	var walked []string
+	root, ok := walkFrom(existing(dir), names, func(d string) (rootFound, bool) {
+		r, ok := view.roots[pre+d]
+		if !ok {
+			walked = append(walked, d)
+		}
+		return r, ok
+	})
+	if !view.spent {
+		for _, w := range append(walked, dir) {
+			view.roots[pre+w] = rootFound{root, ok}
+		}
 	}
 	return root, ok
 }
 
-func walkFrom(dir string, names []string) (string, bool) {
+// walkFrom is walkUp from dir, a folder that may be there; known, when not
+// nil, answers for a folder already walked.
+func walkFrom(dir string, names []string, known func(string) (rootFound, bool)) (string, bool) {
 	for !spent() {
+		if known != nil {
+			if r, ok := known(dir); ok {
+				return r.dir, r.ok
+			}
+		}
 		for _, name := range names {
 			if name == ".git" {
 				if holdsGit(dir) {

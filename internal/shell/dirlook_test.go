@@ -36,8 +36,10 @@ func TestCopyDirLooksBounded(t *testing.T) {
 	}
 }
 
-// Past the budget a copy's destination is taken as written, and the copy into
-// it is unknown: it is never taken for a file it might not be.
+// Past the budget a copy's destination may be a directory or not: the path
+// as written and each source's name in it are both targets, and the copy is
+// unknown. Neither reading is dropped: stele.md copied into a folder past
+// the budget is still seen.
 func TestCopyDirLooksSpent(t *testing.T) {
 	old := maxDirLooks
 	maxDirLooks = 2
@@ -48,12 +50,13 @@ func TestCopyDirLooksSpent(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	r := globRun("cp a d1; cp a d2; mv b d3", dir)
+	r := globRun("cp a d1; cp a d2; mv b/stele.md d3", dir)
 	want := []Target{
 		{filepath.Join(dir, "d1", "a"), Copy},
 		{filepath.Join(dir, "d2", "a"), Copy},
-		{filepath.Join(dir, "b"), Remove},
+		{filepath.Join(dir, "b", "stele.md"), Remove},
 		{filepath.Join(dir, "d3"), Copy},
+		{filepath.Join(dir, "d3", "stele.md"), Copy},
 	}
 	if fmt.Sprint(r.out) != fmt.Sprint(want) || r.unknown != 1 {
 		t.Errorf("targets %v, unknown %d; want %v, 1", r.out, r.unknown, want)
@@ -61,11 +64,12 @@ func TestCopyDirLooksSpent(t *testing.T) {
 
 	ps := &results{seen: map[string]int{}}
 	p := &psReader{res: ps, vars: map[string]string{}, dir: dir, dirOK: true}
-	p.run("Copy-Item a d1; Copy-Item a d2; Copy-Item a d3")
+	p.run("Copy-Item a d1; Copy-Item a d2; Copy-Item x/stele.md d3")
 	want = []Target{
 		{filepath.Join(dir, "d1", "a"), Copy},
 		{filepath.Join(dir, "d2", "a"), Copy},
 		{filepath.Join(dir, "d3"), Copy},
+		{filepath.Join(dir, "d3", "stele.md"), Copy},
 	}
 	if fmt.Sprint(ps.out) != fmt.Sprint(want) || ps.unknown != 1 {
 		t.Errorf("Copy-Item: targets %v, unknown %d; want %v, 1", ps.out, ps.unknown, want)

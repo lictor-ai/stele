@@ -2094,10 +2094,13 @@ func (p *parser) copyTo(cmd string, args []word) {
 				}
 			}
 			p.add(last, Copy)
-			if !known {
-				p.res.unknown++ // past the budget: a copy into it is not seen
+			if known {
+				return
 			}
-			return
+			// Past the budget it may be a directory or not: both are
+			// targets, each source's name in it too. A copy only asks for
+			// stele's own files, so one too many is harmless (#209).
+			p.res.unknown++
 		}
 		dirWord = &last
 	}

@@ -26,6 +26,7 @@ type disk struct {
 	roots map[string]rootFound      // walkUp's answers, by names and directory
 	gits  map[string]bool           // holdsGit's answers
 	ends  map[string]resolvedTarget // resolve's answers
+	clean map[string]bool           // walks up to a root known to find nothing from a folder: plain
 	calls int                       // calls to the file system
 	steps int                       // looks, cached ones too
 	spent bool
@@ -52,8 +53,9 @@ type resolvedTarget struct {
 }
 
 // maxCalls caps a hook call's calls to the file system, and maxSteps its looks
-// in all. A Write, or a command with a few targets, makes some tens; 64
-// targets in as many folders of a deep project, about a thousand. At the
+// in all. A Write, or a command with a few targets, makes some tens; a
+// folder walked costs about four calls a level, once a call, so a file some
+// 500 levels deep, or 64 in as many folders 420 deep, is past them. At the
 // 180 µs a look at a 4 KiB path takes on Windows, maxCalls is about 0.4 s.
 // Tests lower them.
 var (
@@ -82,6 +84,7 @@ func (d *disk) forget() {
 	}
 	d.infos, d.links, d.tops = map[string]looked{}, map[string]linkRead{}, map[string]string{}
 	d.roots, d.gits, d.ends = map[string]rootFound{}, map[string]bool{}, map[string]resolvedTarget{}
+	d.clean = map[string]bool{}
 }
 
 // step counts one look; it reports false once the looks are spent.
@@ -132,7 +135,19 @@ func (d *disk) look(kind byte, p string, f func(string) (os.FileInfo, error)) (o
 
 // lstat and stat are os.Lstat and os.Stat, through the hook call's view.
 func lstat(p string) (os.FileInfo, error) { return view.look('l', p, os.Lstat) }
-func stat(p string) (os.FileInfo, error)  { return view.look('s', p, os.Stat) }
+
+func stat(p string) (os.FileInfo, error) {
+	if view == nil {
+		return os.Stat(p)
+	}
+	// What Lstat finds of a path that is no link, or is not there, is what
+	// Stat finds: one look serves both.
+	info, err := lstat(p)
+	if errors.Is(err, safefile.ErrStop) || errors.Is(err, fs.ErrNotExist) || err == nil && info.Mode()&(os.ModeSymlink|os.ModeIrregular) == 0 {
+		return info, err
+	}
+	return view.look('s', p, os.Stat)
+}
 
 // readlink is os.Readlink, through the hook call's view.
 func readlink(p string) (string, error) {
@@ -168,7 +183,10 @@ func spend(n int) bool {
 	return true
 }
 
-// resolve is safefile.Resolve, through the hook call's view.
+// resolve is safefile.Resolve, through the hook call's view. A file whose
+// folder leads nowhere else leads elsewhere only when it is a link itself,
+// and one below a folder that is not there only when that folder does: the
+// folders' answers are kept, so files in one deep folder walk it once.
 func resolve(file string) (string, bool) {
 	if view == nil {
 		return safefile.Resolve(file)
@@ -176,11 +194,76 @@ func resolve(file string) (string, bool) {
 	if r, ok := view.ends[file]; ok {
 		return r.to, r.ok
 	}
-	to, ok := safefile.ResolveWith(file, lstat, readlink)
+	to, ok := resolveNew(file)
 	if !view.spent {
 		view.ends[file] = resolvedTarget{to, ok}
 	}
 	return to, ok
+}
+
+func resolveNew(file string) (string, bool) {
+	full := func() (string, bool) { return safefile.ResolveWith(file, lstat, readlink) }
+	dir := filepath.Dir(file)
+	if dir == file || !filepath.IsAbs(file) || file != filepath.Clean(file) {
+		return full()
+	}
+	if t := existing(dir); t != dir {
+		// Resolve stops at the first missing folder, m, as it does for m.
+		i := len(t)
+		if !strings.HasSuffix(t, string(filepath.Separator)) {
+			i++
+		}
+		m := file
+		if j := strings.IndexByte(file[i:], filepath.Separator); j >= 0 {
+			m = file[:i+j]
+		}
+		if r, ok := resolve(m); ok && r == m {
+			return file, true
+		}
+		return full()
+	}
+	if r, ok := resolve(dir); !ok || r != dir {
+		return full()
+	}
+	info, err := lstat(file)
+	switch {
+	case errors.Is(err, safefile.ErrStop):
+		return "", false
+	case err == nil && info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0:
+		return full()
+	}
+	return file, true
+}
+
+// plainUp walks from d up to root, stopping at root or the top, and reports
+// whether hit holds for a folder on the way. With a view, the folders a walk
+// found nothing in are kept under kind and root, and a later walk stops at
+// them: files in one deep folder walk it once.
+func plainUp(kind, root, d string, hit func(string) bool) bool {
+	var key func(string) string
+	if view != nil {
+		pre := kind + "\x00" + root + "\x00"
+		key = func(d string) string { return pre + d }
+	}
+	var walked []string
+	for ; !spent(); d = filepath.Dir(d) {
+		if key != nil && view.clean[key(d)] {
+			break
+		}
+		if hit(d) {
+			return true
+		}
+		walked = append(walked, d)
+		if d == root || filepath.Dir(d) == d {
+			break
+		}
+	}
+	if key != nil && !view.spent {
+		for _, w := range walked {
+			view.clean[key(w)] = true
+		}
+	}
+	return false
 }
 
 // existing returns the deepest of dir, an absolute clean path, and the

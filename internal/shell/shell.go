@@ -287,8 +287,9 @@ func join(dir, word string, r *results) (string, bool) {
 // maxDirLooks caps the paths a command's copies look at on disk to tell
 // whether they copy into a directory, in all: cp a b c .. repeated to 256 KiB
 // looked 21,000 times, 1.9 s on Windows (#209). Each path is looked at once.
-// Past it a copy's destination is taken as written, and a copy into it is
-// unknown. Tests lower it.
+// Past it a copy's destination is both: the path as written and each
+// source's name in it are targets, and the copy counts as unknown. Tests
+// lower it.
 var maxDirLooks = 256
 
 // isDir reports whether path is a directory, for a cp, mv or Copy-Item into
