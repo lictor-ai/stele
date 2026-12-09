@@ -49,8 +49,15 @@ import (
 // $PSHOME, unknown variables, paths bound from the pipeline, any other
 // Invoke-Expression, Start-Process and scripts are unknown or not seen.
 func PowerShellTargets(command, cwd string) (ts []Target, unknown int) {
+	r := ReadPowerShell(command, cwd)
+	return r.Targets, r.Unknown
+}
+
+// ReadPowerShell is PowerShellTargets with the cost of the read made known:
+// see Result.
+func ReadPowerShell(command, cwd string) Result {
 	if len(command) > maxCommand {
-		return nil, 1
+		return Result{Unknown: 1, Over: true}
 	}
 	r := &results{seen: map[string]int{}}
 	// A bash -c in it sources BASH_ENV first, which the command may set
@@ -67,7 +74,7 @@ func PowerShellTargets(command, cwd string) (ts []Target, unknown int) {
 		p = &psReader{res: r, vars: map[string]string{}, set: map[string]bool{}, dir: clean(cwd), dirOK: cwd != ""}
 		p.run(command)
 	}
-	return r.out, r.unknown
+	return Result{r.out, r.unknown, r.over}
 }
 
 // psKind is what a token is.

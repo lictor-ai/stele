@@ -414,3 +414,48 @@ func TestHookBashAfter(t *testing.T) {
 		t.Errorf("PostToolUse after Bash: %q", out)
 	}
 }
+
+// 13. A command with more targets than stele reads asks, as the rest may be
+// one of stele's own files or one a rule covers (#229, D101).
+func TestHookBashOverTargets(t *testing.T) {
+	root := project(t, hookRules)
+	clock(t, time.Now())
+	var names []string
+	for i := range 64 {
+		names = append(names, fmt.Sprintf("a%02d", i))
+	}
+	bashTouch := "touch " + strings.Join(names, " ")
+	psTouch := "ni " + strings.Join(names, ",") + " -Force"
+	ev := adapter.Event{Kind: adapter.PreShell, SessionID: "s1", PromptID: "p1", Cwd: root}
+	ps := ev
+	ps.Dialect = adapter.PowerShell
+	for _, c := range []struct {
+		name    string
+		ev      adapter.Event
+		command string
+		ask     bool
+	}{
+		{"bash: 64 targets", ev, bashTouch, false},
+		{"bash: past 64, a redirect a rule covers", ev, bashTouch + "; echo x > internal/secret.go", true},
+		{"bash: past 64, a duplicate", ev, bashTouch + "; echo x > a00", false},
+		{"PowerShell: 64 targets", ps, psTouch, false},
+		{"PowerShell: past 64, a redirect a rule covers", ps, psTouch + "; 'x' > internal/secret.go", true},
+		{"PowerShell: past 64, a duplicate", ps, psTouch + "; 'x' > a00", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			c.ev.Command = c.command
+			a := beforeBash(c.ev, adapter.Switches{})
+			if a.Deny {
+				t.Fatalf("denied: %+v", a)
+			}
+			if (a.Ask != "") != c.ask {
+				t.Fatalf("ask = %q, want an ask: %v", a.Ask, c.ask)
+			}
+			if c.ask {
+				if !strings.Contains(a.Ask, overNote) || len(a.Ask) > install.MaxMessage {
+					t.Errorf("the ask does not say targets were dropped, or is too long (%d):\n%s", len(a.Ask), a.Ask)
+				}
+			}
+		})
+	}
+}

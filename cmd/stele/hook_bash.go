@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/lictor-ai/stele/internal/adapter"
@@ -21,11 +22,12 @@ import (
 // write does (#52). stele reads the command; it never runs it, and a
 // command that writes nothing costs a parse.
 func beforeBash(ev adapter.Event, sw adapter.Switches) adapter.Answer {
-	read := shell.Targets
+	read := shell.Read
 	if ev.Dialect == adapter.PowerShell {
-		read = shell.PowerShellTargets // Codex's shell on Windows (D77)
+		read = shell.ReadPowerShell // Codex's shell on Windows (D77)
 	}
-	targets, _ := read(ev.Command, ev.Cwd)
+	res := read(ev.Command, ev.Cwd)
+	targets := res.Targets
 	var asks, unchecked, roots []string
 	folders := 0 // asks for a folder that holds stele's signing key
 	rels := map[string][]string{}
@@ -74,8 +76,14 @@ func beforeBash(ev adapter.Event, sw adapter.Switches) adapter.Answer {
 		}
 		a.Ask = ask(agent.Words(), showPath(strings.Join(asks, ", ")))
 	}
-	if !a.Deny && len(unchecked) > 0 {
-		a.Ask = joinNotes(a.Ask, install.AskUncheckedMessage(agent.Words(), showPath(shownPaths(unchecked))))
+	// Past the targets stele reads, one it dropped may be one of its own or
+	// one a rule covers: ask, naming what was read (D101).
+	if !a.Deny && (len(unchecked) > 0 || res.Over) {
+		shown := shownPaths(unchecked)
+		if res.Over {
+			shown = strings.Join(slices.DeleteFunc([]string{shown, overNote}, func(s string) bool { return s == "" }), ", ")
+		}
+		a.Ask = joinNotes(a.Ask, install.AskUncheckedMessage(agent.Words(), showPath(shown)))
 	}
 	return a
 }
@@ -118,6 +126,9 @@ func bashTarget(ev adapter.Event, t shell.Target) bashOutcome {
 	}
 	return bashOutcome{root: root, rel: rel}
 }
+
+// overNote stands for the targets of a command stele did not read (D101).
+const overNote = "more files than stele reads in one command"
 
 // maxShownPaths is how many paths a message for paths stele could not check
 // names; the rest are counted. Each can be 4 KiB.

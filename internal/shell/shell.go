@@ -71,11 +71,27 @@ var (
 // resolve: a variable it does not know, a substitution, a path with no
 // directory to resolve it against.
 func Targets(command, cwd string) (ts []Target, unknown int) {
+	r := Read(command, cwd)
+	return r.Targets, r.Unknown
+}
+
+// Result is what stele read of a command.
+type Result struct {
+	Targets []Target
+	Unknown int
+	// Over is set when a target was dropped, because the command has more
+	// than 64 (maxTargets) or is too long to be read: something it writes
+	// was never seen, so the hook must not take what was seen as all (#229).
+	Over bool
+}
+
+// Read is Targets for bash with the cost of the read made known: see Result.
+func Read(command, cwd string) Result {
 	if len(command) > maxCommand || crlfContinued(command) {
-		return nil, 1
+		return Result{Unknown: 1, Over: len(command) > maxCommand}
 	}
 	r := readCommand(command, cwd, false)
-	return r.out, r.unknown
+	return Result{r.out, r.unknown, r.over}
 }
 
 // readCommand reads command as bash from cwd. A command may set IFS after
@@ -108,6 +124,7 @@ type results struct {
 	out     []Target
 	seen    map[string]int // path to its index in out
 	unknown int
+	over    bool // a target was dropped: a new one past maxTargets (#229)
 	globbed int // files matched by globs
 	entries int // directory entries globs read
 	steps   int // directories globs opened and fixed path segments they walked
@@ -261,6 +278,7 @@ func (r *results) add(path string, k Kind) {
 		return
 	}
 	if len(r.out) >= maxTargets {
+		r.over = true
 		return
 	}
 	r.seen[path] = len(r.out)
