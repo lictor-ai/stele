@@ -1379,7 +1379,7 @@ func (p *parser) finish(c *command, inPipe bool) {
 	for _, r := range c.redirs {
 		p.redirTarget(r)
 	}
-	words := p.unwrap(c.words)
+	words, wrapped := p.unwrap(c.words)
 	if len(words) == 0 {
 		return
 	}
@@ -1395,7 +1395,7 @@ func (p *parser) finish(c *command, inPipe bool) {
 			p.dirOK = false
 		}
 	case "export", "local", "declare", "readonly", "typeset":
-		p.declare(name(words[0]), args)
+		p.declare(name(words[0]), args, wrapped)
 	case "unset":
 		p.unset(args)
 	case "read":
@@ -1624,8 +1624,9 @@ func (p *parser) eval(args []word, inPipe bool) {
 }
 
 // unwrap drops what stands before the command's name: assignments, which it
-// records, and wrappers such as sudo or env with their options.
-func (p *parser) unwrap(words []word) []word {
+// records, and wrappers such as sudo or env with their options. wrapped
+// reports a wrapper.
+func (p *parser) unwrap(words []word) (_ []word, wrapped bool) {
 	all := words
 	for len(words) > 0 {
 		w := words[0]
@@ -1635,7 +1636,7 @@ func (p *parser) unwrap(words []word) []word {
 			words = words[1:]
 		case wrappers[name(w)] != nil:
 			takes := wrappers[name(w)]
-			words = words[1:]
+			words, wrapped = words[1:], true
 			for len(words) > 0 && strings.HasPrefix(words[0].text, "-") && words[0].text != "-" {
 				opt := words[0].text
 				words = words[1:]
@@ -1657,10 +1658,10 @@ func (p *parser) unwrap(words []word) []word {
 					p.forget(a.assign)
 				}
 			}
-			return words
+			return words, wrapped
 		}
 	}
-	return words
+	return words, wrapped
 }
 
 // wrappers run the command after them; each maps the options that take an
@@ -1698,6 +1699,9 @@ func name(w word) string {
 // assign records NAME=value for the expansions after it. In a pipeline or
 // the background it is made in a subshell: unknown here.
 func (p *parser) assign(w word) {
+	if w.assign == "IFS" {
+		p.res.ifs = true
+	}
 	if w.dynamic || w.partial || p.piped || p.dyn[sticky+w.assign] || p.dyn[nameref+w.assign] {
 		p.forget(w.assign)
 		return
@@ -1842,6 +1846,9 @@ const (
 // read or for set it to something stele doesn't know. Through a nameref any
 // variable may change.
 func (p *parser) forget(name string) {
+	if name == "IFS" {
+		p.res.ifs = true
+	}
 	delete(p.vars, name)
 	p.dyn[name] = true
 	if p.dyn[nameref+name] {
@@ -1851,6 +1858,7 @@ func (p *parser) forget(name string) {
 
 // forgetAll makes every variable unknown, as unset $n may unset any.
 func (p *parser) forgetAll() {
+	p.res.ifs = true     // IFS among them: bash may split differently (#224)
 	if len(p.vars) > 0 { // clear walks the map's whole capacity
 		clear(p.vars)
 	}
@@ -1940,7 +1948,10 @@ func (p *parser) unset(args []word) {
 // is known, as an assignment; a value with -i, -l or -u is changed, as is
 // any later one, and a nameref (-n) stands for another variable. A bare NAME
 // for local, declare or typeset is a new variable, empty in a function.
-func (p *parser) declare(cmd string, args []word) {
+// A name stele can't read literally may be any variable's, IFS too. Run
+// through a wrapper, as command export, bash 5.2 splits an unquoted
+// expansion in NAME=$X: wrapped makes such a value unknown.
+func (p *parser) declare(cmd string, args []word, wrapped bool) {
 	attr, ref, opts := false, false, true
 	for _, a := range args {
 		t := a.text
@@ -1963,8 +1974,8 @@ func (p *parser) declare(cmd string, args []word) {
 			}
 		}
 		switch {
-		case a.dynamic && a.assign == "":
-			p.forgetAll() // declare $spec: any variable
+		case a.assign == "" && (a.dynamic || !a.plain()):
+			p.forgetAll() // declare $spec or IF$X: any variable
 			continue
 		case n == "":
 			continue
@@ -1980,6 +1991,8 @@ func (p *parser) declare(cmd string, args []word) {
 			if ref {
 				p.dyn[nameref+n] = true
 			}
+		case a.assign != "" && wrapped && a.split:
+			p.forget(a.assign)
 		case a.assign != "":
 			p.assign(a)
 		case cmd == "local" || cmd == "declare" || cmd == "typeset":
@@ -2031,7 +2044,8 @@ func (p *parser) arith(s string) {
 		after := strings.TrimLeft(s[end:], " \t\n")
 		p.res.arith += i - len(before) + len(s) - end - len(after)
 		if strings.HasSuffix(before, "++") || strings.HasSuffix(before, "--") || assignOp(after) {
-			if strings.HasSuffix(before, "$") || strings.HasSuffix(before, "${") {
+			// $n = 1, or ${X}S = 1: a name an expansion builds.
+			if strings.HasSuffix(before, "$") || strings.HasSuffix(before, "${") || strings.HasSuffix(s[:i], "}") {
 				p.forgetAll()
 			} else {
 				p.forget(name)

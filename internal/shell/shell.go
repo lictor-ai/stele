@@ -119,10 +119,11 @@ type results struct {
 	ifs bool
 }
 
-// readIFS notes a bash script about to be read that names IFS. bash takes
-// none from the environment.
+// readIFS notes a bash script about to be read that names IFS, a line
+// continuation inside the name too. bash takes none from the environment.
+// A name an expansion builds is noted where the parser assigns or forgets it.
 func (r *results) readIFS(script string) {
-	if !r.ifs && strings.Contains(script, "IFS") {
+	if !r.ifs && strings.Contains(joinLines(script), "IFS") {
 		r.ifs = true
 	}
 }

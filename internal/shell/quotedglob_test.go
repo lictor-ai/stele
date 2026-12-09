@@ -152,6 +152,7 @@ func TestTargetsGlobInDirectory(t *testing.T) {
 // as a path, never the value whole (#224). Checked against Git Bash 5.2.
 func TestTargetsSplitExpansion(t *testing.T) {
 	dir := t.TempDir()
+	env(t, map[string]string{"HOME": filepath.Join(dir, "a")})
 	for _, f := range []string{"a", "b", "a b", "a bc", "bb", "bx"} {
 		if err := os.WriteFile(filepath.Join(dir, f), nil, 0o644); err != nil {
 			t.Fatal(err)
@@ -172,6 +173,28 @@ func TestTargetsSplitExpansion(t *testing.T) {
 		{command: `X=a; IFS=x; rm $X`, unknown: 1},
 		{command: `X=a; bash -c 'IFS=x'; rm $X`, unknown: 1},
 		{command: `X=a; rm $X; IFS=x`, unknown: 1},
+		// IFS named across a line continuation, or by a name an expansion
+		// builds: bash still splits on x.
+		{command: "I\\\nFS=x; Y=axb; rm $Y", unknown: 1},
+		{command: "declare I\\\nFS=x; Y=axb; rm $Y", unknown: 1},
+		{command: `X=IF; declare ${X}S=x; Y=axb; rm $Y`, unknown: 1},
+		{command: `X=IF; export ${X}S=x; Y=axb; rm $Y`, unknown: 1},
+		{command: `X=IF; readonly ${X}S=x; Y=axb; rm $Y`, unknown: 1},
+		{command: `X=IF; typeset ${X}S=x; Y=axb; rm $Y`, unknown: 1},
+		{command: `f() { X=IF; local ${X}S=x; Y=axb; rm $Y; }`, unknown: 1},
+		{command: `X='S=x'; declare IF$X; Y=axb; rm $Y`, unknown: 1},
+		{command: `X=IF; printf -v ${X}S x; Y=axb; rm $Y`, unknown: 1},
+		{command: `X=IF; declare -n R=${X}S; R=x; Y=axb; rm $Y`, unknown: 1},
+		{command: `X=IF; let ${X}S=1; Y=a1b; rm $Y`, unknown: 1},
+		{command: `X=IF; (( ${X}S=1 )); Y=a1b; rm $Y`, unknown: 1},
+		{command: `X=IF; read ${X}S; Y=axb; rm $Y`, unknown: 1},
+		{command: `X=IF; mapfile -t ${X}S; Y=axb; rm $Y`, unknown: 1},
+		{command: `X=IF; readarray ${X}S; Y=axb; rm $Y`, unknown: 1},
+		{command: `X=IF; getopts a: ${X}S; Y=axb; rm $Y`, unknown: 1},
+		// Through command or builtin, bash 5.2 splits NAME=$X of export.
+		{command: `X='a b'; command export Y=$X; rm "$Y"`, unknown: 1},
+		{command: `X='a b'; builtin export Y=$X; rm "$Y"`, unknown: 1},
+		{command: `X='a b'; export Y=$X; rm "$Y"`, want: []string{"a b"}},
 		{command: `X='a b'; echo > $X`, unknown: 1},
 		{command: `X='a b'; cd $X; rm b`, unknown: 1},
 		{command: `X='a b'; cp a $X`, unknown: 1},
