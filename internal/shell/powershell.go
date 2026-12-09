@@ -2,9 +2,14 @@ package shell
 
 import (
 	"encoding/base64"
+	"os"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strings"
+	"unicode"
 	"unicode/utf16"
+	"unicode/utf8"
 )
 
 // PowerShellTargets returns the files a PowerShell command writes, resolved
@@ -27,6 +32,9 @@ import (
 // powershell, pwsh (-EncodedCommand too), bash, sh, zsh and cmd commands with
 // a literal script, and Invoke-Expression of a literal string are read, and
 // git's commands that make a repository, as in bash.
+// A wildcard in a path is matched as PowerShell matches it, within the
+// budgets bash's globs share; what stele cannot match as PowerShell does,
+// -Include, -Exclude and -Filter among them, is unknown (#210).
 // $env:NAME and ${env:NAME} expand from the environment (the name's case
 // matters where it does to the OS: on Windows not), $HOME to the user's home
 // and $PWD to the directory the command has moved to, within the budget
@@ -496,7 +504,13 @@ type psReader struct {
 	loc   string  // the drive the command moved to when it is no disk: "env", "variable", "hklm" …; "" for files
 	stack []psLoc // Push-Location's
 	depth int     // nested shells read
+	wild  psWild  // how the command being read takes a wildcard
 }
+
+// psWild is how a command takes a wildcard: force matches hidden entries too
+// (-Force); one takes the single match, as Out-File and > do, and never a
+// hidden one.
+type psWild struct{ force, one bool }
 
 // psLoc is a location Push-Location saved.
 type psLoc struct {
@@ -896,7 +910,9 @@ func (p *psReader) statement(st psStmt) {
 		case t.kind == psRedirK:
 			if i+1 < len(st.toks) {
 				i++
+				p.wild = psWild{one: true}
 				p.addTok(st.toks[i], Redirect, false)
+				p.wild = psWild{}
 			}
 		default:
 			words = append(words, t)
@@ -1050,6 +1066,7 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 	}
 	names := append(append([]string{}, psParams[kind]...), psCommon...)
 	named := map[string][]psTok{}
+	given := map[string]bool{} // the parameters written, with a value or not
 	var pos [][]psTok
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -1059,6 +1076,7 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 		if a.param && a.kind == psWordK {
 			name, inline, hasInline, known := psParam(a.text, names)
 			if !known && psSwitches[name] && !hasInline {
+				given[name] = true
 				continue
 			}
 			var vals []psTok
@@ -1086,6 +1104,7 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 				continue
 			}
 			named[name] = append(named[name], vals...)
+			given[name] = true
 			continue
 		}
 		group := []psTok{a}
@@ -1128,6 +1147,17 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 		itemType = strings.ToLower(itemType)
 	}
 	switch kind {
+	case "set", "clear", "remove", "copy", "move":
+		// -Include, -Exclude and -Filter choose among the paths, a
+		// literal one too, as stele does not: unknown (#210).
+		if given["include"] || given["exclude"] || given["filter"] {
+			p.res.unknown++
+			return
+		}
+	}
+	p.wild = psWild{force: given["force"], one: kind == "out" || kind == "tee"}
+	defer func() { p.wild = psWild{} }()
+	switch kind {
 	case "set", "out":
 		if ps, lit := path(0); needPath(ps) {
 			p.addAll(ps, Redirect, lit)
@@ -1150,7 +1180,8 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 		default:
 			return // a registry key or the like: no file
 		}
-		ps, lit := path(0)
+		// New-Item's path is literal: New-Item a[1].txt makes a[1].txt.
+		ps, _ := path(0)
 		if name := named["name"]; name != nil {
 			if ps == nil {
 				p.addAll(name, k, true)
@@ -1170,7 +1201,7 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 			return
 		}
 		if needPath(ps) {
-			p.addAll(ps, k, lit)
+			p.addAll(ps, k, true)
 		}
 	case "clear":
 		if ps, lit := path(0); needPath(ps) {
@@ -1207,6 +1238,12 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 		}
 		for _, d := range dest {
 			dv, ok := p.value(d)
+			if ok && d.kind == psWordK && strings.ContainsAny(dv, "*?") {
+				// A destination is literal: * and ? are no name Windows
+				// takes, and on Unix stele does not know the name (#210).
+				p.res.unknown++
+				continue
+			}
 			if _, _, _, prov := psProvider(dv); provSrc && ok && !prov && d.kind == psWordK {
 				p.res.unknown++
 				continue
@@ -1683,18 +1720,31 @@ func (p *psReader) addTok(t psTok, k Kind, literal bool) {
 		p.res.unknown++
 		return
 	}
-	if !literal && strings.ContainsAny(v, "*?[") {
-		p.glob(path, k)
+	if !literal && strings.ContainsAny(v, "*?[`") {
+		p.glob(v, path, k)
 		return
 	}
 	p.res.add(path, k)
 }
 
-// glob adds what pattern matches, within the command's glob budget.
-func (p *psReader) glob(pattern string, k Kind) {
-	matches, err := filepath.Glob(pattern)
-	if err != nil {
+// glob adds what a PowerShell wildcard matches, as PowerShell matches it, in
+// the budgets bash's globs share (#210). v is the path as written and path
+// it resolved. A backtick escape, a wildcard character from outside v (the
+// directory's own, or one .. dropped), a pattern stele does not read as
+// PowerShell does, or a budget spent is unknown. Out-File and > take one
+// match: none or more than one write nothing.
+func (p *psReader) glob(v, path string, k Kind) {
+	if strings.Contains(v, "`") || psWilds(path) != psWilds(v) {
 		p.res.unknown++
+		return
+	}
+	matches, ok := p.wildcard(path)
+	if !ok {
+		p.res.unknown++
+		return
+	}
+	if p.wild.one && len(matches) > 1 {
+		p.res.unknown++ // PowerShell refuses it; unknown rather than guessed
 		return
 	}
 	for _, m := range matches {
@@ -1703,21 +1753,379 @@ func (p *psReader) glob(pattern string, k Kind) {
 			return
 		}
 		p.res.globbed++
-		p.res.add(filepath.Clean(m), k)
+		p.res.add(m, k)
 	}
+}
+
+// psWilds counts the wildcard characters in s.
+func psWilds(s string) int {
+	n := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == '*' || s[i] == '?' || s[i] == '[' {
+			n++
+		}
+	}
+	return n
+}
+
+// psWildSeg reports whether a path segment has a wildcard.
+func psWildSeg(seg string) bool { return strings.ContainsAny(seg, "*?[") }
+
+// maxGlobMatch caps the characters a command's PowerShell wildcards compare,
+// in all: a pattern of many stars compares each name about its length times
+// the pattern's. An ordinary wildcard over 2,000 names takes a tenth of it.
+// Tests lower it.
+var maxGlobMatch = 1 << 22
+
+// step spends n of the glob steps; false once they are spent.
+func (r *results) step(n int) bool {
+	if r.steps += n; r.steps > maxGlobSteps {
+		r.steps = maxGlobSteps + 1 // where a step at a time stops
+		return false
+	}
+	return true
+}
+
+// wildcard expands abs, an absolute pattern, segment by segment as the bash
+// glob does, within the same budgets of entries and steps. A wildcard
+// segment matches names as PowerShell does (psPattern), and leaves out a
+// hidden entry unless the command has -Force; a fixed segment is taken as
+// written, and a fixed last part must exist. ok is false past a budget and
+// for a pattern or a name stele cannot match as PowerShell would.
+func (p *psReader) wildcard(abs string) (matches []string, ok bool) {
+	r := p.res
+	if r.entries > maxGlobEntries || r.steps > maxGlobSteps || r.matched > maxGlobMatch {
+		return nil, false
+	}
+	vol := filepath.VolumeName(abs)
+	sep := string(filepath.Separator)
+	rest := strings.TrimPrefix(abs[len(vol):], sep)
+	segs := strings.Split(rest, sep)
+	first, end := 0, 0
+	for first < len(segs)-1 && !psWildSeg(segs[first]) {
+		end += len(segs[first]) + 1
+		first++
+	}
+	base := vol + sep
+	if first > 0 {
+		base += rest[:end-1]
+	}
+	if !r.step(first) {
+		return nil, false
+	}
+	bases := []string{base}
+	for i := first; i < len(segs); i++ {
+		seg := segs[i]
+		var next []string
+		if !psWildSeg(seg) {
+			// A run of fixed segments, joined once, a step a segment, as in
+			// the bash glob (#141, #143).
+			j := i + 1
+			for j < len(segs) && !psWildSeg(segs[j]) {
+				j++
+			}
+			if slices.ContainsFunc(segs[i:j], tooLong) {
+				n := j - i
+				if j < len(segs) {
+					n++
+				}
+				if !r.step(n * len(bases)) {
+					return nil, false
+				}
+				return nil, true
+			}
+			run := strings.Join(segs[i:j], sep)
+			for _, b := range bases {
+				if !r.step(j - i) {
+					return nil, false
+				}
+				c := child(b, run)
+				if j == len(segs) {
+					if _, err := os.Lstat(c); err != nil {
+						continue
+					}
+				}
+				next = append(next, c)
+			}
+			if bases, i = next, j-1; len(bases) == 0 {
+				return nil, true
+			}
+			continue
+		}
+		pat, ok := psCompile(seg)
+		if !ok {
+			return nil, false
+		}
+		for _, b := range bases {
+			if !r.step(1) {
+				return nil, false
+			}
+			f, err := os.Open(b)
+			if err != nil {
+				continue
+			}
+			es, _ := f.ReadDir(maxGlobEntries - r.entries + 1)
+			f.Close()
+			if r.entries += len(es); r.entries > maxGlobEntries {
+				return nil, false
+			}
+			for _, e := range es {
+				m, ok := pat.match(e.Name(), r)
+				if !ok {
+					return nil, false
+				}
+				if !m {
+					continue
+				}
+				if !p.wild.force || p.wild.one {
+					// Out-File leaves a hidden file out even with -Force.
+					h, ok := hiddenEntry(e)
+					if !ok {
+						return nil, false
+					}
+					if h {
+						continue
+					}
+				}
+				next = append(next, child(b, e.Name()))
+			}
+		}
+		if bases = next; len(bases) == 0 {
+			return nil, true
+		}
+	}
+	sort.Strings(bases)
+	return bases, true
+}
+
+// psPattern is one segment of a PowerShell wildcard: * any run of
+// characters, ? one, [abc] and [a-c] one of a set. Unlike bash's, ^ and !
+// in a set are members. stele reads only what it has checked against
+// PowerShell: a [ with no ], an empty set, a [ or a ] where it is no set,
+// a - at a set's edge, and a range other than of digits, lowercase or
+// uppercase letters, in order, are not read.
+type psPattern struct {
+	toks  []psPatTok
+	fixed int  // tokens that are not *: a name shorter matches nothing
+	units bool // it has ? or a set, which match one UTF-16 unit
+	ascii bool
+}
+
+type psPatTok struct {
+	op     byte // '*', '?', '[' or 'l', a literal
+	r      rune
+	chars  []rune
+	ranges [][2]rune
+}
+
+func psCompile(seg string) (psPattern, bool) {
+	var pt psPattern
+	pt.ascii = true
+	for i := 0; i < len(seg); {
+		r, size := utf8.DecodeRuneInString(seg[i:])
+		if r == utf8.RuneError && size <= 1 {
+			return pt, false
+		}
+		if r >= utf8.RuneSelf {
+			pt.ascii = false
+		}
+		switch r {
+		case '*':
+			if n := len(pt.toks); n == 0 || pt.toks[n-1].op != '*' {
+				pt.toks = append(pt.toks, psPatTok{op: '*'})
+			}
+			i++
+			continue
+		case '?':
+			pt.toks = append(pt.toks, psPatTok{op: '?'})
+			pt.units = true
+		case ']':
+			return pt, false
+		case '[':
+			end := strings.IndexByte(seg[i+1:], ']')
+			if end < 0 {
+				return pt, false
+			}
+			body := []rune(seg[i+1 : i+1+end])
+			if len(body) == 0 || slices.Contains(body, '[') {
+				return pt, false
+			}
+			t := psPatTok{op: '['}
+			for j := 0; j < len(body); {
+				switch {
+				case j+2 < len(body) && body[j+1] == '-':
+					lo, hi := body[j], body[j+2]
+					if lo > hi || !(psIn(lo, '0', '9') && psIn(hi, '0', '9') || psIn(lo, 'a', 'z') && psIn(hi, 'a', 'z') || psIn(lo, 'A', 'Z') && psIn(hi, 'A', 'Z')) {
+						return pt, false
+					}
+					t.ranges = append(t.ranges, [2]rune{lo, hi})
+					j += 3
+				case body[j] == '-':
+					return pt, false
+				default:
+					if body[j] >= utf8.RuneSelf {
+						pt.ascii = false
+					}
+					t.chars = append(t.chars, body[j])
+					j++
+				}
+			}
+			pt.toks = append(pt.toks, t)
+			pt.units = true
+			i += end + 2
+			pt.fixed++
+			continue
+		default:
+			pt.toks = append(pt.toks, psPatTok{op: 'l', r: r})
+		}
+		pt.fixed++
+		i += size
+	}
+	return pt, true
+}
+
+func psIn(c, lo, hi rune) bool { return lo <= c && c <= hi }
+
+// The ways a name is compared: as written; ASCII letters in either case;
+// any letter whose lower or upper case is the same.
+const (
+	psExact = iota
+	psFoldASCII
+	psFoldAll
+)
+
+// match reports whether name matches, as PowerShell matches it: case does
+// not matter on Windows. ok is false when stele cannot tell, and once the
+// command's comparisons are spent (maxGlobMatch). Only ASCII letters' case
+// is folded for certain, as .NET folds some other letters and not others
+// (É matches é, the Kelvin sign does not match k): a name that matches with
+// one folding and not the other is not known. On Unix, whether pwsh folds
+// case is not known to stele: a name must match the same either way. ? and a
+// set match one UTF-16 unit, so a name with a character outside the BMP is
+// not known to them.
+func (pt *psPattern) match(name string, r *results) (m, ok bool) {
+	if r.matched > maxGlobMatch || !utf8.ValidString(name) {
+		return false, false
+	}
+	rs := []rune(name)
+	ascii := pt.ascii
+	for _, c := range rs {
+		if c >= utf8.RuneSelf {
+			ascii = false
+			if c > 0xFFFF && pt.units {
+				return false, false
+			}
+		}
+	}
+	modes := []int{psFoldASCII, psFoldAll}
+	if !windows {
+		modes = []int{psExact, psFoldASCII, psFoldAll}
+	}
+	if ascii {
+		modes = modes[:len(modes)-1] // ASCII folds the same both ways
+	}
+	for i, mode := range modes {
+		got := pt.run(rs, mode, r)
+		if i > 0 && got != m {
+			return false, false
+		}
+		m = got
+	}
+	return m, true
+}
+
+// run matches rs one way: a star backtracks to the last one only, which is
+// enough for * and single-character tokens. Each step is counted.
+func (pt *psPattern) run(rs []rune, mode int, r *results) bool {
+	if pt.fixed > len(rs) {
+		r.matched++
+		return false
+	}
+	pi, ni, star, starN := 0, 0, -1, 0
+	for ni < len(rs) {
+		r.matched++
+		if pi < len(pt.toks) {
+			if t := &pt.toks[pi]; t.op == '*' {
+				star, starN = pi, ni
+				pi++
+				continue
+			} else if t.one(rs[ni], mode) {
+				pi++
+				ni++
+				continue
+			}
+		}
+		if star < 0 {
+			return false
+		}
+		pi, starN = star+1, starN+1
+		ni = starN
+	}
+	for pi < len(pt.toks) && pt.toks[pi].op == '*' {
+		pi++
+	}
+	return pi == len(pt.toks)
+}
+
+// one reports whether a token other than * matches c.
+func (t *psPatTok) one(c rune, mode int) bool {
+	switch t.op {
+	case '?':
+		return true
+	case 'l':
+		return psSame(t.r, c, mode)
+	}
+	for _, m := range t.chars {
+		if psSame(m, c, mode) {
+			return true
+		}
+	}
+	for _, rg := range t.ranges {
+		if psIn(c, rg[0], rg[1]) {
+			return true
+		}
+		switch {
+		case mode == psExact, mode == psFoldASCII && c >= utf8.RuneSelf:
+		default:
+			if l, u := unicode.ToLower(c), unicode.ToUpper(c); psIn(l, rg[0], rg[1]) || psIn(u, rg[0], rg[1]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// psSame compares two characters one way.
+func psSame(a, b rune, mode int) bool {
+	if a == b {
+		return true
+	}
+	switch mode {
+	case psFoldASCII:
+		return a < utf8.RuneSelf && b < utf8.RuneSelf && unicode.ToLower(a) == unicode.ToLower(b)
+	case psFoldAll:
+		return unicode.ToLower(a) == unicode.ToLower(b) || unicode.ToUpper(a) == unicode.ToUpper(b)
+	}
+	return false
 }
 
 // name is the name a source of Copy-Item or Move-Item is copied under. One
 // not known is unknown, and so is a wildcard unless lit: stele does not match
 // wildcards as PowerShell does here, and the name as written is not what is
-// copied (#208).
+// copied (#208). So is . or .., ~ or a root: what is copied is the
+// directory, under its own name (#210).
 func (p *psReader) name(s psTok, lit bool) (string, bool) {
 	v, ok := p.value(s)
 	if !ok || !lit && strings.ContainsAny(v, "*?[") {
 		p.res.unknown++
 		return "", false
 	}
-	return filepath.Base(psPath(v)), true
+	b := filepath.Base(psPath(v))
+	if b == "." || b == ".." || b == "~" || b == string(filepath.Separator) || strings.HasSuffix(b, ":") {
+		p.res.unknown++
+		return "", false
+	}
+	return b, true
 }
 
 // psPath is a PowerShell path in the OS's separators: PowerShell takes \ and
