@@ -28,8 +28,8 @@ import (
 // a string at the top level, in quotes or joined by +: one set in a block, from
 // a command, to anything else, or added to, is unknown from then on. A word
 // that has more after its closing quote, 'a'b or 'a'+'b' as an argument, is
-// unknown: PowerShell reads it as two. In an expression 'a'+'b' is ab (#226). A command assigned, cast, or in parentheses
-// is read as a command. A parameter may start with an en dash, em dash or
+// unknown: PowerShell reads it as two. In an expression 'a'+'b' is ab (#226).
+// A command assigned, cast, or in parentheses is read as a command. A parameter may start with an en dash, em dash or
 // horizontal bar, as PowerShell allows. Here-strings, array literals, nested
 // powershell, pwsh (-EncodedCommand too), bash, sh, zsh and cmd commands with
 // a literal script, and Invoke-Expression of a literal string are read, and
@@ -98,6 +98,22 @@ type psTok struct {
 	// closing one), so it is dynamic there and read only by exprValue.
 	lit   bool
 	chain bool
+	unary bool // a comma that starts an array, ,'a'
+}
+
+// psUnary reports whether a comma after t starts an array: t is an operator
+// or a comma that did, not a value.
+func psUnary(t psTok) bool {
+	if t.unary || t.comma {
+		return true
+	}
+	if t.kind == psRedirK || t.kind == psMergeK {
+		return true
+	}
+	if t.kind != psWordK || t.quoted || t.dynamic || t.param {
+		return false
+	}
+	return psAssign[t.text] || t.text == "+" || t.text == "-" || t.text == "*" || t.text == "/" || t.text == "%"
 }
 
 // psStmt is one statement: its tokens, how deep in blocks it is, and
@@ -106,6 +122,7 @@ type psStmt struct {
 	toks  []psTok
 	depth int
 	piped bool
+	out   bool // its output goes to a pipe: $n = 'a' | % { $_ + 'b' }
 }
 
 // psLexer splits a command into statements.
@@ -155,6 +172,7 @@ func (l *psLexer) statements(inGroup bool) []psStmt {
 			end(false)
 			l.i += 2
 		case c == '|':
+			cur.out = true
 			end(true)
 			l.i++
 		case c == ' ' || c == '\t':
@@ -171,8 +189,14 @@ func (l *psLexer) statements(inGroup bool) []psStmt {
 				l.i += j + 4
 			}
 		case c == ',':
-			if n := len(cur.toks); n > 0 {
+			// A comma after a word ends an element; a leading one, after
+			// nothing, an operator or another comma, makes an array of what
+			// follows: ,'a'+'b' is ('a','b'), not ab. It is a word of its
+			// own that no value reads (#226).
+			if n := len(cur.toks); n > 0 && !psUnary(cur.toks[n-1]) {
 				cur.toks[n-1].comma = true
+			} else {
+				cur.toks = append(cur.toks, psTok{text: ",", dynamic: true, unary: true})
 			}
 			l.i++
 		case c == '`' && i+1 < len(s) && (s[i+1] == '\n' || s[i+1] == '\r'):
@@ -335,7 +359,7 @@ func psWord(s string) (psTok, int) {
 		case lone() && !t.quoted && (c == '=' || (strings.ContainsRune("+-*/%?", rune(c)) && i+1 < len(s) && (s[i+1] == '=' || s[i+1] == '?'))):
 			t.text = b.String()
 			return t, i
-		case c == '\'' || c == '"':
+		case psQuoteClass(s, i) != 0:
 			// A word that starts with a quote, or -Name:'…', ends at the
 			// closing one: 'a'b is two arguments, a and b, and 'a'+'b' is a and
 			// +b. As an expression, 'a'+'b' is ab, and 'a'.b a member. Which
@@ -343,13 +367,13 @@ func psWord(s string) (psTok, int) {
 			// to it is dynamic, but for a + chain, which an expression reads
 			// (exprValue).
 			starts := !t.quoted && !t.dynamic && (b.Len() == 0 || (t.param && strings.Count(b.String(), ":") == 1 && strings.HasSuffix(b.String(), ":")))
-			if c == '\'' {
-				i = psSingle(s, i, &b)
+			var dyn bool
+			if psQuoteClass(s, i) == '\'' {
+				i, dyn = psSingle(s, i, &b)
 			} else {
-				var dyn bool
 				i, dyn = psDouble(s, i, &b)
-				t.dynamic = t.dynamic || dyn
 			}
+			t.dynamic = t.dynamic || dyn
 			t.quoted = true
 			if starts && !t.dynamic && i < len(s) && !psEnds(s, i) {
 				if j, text, ok := psChain(s, i, b.String()); ok && !t.param {
@@ -388,32 +412,78 @@ func psWord(s string) (psTok, int) {
 	return t, i
 }
 
+// psQuoteClass is ' or " when a quote of that kind starts at s[i], else 0.
+// PowerShell reads U+2018 to U+201B as ' and U+201C to U+201E as " too, and
+// any of a kind closes a string of it, ASCII or not (checked against Windows
+// PowerShell 5.1: ‘x' is x, 'it’s' is no string, "p’q" is p’q but "p“q"
+// is no string).
+func psQuoteClass(s string, i int) byte {
+	switch c := s[i]; {
+	case c == '\'' || c == '"':
+		return c
+	case c == 0xE2 && i+2 < len(s) && s[i+1] == 0x80:
+		switch {
+		case 0x98 <= s[i+2] && s[i+2] <= 0x9B:
+			return '\''
+		case 0x9C <= s[i+2] && s[i+2] <= 0x9E:
+			return '"'
+		}
+	}
+	return 0
+}
+
+// psQuoteLen is the length of the quote at s[i], 1 or 3 bytes.
+func psQuoteLen(s string, i int) int {
+	if s[i] < 0x80 {
+		return 1
+	}
+	return 3
+}
+
 // psSingle reads a single-quoted string from its quote at i into b, and
-// returns the index after it; two quotes in a row are a quote.
-func psSingle(s string, i int, b *strings.Builder) int {
-	i++
+// returns the index after it; two quotes in a row are a quote. dynamic is set
+// when that quote is not an ASCII one: stele does not know which character
+// PowerShell keeps.
+func psSingle(s string, i int, b *strings.Builder) (end int, dynamic bool) {
+	i += psQuoteLen(s, i)
 	for i < len(s) {
-		if s[i] == '\'' {
-			if i+1 < len(s) && s[i+1] == '\'' {
+		if psQuoteClass(s, i) == '\'' {
+			n := psQuoteLen(s, i)
+			if i+n < len(s) && psQuoteClass(s, i+n) == '\'' {
+				if n != 1 || psQuoteLen(s, i+n) != 1 {
+					dynamic = true
+				}
 				b.WriteByte('\'')
-				i += 2
+				i += n + psQuoteLen(s, i+n)
 				continue
 			}
-			return i + 1
+			return i + n, dynamic
 		}
 		b.WriteByte(s[i])
 		i++
 	}
-	return i
+	return i, dynamic
 }
 
 // psDouble reads a double-quoted string from its quote at i into b, variables
 // as \x00name\x00, and returns the index after it. dynamic is set when it
-// holds a $(...).
+// holds a $(...), or a doubled quote that is not an ASCII one.
 func psDouble(s string, i int, b *strings.Builder) (end int, dynamic bool) {
-	i++
-	for i < len(s) && s[i] != '"' {
+	i += psQuoteLen(s, i)
+	for i < len(s) {
 		switch {
+		case psQuoteClass(s, i) == '"':
+			n := psQuoteLen(s, i)
+			if i+n < len(s) && psQuoteClass(s, i+n) == '"' {
+				// "" in a string is a quote.
+				if n != 1 || psQuoteLen(s, i+n) != 1 {
+					dynamic = true
+				}
+				b.WriteByte('"')
+				i += n + psQuoteLen(s, i+n)
+				continue
+			}
+			return i + n, dynamic
 		case s[i] == '`' && i+1 < len(s):
 			b.WriteByte(psEscape(s[i+1]))
 			i += 2
@@ -429,7 +499,7 @@ func psDouble(s string, i int, b *strings.Builder) (end int, dynamic bool) {
 			i++
 		}
 	}
-	return i + 1, dynamic
+	return i, dynamic
 }
 
 // psEnds reports whether the word being read ends at s[i], after a quoted
@@ -460,9 +530,12 @@ func psChain(s string, i int, first string) (end int, text string, ok bool) {
 			return 0, "", false
 		}
 		switch {
-		case s[i] == '\'':
-			i = psSingle(s, i, &b)
-		case s[i] == '"':
+		case psQuoteClass(s, i) == '\'':
+			var dyn bool
+			if i, dyn = psSingle(s, i, &b); dyn {
+				return 0, "", false
+			}
+		case psQuoteClass(s, i) == '"':
 			var dyn bool
 			if i, dyn = psDouble(s, i, &b); dyn {
 				return 0, "", false
@@ -617,6 +690,13 @@ type psReader struct {
 	depth int     // nested shells read
 	wild  psWild  // how the command being read takes a wildcard
 	expr  bool    // the words read are an expression's, as a method's arguments: a + chain is one string
+	// typed are the variables that may not hold what is assigned to them as
+	// written: [int]$n, [string[]]$a, [ValidateLength(5,9)]$n, or New-Variable
+	// -Option ReadOnly. $n='01' makes 1, $a='x' makes an array, a refused
+	// assignment keeps the old value: such a variable is never a known string.
+	// typedAll is every variable, for a name stele cannot read (#226).
+	typed    map[string]bool
+	typedAll bool
 }
 
 // psWild is how a command takes a wildcard: force matches hidden entries too
@@ -691,7 +771,7 @@ func (p *psReader) value(t psTok) (string, bool) {
 // (results.env), and not at all once the budget is spent.
 func (p *psReader) lookup(name string) (string, bool) {
 	lower := strings.ToLower(name)
-	if p.set[lower] || (p.set[allEnv] && strings.HasPrefix(lower, "env:")) {
+	if p.typed[lower] || p.set[lower] || (p.set[allEnv] && strings.HasPrefix(lower, "env:")) {
 		return "", false
 	}
 	if v, ok := p.vars[lower]; ok {
@@ -925,8 +1005,15 @@ func pathArgs(args []psTok, two bool) map[int]bool {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		take := false
+		if a.unary {
+			out[i] = true // ,$x: an array of what follows
+			continue
+		}
 		if a.kind == psWordK && a.param {
 			name, _, inline, known := psParam(a.text, psParamNames)
+			if inline && strings.HasSuffix(a.text, ":") {
+				inline = false // -Path:('a'+'b'): the value is the next word
+			}
 			if !known && psSwitches[name] && !inline {
 				continue
 			}
@@ -1231,6 +1318,19 @@ func (p *psReader) statement(st psStmt) {
 			words = append(words, t)
 		}
 	}
+	if len(words) > 0 && words[0].kind == psWordK && strings.HasPrefix(words[0].text, "[") && !strings.Contains(words[0].text, "]::") {
+		p.constrain(words) // [int]$n = 0, [ValidateLength(5,9)]$n = 'x'
+	}
+	if len(words) > 0 && !envSetHead(words[0]) {
+		for _, w := range words {
+			if w.kind == psWordK && strings.Contains(strings.ToLower(w.text), "setenvironmentvariable") {
+				// [Environment]::SetEnvironmentVariable.Invoke(…), an
+				// assembly-qualified or spaced type: not read as a call.
+				p.setItem("env", "")
+				break
+			}
+		}
+	}
 	// A cast, [void](…), and a parenthesised command are read as the
 	// command inside.
 	for len(words) > 0 && isCast(words[0]) {
@@ -1264,7 +1364,8 @@ func (p *psReader) statement(st psStmt) {
 			}
 			// A string, written in quotes or joined by +, or a variable's value;
 			// a bare word is a command, a number a number (#226).
-			if v, ok := p.concat(rhs); ok && words[1].text == "=" && st.depth == 0 && !strings.Contains(name, ":") {
+			// Not one whose output is piped on, not a typed or constrained one.
+			if v, ok := p.concat(rhs); ok && words[1].text == "=" && st.depth == 0 && !strings.Contains(name, ":") && !st.out && !p.typed[name] && !p.typedAll {
 				if _, cmd := psCommands[strings.ToLower(v)]; !cmd || rhs[0].quoted {
 					p.vars[name] = v
 					return
@@ -1330,6 +1431,44 @@ func (p *psReader) statement(st psStmt) {
 	p.cmdlet(kind, words[1:], st)
 }
 
+// constrain marks the variables in the words of a statement that starts with
+// a type or an attribute as ones that may not hold what is assigned to them.
+func (p *psReader) constrain(words []psTok) {
+	if p.typed == nil {
+		p.typed = map[string]bool{}
+	}
+	for _, w := range words {
+		if w.kind != psWordK {
+			continue
+		}
+		parts := strings.Split(w.text, "\x00")
+		for i := 1; i < len(parts); i += 2 {
+			name := strings.ToLower(parts[i])
+			p.typed[name] = true
+			delete(p.vars, name)
+		}
+	}
+}
+
+// isEnvType reports whether a type name written in brackets, without them,
+// is System.Environment: in any case, with or without System., assembly
+// qualified, or with spaces around it.
+func isEnvType(typ string) bool {
+	typ, _, _ = strings.Cut(typ, ",")
+	typ = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(typ)), "system.")
+	return typ == "environment"
+}
+
+// envSetHead reports whether a word is [Environment]::SetEnvironmentVariable
+// exactly, which dotnet reads by the name it is given.
+func envSetHead(w psTok) bool {
+	if w.kind != psWordK || w.quoted {
+		return false
+	}
+	typ, method, ok := strings.Cut(w.text, "]::")
+	return ok && strings.HasPrefix(typ, "[") && isEnvType(typ[1:]) && strings.EqualFold(method, "setenvironmentvariable")
+}
+
 func firstOr(ts []psTok) psTok {
 	if len(ts) > 0 {
 		return ts[0]
@@ -1354,6 +1493,9 @@ func (p *psReader) groups(g psTok, depth int) {
 func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 	if (kind == "iex" || kind == "pwsh" || kind == "bash" || kind == "wsl" || kind == "cmd") && p.res.nested > maxNested {
 		p.res.unknown++ // past the budget of nested scripts: not read
+		if kind == "iex" {
+			p.unknownItem() // and it may set any variable
+		}
 		return
 	}
 	if kind == "bash" || kind == "wsl" {
@@ -1409,6 +1551,9 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 				continue
 			}
 			var vals []psTok
+			if hasInline && inline == "" {
+				hasInline = false // -Path:('a'+'b'): the value is the next word
+			}
 			switch {
 			case hasInline:
 				v := a
@@ -1770,6 +1915,7 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 		for _, inner := range l.statements(false) {
 			if p.res.nested > maxNested {
 				p.res.unknown++ // past the budget: the rest is not read
+				p.unknownItem()
 				break
 			}
 			inner.depth += st.depth
@@ -1787,7 +1933,11 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 		if ns == nil {
 			ns = at(0)
 		}
+		// -Option ReadOnly, Constant or Private, and -Visibility, make a later
+		// assignment fail and keep the value: the variable is no known string.
+		constrained := named["option"] != nil || named["visibility"] != nil
 		if len(ns) == 0 || named["include"] != nil || named["exclude"] != nil {
+			p.typedAll = p.typedAll || constrained
 			p.forgetAll()
 			return
 		}
@@ -1797,6 +1947,7 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 				v, ok = p.value(n)
 			}
 			if !ok {
+				p.typedAll = p.typedAll || constrained
 				p.forgetAll()
 				return
 			}
@@ -1805,6 +1956,13 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 				v = rest
 			}
 			p.setItem("variable", v)
+			if constrained {
+				if p.typed == nil {
+					p.typed = map[string]bool{}
+				}
+				p.typed[strings.ToLower(v)] = true
+				p.typedAll = p.typedAll || strings.ContainsAny(v, "*?[")
+			}
 		}
 	}
 }
@@ -1989,7 +2147,7 @@ func (p *psReader) dotnet(head string, rest []psTok) {
 	} else {
 		args = rest
 	}
-	if typ == "environment" || typ == "system.environment" {
+	if isEnvType(typ) {
 		switch {
 		case method == "setenvironmentvariable":
 			// [Environment]::SetEnvironmentVariable('X', …) sets $env:X.

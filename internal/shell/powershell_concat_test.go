@@ -83,6 +83,51 @@ func TestPowerShellConcat(t *testing.T) {
 		{`$n=foo; echo x > $n`, nil, 1},
 		{`$n=C:\x\y; echo x > $n`, nil, 1},
 		{`$n='a'+'b'; if ($c) { $n='z' }; echo x > $n`, nil, 1},
+		// A comma in front makes an array of what follows: ,'a'+'b' is
+		// ('a','b'), $a + 'b' with $a = ,'x' is an array (x and b).
+		{`$a = ,'x'; $n = $a + 'b'; Set-Content $n y`, nil, 1},
+		{`$a = ,'x'; echo x > $a`, nil, 1},
+		{`$n = ,'a' + 'b'; echo x > $n`, nil, 1},
+		{`$n = (,'a') + 'b'; echo x > $n`, nil, 1},
+		{`$n = (,'a' + 'b'); echo x > $n`, nil, 1},
+		{`$n=,'a'+'b'; echo x > $n`, nil, 1},
+		{`$n = 'a' + ,'b'; echo x > $n`, nil, 1},
+		{`$q = 'a'; $p = ,$q; $n = $p + 'b'; echo x > $n`, nil, 1},
+		{`Set-Content ,'a' x`, []tg{{"a", Redirect}}, 0}, // an array of one: the file a
+		{`[IO.File]::WriteAllText(,'a','x')`, nil, 1},
+		// Variables with a type or an attribute are not known strings:
+		// [string[]]$a='x' holds an array, [int]$n='01' is 1, a refused
+		// assignment keeps the old value.
+		{`[string[]]$a='p'; $a='x'; $n=$a+'b'; echo x > $n`, nil, 1},
+		{`[string[]]$a='p'; $a='x'; $n=$a + 'b'; echo x > $n`, nil, 1},
+		{`[array]$a='p'; $a='x'; $n=$a + 'b'; echo x > $n`, nil, 1},
+		{`[char[]]$n='abc'; $n='b'; echo x > $n`, nil, 1},
+		{`[int]$n=0; $n='01'; echo x > $n`, nil, 1},
+		{`[int] $n = 0; $n='01'; echo x > $n`, nil, 1},
+		{`[ValidateLength(5,9)]$n='zzzzz'; $n='ab'; echo x > $n`, nil, 1},
+		{`[ValidateLength(5,9)][string]$n='zzzzz'; $n='ab'; echo x > $n`, nil, 1},
+		{`$n='ab'; [int]$n=1; echo x > $n`, nil, 1},
+		{`New-Variable n 'z' -Option ReadOnly; $n='ab'; echo x > $n`, nil, 1},
+		{`New-Variable -Name n -Value z -Option Constant; $n='ab'; echo x > $n`, nil, 1},
+		{`Set-Variable n 'z' -Option ReadOnly; $n='ab'; echo x > $n`, nil, 1},
+		{`New-Variable n 'z' -Visibility Private; $n='ab'; echo x > $n`, nil, 1},
+		{`New-Variable $u 'z' -Option ReadOnly; $n='ab'; echo x > $n`, nil, 1},
+		{`New-Variable n* 'z' -Option ReadOnly; $n='ab'; echo x > $n`, nil, 1},
+		// Others stay known.
+		{`$m='ok'; [int]$n=1; echo x > $m`, []tg{{"ok", Redirect}}, 0},
+		{`New-Variable n 'z'; $n='ab'; echo x > $n`, []tg{{"ab", Redirect}}, 0},
+		{`New-Variable m 'z' -Option ReadOnly; $n='ab'; echo x > $n`, []tg{{"ab", Redirect}}, 0},
+		{`[void]$x; $n='ab'; echo x > $n`, []tg{{"ab", Redirect}}, 0},
+		// An assignment whose output is piped on: the pipeline's last
+		// command assigns nothing, but the variable holds what it gives.
+		{`$n = 'a' + 'b' | % { $_ + 'c' }; echo x > $n`, nil, 1},
+		{`$n = 'ab' | % { $_ + 'c' }; echo x > $n`, nil, 1},
+		{`$n = 'ab' | Out-Null; echo x > $n`, nil, 1},
+		{`$n = 'ab'; echo x > $n`, []tg{{"ab", Redirect}}, 0},
+		{`$n = 'ab'; 'z' | Out-Null; echo x > $n`, []tg{{"ab", Redirect}}, 0},
+		// -Path:('a'+'b'): the value is the group after it.
+		{`Set-Content -Path:('a'+'b') x`, nil, 1},
+		{`Set-Content -LiteralPath:('a') x`, nil, 1},
 		// A quoted string is one still.
 		{`$n='a+b'; echo x > $n`, []tg{{"a+b", Redirect}}, 0},
 		{`$n="a+b"; echo x > $n`, []tg{{"a+b", Redirect}}, 0},
@@ -213,6 +258,14 @@ func TestPowerShellEnvComputed(t *testing.T) {
 		`$t=[Environment]; $t::SetEnvironmentVariable('BASH_ENV', './e.sh')` + use,
 		`([Environment])::SetEnvironmentVariable('BASH_ENV', './e.sh')` + use,
 		`[Environment].GetMethod('SetEnvironmentVariable').Invoke($null, @('BASH_ENV', 'x'))` + use,
+		`[System.Environment,mscorlib]::SetEnvironmentVariable($q,'x')` + use,
+		`[system.ENVIRONMENT]::SetEnvironmentVariable($q, 'x')` + use,
+		`[System.Environment, mscorlib]::SetEnvironmentVariable('BASH'+'_ENV', 'x')` + use,
+		`[Environment]::SetEnvironmentVariable.Invoke($q,'x')` + use,
+		`[ Environment ]::SetEnvironmentVariable($q,'x')` + use,
+		`$q='env:BASH'+'_ENV'; $p=,$q; Set-Item ($p+'b') ./e.sh` + use,
+		`$q='env:BASH'+'_ENV'; $p=,$q; Set-Item ($p + 'b') ./e.sh` + use,
+		`Set-Item -Path:('env:'+'BASH_ENV') x` + use,
 		// Run from a string stele cannot read.
 		`Invoke-Expression $s` + use,
 		`iex ('$env:BASH'+'_ENV=1')` + use,
@@ -248,6 +301,7 @@ func TestPowerShellEnvComputed(t *testing.T) {
 		`$n='env:'+'FOO'; Set-Item -Path $n x` + use,
 		`[Environment]::SetEnvironmentVariable('FO'+'O', 'x')` + use,
 		`[Environment]::GetFolderPath('Desktop')` + use,
+		`[system.ENVIRONMENT]::SetEnvironmentVariable('FOO', 'x')` + use,
 		`[Environment]::MachineName` + use,
 		`[Environment]::GetEnvironmentVariable('FOO')` + use,
 		`Get-Item env:FOO` + use,
@@ -332,6 +386,80 @@ func TestPowerShellEnvBashLinear(t *testing.T) {
 		PowerShellTargets(command, "/w")
 		if d := time.Since(start); d > 2*time.Second {
 			t.Errorf("%s…%s (%d bytes, %d of them set): took %v", command[:20], tc.bash, len(command), sets, d)
+		}
+	}
+}
+
+// PowerShell reads U+2018 to U+201B as ' and U+201C to U+201E as ", and any
+// quote of a kind closes a string of it, ASCII or not. stele read the curly
+// quotes as part of the word and reported ‘a’ for Set-Content ‘a’ x. Checked
+// against Windows PowerShell 5.1: ‘x y’ is x y, ‘x' is x, 'it’s' is an
+// unterminated string, "p’q" is p’q, "p“q" is unterminated, ‘a’b is a and b.
+func TestPowerShellCurlyQuotes(t *testing.T) {
+	env(t, map[string]string{})
+	cwd := t.TempDir()
+	at := func(rel string) Target { return Target{Path: filepath.Join(cwd, rel), Kind: Redirect} }
+	const lq, rq, lb, hr, ld, rd, ld2 = "\u2018", "\u2019", "\u201A", "\u201B", "\u201C", "\u201D", "\u201E"
+	tests := []struct {
+		cmd     string
+		want    []Target
+		unknown int
+	}{
+		{"Set-Content " + lq + "a" + rq + " x", []Target{at("a")}, 0},
+		{"Set-Content " + lq + "a b" + rq + " x", []Target{at("a b")}, 0},
+		{"Set-Content " + lb + "a" + hr + " x", []Target{at("a")}, 0},
+		{"Set-Content " + ld + "a b" + rd + " x", []Target{at("a b")}, 0},
+		{"Set-Content " + ld2 + "a" + ld + " x", []Target{at("a")}, 0},
+		{"Set-Content " + lq + "a' x", []Target{at("a")}, 0},
+		{"Set-Content " + ld + "a\" x", []Target{at("a")}, 0},
+		{"Set-Content " + lq + "a;b" + rq + " x", []Target{at("a;b")}, 0},
+		{"Set-Content -Path:" + lq + "a b" + rq + " x", []Target{at("a b")}, 0},
+		{"Set-Content " + lq + "a" + rq + "b x", nil, 1},
+		{"Set-Content " + lq + "a" + rq + "+" + lq + "b" + rq + " x", nil, 1},
+		{"Set-Content 'it" + rq + "s' x", nil, 1},
+		{"Set-Content " + lq + "it" + rq + rq + "s" + rq + " x", nil, 1},
+		{"Set-Content \"p" + rq + "q\" x", []Target{at("p" + rq + "q")}, 0},
+		{"Set-Content \"p" + ld + "q\" x", nil, 1},
+		{"$n=" + lq + "a" + rq + "+" + lq + "b" + rq + "; echo x > $n", []Target{at("ab")}, 0},
+		{"$n='a'+" + ld + "b" + rd + "; echo x > $n", []Target{at("ab")}, 0},
+		{"$n=" + lq + "it" + rq + rq + "s" + rq + "; echo x > $n", nil, 1},
+		{"$n=" + lq + "a" + rq + "; echo x > $n", []Target{at("a")}, 0},
+		{"echo x > " + lq + "a b" + rq, []Target{at("a b")}, 0},
+		{"[IO.File]::WriteAllText(" + lq + "a" + rq + "+" + lq + "b" + rq + ",'x')", []Target{at("ab")}, 0},
+	}
+	for _, tc := range tests {
+		got, unknown := PowerShellTargets(tc.cmd, cwd)
+		if !cmp.Equal(got, tc.want) || unknown != tc.unknown {
+			t.Errorf("PowerShellTargets(%q) = %v, unknown %d; want %v, unknown %d", tc.cmd, got, unknown, tc.want, tc.unknown)
+		}
+	}
+}
+
+// Past the budget of nested scripts read (#171), a bash -c, pwsh -c or iex
+// is not read and counts as unknown, and what is left of the command costs
+// a step each: thousands of them stay within the budget and its bound. An
+// iex it does not read makes every variable unknown, as one it cannot read.
+func TestPowerShellNestedBudget(t *testing.T) {
+	for _, one := range []string{"bash -c x;", "pwsh -c x;", "iex 'x';", "powershell -Command 'x';", "sh -c 'x';"} {
+		cmd := "$f = 'a.go'; " + strings.Repeat(one, 3000) + " echo y > $f"
+		r := &results{seen: map[string]int{}}
+		p := &psReader{res: r, vars: map[string]string{}, set: map[string]bool{}, dir: "/w", dirOK: true}
+		start := time.Now()
+		p.run(cmd)
+		if r.nested <= maxNested {
+			t.Errorf("%s x 3000: nested %d, the budget %d was not reached", one, r.nested, maxNested)
+		}
+		if limit := maxNested + readCost + len(cmd); r.nested > limit {
+			t.Errorf("%s x 3000: nested %d, past the bound %d", one, r.nested, limit)
+		}
+		if r.unknown == 0 {
+			t.Errorf("%s x 3000: nothing unknown", one)
+		}
+		if one == "iex 'x';" && len(r.out) != 0 {
+			t.Errorf("%s x 3000: %v: $f is unknown once an iex is not read", one, r.out)
+		}
+		if d := time.Since(start); d > 5*time.Second {
+			t.Errorf("%s x 3000 took %v", one, d)
 		}
 	}
 }
