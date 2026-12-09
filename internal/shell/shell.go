@@ -136,8 +136,12 @@ type results struct {
 	// case, unknown in a bash it runs; "\x00" stands for all. foldIFS is set
 	// once one is BASH_ENV, which a bash -c sources first and which may set
 	// IFS, or a name no variable has, as an expression builds (#224, #226).
-	folded  map[string]bool
-	foldIFS bool
+	folded   map[string]bool
+	foldIFS  bool
+	foldGlob bool // GLOBIGNORE or SHELLOPTS: a glob in a bash it runs is not matched as stele does (#225)
+	// globOpt is set when the command names shopt or GLOBIGNORE, or the
+	// environment sets one: they change what a glob matches.
+	globOpt bool
 }
 
 // fold notes an environment variable a PowerShell command set, once.
@@ -150,14 +154,30 @@ func (r *results) fold(name string) {
 		if k == "bash_env" || nameLen(k) != len(k) {
 			r.foldIFS = true
 		}
+		if k == "globignore" || k == "shellopts" {
+			r.foldGlob = true
+		}
 	}
 }
+
+// globOpts reports whether bash may match globs other than as stele does: the
+// command names shopt, which sets dotglob, nocaseglob, extglob, globstar,
+// nullglob and failglob, or GLOBIGNORE, which turns dotglob on, or noglob is
+// set, or it sets IFS or a variable by a name an expansion builds, which may
+// be GLOBIGNORE (#224).
+func (r *results) globOpts() bool { return r.globOpt || r.ifs }
 
 // readIFS notes a bash script about to be read that names IFS, a line
 // continuation inside the name too, or BASH_ENV, the script a bash -c
 // sources first, which may set IFS. bash takes no IFS from the environment.
 // A name an expansion builds is noted where the parser assigns or forgets it.
 func (r *results) readIFS(script string) {
+	if r.ifs && r.globOpt {
+		return
+	}
+	if s := joinLines(script); strings.Contains(s, "shopt") || strings.Contains(s, "GLOBIGNORE") || strings.Contains(s, "SHELLOPTS") || setsNoglob(s) {
+		r.globOpt = true
+	}
 	if r.ifs {
 		return
 	}
@@ -170,6 +190,9 @@ func (r *results) readIFS(script string) {
 // the command itself, and a bash -c in it source that script first, which
 // may set IFS, and stele does not read it.
 func (r *results) bashEnv() {
+	if r.env("GLOBIGNORE") != "" || r.env("SHELLOPTS") != "" {
+		r.globOpt = true
+	}
 	if r.env("BASH_ENV") != "" {
 		r.ifs = true
 	}
@@ -401,4 +424,50 @@ func device(word string) bool {
 		return true
 	}
 	return len(base) == 4 && (strings.HasPrefix(base, "COM") || strings.HasPrefix(base, "LPT")) && '1' <= base[3] && base[3] <= '9'
+}
+
+// setsNoglob reports whether the script may set noglob, which stops bash
+// expanding any glob: it names noglob, or has set with an option cluster
+// holding f, or with an argument stele cannot read, which may be one, or a
+// command word stele cannot read, as $X -f, followed by such a cluster. It
+// reads the text, so a set in a function, a trap or a later command counts
+// wherever it runs, and drops the quotes and backslashes that bash removes, as
+// in s"e"t -f.
+func setsNoglob(script string) bool {
+	if strings.Contains(script, "noglob") {
+		return true
+	}
+	text := strings.NewReplacer(`"`, "", `'`, "", `\`, "").Replace(script)
+	if strings.Contains(text, "noglob") {
+		return true
+	}
+	if !strings.Contains(text, "set") && !strings.ContainsAny(text, "$`") {
+		return false
+	}
+	text = strings.NewReplacer("$(", "$ ", "${", "$ ", "(", " ", ")", " ", "{", " ", "}", " ").Replace(text)
+	cluster := func(a string) bool {
+		return (a[0] == '-' || a[0] == '+') && !strings.HasPrefix(a, "--") && strings.Contains(a, "f")
+	}
+	for _, c := range strings.FieldsFunc(text, func(r rune) bool { return strings.ContainsRune(";&|\n", r) }) {
+		toks := strings.Fields(c)
+		k := 0 // the command word: past the assignments before it
+		for k < len(toks) && nameLen(toks[k]) > 0 && strings.HasPrefix(toks[k][nameLen(toks[k]):], "=") {
+			k++
+		}
+		dynamic := k < len(toks) && strings.ContainsAny(toks[k], "$`")
+		for i, tok := range toks {
+			if dynamic && i > k && cluster(tok) {
+				return true
+			}
+			if tok != "set" {
+				continue
+			}
+			for _, a := range toks[i+1:] {
+				if strings.ContainsAny(a, "$`") || cluster(a) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }

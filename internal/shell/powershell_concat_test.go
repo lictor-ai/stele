@@ -2,6 +2,7 @@ package shell
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -530,5 +531,41 @@ func TestPowerShellCurlyHereStrings(t *testing.T) {
 	cmd := "$s = @" + lq + "\nx\n" + rd + "@; Set-Content f y"
 	if got, _ := PowerShellTargets(cmd, cwd); len(got) != 0 {
 		t.Errorf("mixed kinds: PowerShellTargets(%q) = %v; want none", cmd, got)
+	}
+}
+
+// A PowerShell command that sets GLOBIGNORE or SHELLOPTS, by a name it
+// builds too, changes what a glob matches in the bash -c it runs: the folder
+// of a cd * is unknown there, as when the bash script names them (#225, #226).
+func TestPowerShellBashGlobEnv(t *testing.T) {
+	env(t, map[string]string{})
+	cwd := t.TempDir()
+	for _, d := range []string{"sub", ".hid"} {
+		if err := os.Mkdir(filepath.Join(cwd, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const bash = `; bash -c 'cd *; rm f'`
+	want := []Target{{Path: filepath.Join(cwd, "sub", "f"), Kind: Remove}}
+	if got, unknown := PowerShellTargets(`bash -c 'cd *; rm f'`, cwd); !cmp.Equal(got, want) || unknown != 0 {
+		t.Errorf("plain: %v, unknown %d; want %v", got, unknown, want)
+	}
+	for _, command := range []string{
+		`$env:GLOBIGNORE = 'x'` + bash,
+		`$env:SHELLOPTS = 'noglob'` + bash,
+		`Set-Item env:GLOBIGNORE x` + bash,
+		`[Environment]::SetEnvironmentVariable('GLOB'+'IGNORE', 'x')` + bash,
+		`Set-Item ('env:GLOB'+'IGNORE') x` + bash,
+		`Set-Item $n x` + bash,
+	} {
+		if got, unknown := PowerShellTargets(command, cwd); len(got) != 0 || unknown == 0 {
+			t.Errorf("PowerShellTargets(%q) = %v, unknown %d; want none, unknown", command, got, unknown)
+		}
+	}
+	// Another variable leaves it known; one set after the bash -c does too.
+	for _, command := range []string{`$env:FOO = 'x'` + bash, `Set-Item ('env:F'+'OO') x` + bash, `bash -c 'cd *; rm f'; $env:GLOBIGNORE = 'x'`} {
+		if got, unknown := PowerShellTargets(command, cwd); !cmp.Equal(got, want) || unknown != 0 {
+			t.Errorf("PowerShellTargets(%q) = %v, unknown %d; want %v", command, got, unknown, want)
+		}
 	}
 }

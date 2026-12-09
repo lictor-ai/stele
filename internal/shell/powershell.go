@@ -2144,6 +2144,9 @@ func (p *psReader) nestedText(script string, bash bool) {
 		if p.res.foldIFS {
 			p.res.ifs = true
 		}
+		if p.res.foldGlob {
+			p.res.globOpt = true
+		}
 		if !readBash(p.res, script, p.dir, p.dirOK, p.depth, map[string]bool{}, p.res.folded) {
 			p.res.unknown++
 		}
