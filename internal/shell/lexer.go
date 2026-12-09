@@ -145,8 +145,17 @@ type heredoc struct {
 type word struct {
 	raw     string // as written
 	text    string
-	dynamic bool   // holds an expansion stele cannot resolve
-	glob    bool   // holds an unquoted * ? or [
+	dynamic bool // holds an expansion stele cannot resolve
+	glob    bool // holds an unquoted * ? or [, written or from an unquoted expansion
+	// pat is text as a glob matches it, each quotable character written
+	// quoted as its mark; "" when none was (#211). quoted holds their
+	// indexes in text while the word is read. blind is set when stele
+	// cannot write the glob: an unquoted expansion wrote a backslash, which
+	// bash's glob reads as an escape, or on Windows a backslash was quoted,
+	// a character to bash's glob but a separator to Git Bash's file calls.
+	pat     string
+	quoted  []int
+	blind   bool
 	procsub bool   // <(…) or >(…): a file descriptor, not a file
 	assign  string // NAME, when the word is NAME=value, NAME+=value or NAME[i]=value
 	value   string // the value, when assign is set and partial is not
@@ -156,6 +165,105 @@ type word struct {
 // plain reports whether the word is written as its text: no quote, no
 // expansion. Only a plain word can be a keyword.
 func (w word) plain() bool { return w.raw == w.text && !w.dynamic }
+
+// quotable are the characters a glob's matcher may read as special. In a
+// glob's pattern a quoted one is written as its mark, the byte one past its
+// index here: a quoted * ? [ or ] matches itself, and in a set a quoted ] closes
+// nothing, ! or ^ negates nothing and - makes no range, as in bash (#211).
+const quotable = "*?[]\\!^-"
+
+// unmark is the character the byte m marks, or 0 if it marks none.
+func unmark(m byte) byte {
+	if m >= 1 && int(m) <= len(quotable) {
+		return quotable[m-1]
+	}
+	return 0
+}
+
+// hasMarks reports whether s holds a byte that is a mark.
+func hasMarks(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if unmark(s[i]) != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// literal is s with each mark written as the character it marks.
+func literal(s string) string {
+	if !hasMarks(s) {
+		return s
+	}
+	b := []byte(s)
+	for i, c := range b {
+		if u := unmark(c); u != 0 {
+			b[i] = u
+		}
+	}
+	return string(b)
+}
+
+// marked is s with each of the characters in set written as its mark.
+func marked(s, set string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if strings.IndexByte(set, c) >= 0 {
+			b[i] = byte(strings.IndexByte(quotable, c) + 1)
+		}
+	}
+	return string(b)
+}
+
+// quote records the quotable characters b holds from n on as quoted. In a
+// path stele writes for one Git Bash writes with slashes, the home or the
+// directory on Windows, a backslash separates: stand is set for it.
+func (w *word) quote(b *strings.Builder, n int, stand bool) {
+	s := b.String()
+	for i := n; i < len(s); i++ {
+		if strings.IndexByte(quotable, s[i]) >= 0 && (!stand || s[i] != '\\') {
+			w.quoted = append(w.quoted, i)
+		}
+	}
+}
+
+// expanded writes v, a variable's value, to b. Quoted, its characters match
+// themselves in a glob; unquoted, bash globs its * ? and [, and reads a
+// backslash as an escape, unless stand is set as for quote.
+func (w *word) expanded(b *strings.Builder, v string, quoted, stand bool) {
+	n := b.Len()
+	b.WriteString(v)
+	switch {
+	case quoted:
+		w.quote(b, n, stand)
+	default:
+		if strings.ContainsAny(v, "*?[") {
+			w.glob = true
+		}
+		if !stand && strings.IndexByte(v, '\\') >= 0 {
+			w.blind = true
+		}
+	}
+}
+
+// pattern is w's glob as glob matches it: its text, with the characters
+// written quoted as their marks. ok is false when stele cannot write it: w is
+// blind, its text holds a byte that is a mark, or the text was cut other than
+// at its start, so the marks no longer line up.
+func (w word) pattern() (string, bool) {
+	if w.blind {
+		return "", false
+	}
+	if w.pat == "" {
+		return w.text, !hasMarks(w.text)
+	}
+	// An option's value, as --target-directory=x, is the end of the word.
+	n := len(w.pat) - len(w.text)
+	if n < 0 || literal(w.pat[n:]) != w.text {
+		return "", false
+	}
+	return w.pat[n:], true
+}
 
 type tokKind int
 
@@ -843,6 +951,7 @@ func (p *parser) readWord() word {
 				drop()
 			default:
 				b.WriteByte(p.src[p.i+1])
+				w.quote(&b, b.Len()-1, false)
 				p.i += 2
 			}
 		case '\'':
@@ -851,7 +960,9 @@ func (p *parser) readWord() word {
 				p.err = true
 				break
 			}
+			n := b.Len()
 			b.WriteString(p.src[p.i+1 : p.i+1+end])
+			w.quote(&b, n, false)
 			p.i += end + 2
 		case '"':
 			p.i++
@@ -880,14 +991,34 @@ func (p *parser) readWord() word {
 			w.value = w.text[end+1:]
 		}
 	}
-	// ~ or ~/… is the home directory; ~user/… is not known.
+	// ~ or ~/… is the home directory; ~user/… is not known. bash globs
+	// none of the home's characters.
 	if strings.HasPrefix(w.raw, "~") {
 		if home := p.home(); home != "" && (w.raw == "~" || w.raw[1] == '/') && p.res.expand(len(home)) {
+			var h strings.Builder
+			h.WriteString(home)
+			rest := w.quoted
+			w.quoted = nil
+			w.quote(&h, 0, windows)
+			for _, i := range rest {
+				w.quoted = append(w.quoted, i+len(home)-1)
+			}
 			w.text = home + w.text[1:]
 		} else {
 			w.dynamic = true
 		}
 	}
+	if w.glob && len(w.quoted) > 0 {
+		pat := []byte(w.text)
+		for _, i := range w.quoted {
+			if windows && pat[i] == '\\' {
+				w.blind = true
+			}
+			pat[i] = byte(strings.IndexByte(quotable, pat[i]) + 1)
+		}
+		w.pat = string(pat)
+	}
+	w.quoted = nil
 	return w
 }
 
@@ -900,6 +1031,8 @@ func crlfContinued(script string) bool { return strings.Contains(script, "\\\r\n
 // doubleQuoted reads the inside of "…", after the opening quote. drop drops
 // the line continuation at p.i.
 func (p *parser) doubleQuoted(b *strings.Builder, w *word, drop func()) {
+	n := b.Len() // where the characters not yet recorded as quoted start
+	defer func() { w.quote(b, n, false) }()
 	for p.i < len(p.src) && !p.err {
 		c := p.src[p.i]
 		switch c {
@@ -919,7 +1052,9 @@ func (p *parser) doubleQuoted(b *strings.Builder, w *word, drop func()) {
 			b.WriteByte(c)
 			p.i++
 		case '$':
-			p.dollar(b, w, true, drop)
+			w.quote(b, n, false)
+			p.dollar(b, w, true, drop) // records what it writes itself
+			n = b.Len()
 		case '`':
 			p.backtick(w)
 		default:
@@ -983,7 +1118,7 @@ func (p *parser) dollar(b *strings.Builder, w *word, quoted bool, drop func()) {
 		unsure := strings.Contains(name, "\\\n") && strings.IndexByte(name, '\'') >= 0
 		name = joinLines(name)
 		if n := nameLen(name); n == len(name) && name != "" {
-			p.expand(b, w, name)
+			p.expand(b, w, name, quoted)
 		} else {
 			// ${X=v} and ${X:=v} assign X; ${a[i++]} and ${s:i=1} are
 			// arithmetic.
@@ -994,9 +1129,11 @@ func (p *parser) dollar(b *strings.Builder, w *word, quoted bool, drop func()) {
 			w.dynamic = true
 		}
 	case c == '\'' && !quoted:
+		n := b.Len()
 		p.ansiC(b, w)
+		w.quote(b, n, false)
 	case nameStart(c):
-		p.expand(b, w, p.readName())
+		p.expand(b, w, p.readName(), quoted)
 	case strings.IndexByte("0123456789@*#?$!-", c) >= 0:
 		p.i++
 		w.dynamic = true
@@ -1038,8 +1175,8 @@ func (p *parser) readName() string {
 }
 
 // expand writes the value of variable name, from an assignment earlier in
-// the command or the environment.
-func (p *parser) expand(b *strings.Builder, w *word, name string) {
+// the command or the environment. quoted is set inside "…".
+func (p *parser) expand(b *strings.Builder, w *word, name string, quoted bool) {
 	if p.since > 0 && p.res.setAt[name] >= p.since {
 		w.dynamic = true // set in the group whose redirection this is
 		return
@@ -1062,7 +1199,7 @@ func (p *parser) expand(b *strings.Builder, w *word, name string) {
 			w.dynamic = true
 			return
 		}
-		b.WriteString(v)
+		w.expanded(b, v, quoted, windows && !ok)
 		return
 	case "OLDPWD":
 		w.dynamic = true
@@ -1073,6 +1210,7 @@ func (p *parser) expand(b *strings.Builder, w *word, name string) {
 		return
 	}
 	v, ok := p.vars[name]
+	stand := false
 	if !ok {
 		if p.dyn[allVars] || p.dyn[sourced] && name != "HOME" || p.folded(name) { // set by a source, or by the PowerShell command around this script
 			w.dynamic = true
@@ -1084,12 +1222,14 @@ func (p *parser) expand(b *strings.Builder, w *word, name string) {
 		}
 		v = p.res.env(name)
 		ok = v != ""
+		// Git Bash writes the home it gets with slashes.
+		stand = windows && name == "HOME"
 	}
 	if !ok || !p.res.expand(len(v)) {
 		w.dynamic = true
 		return
 	}
-	b.WriteString(v)
+	w.expanded(b, v, quoted, stand)
 }
 
 // ansiC reads $'…', after the $, decoding its escapes as bash 5.2 does
@@ -2117,7 +2257,7 @@ func (p *parser) copyTo(cmd string, args []word) {
 		}
 		names := []string{s.text}
 		if s.glob {
-			matches, ok := p.glob(s.text)
+			matches, ok := p.glob(s)
 			if !ok {
 				p.res.unknown++ // past a budget or not resolved: what it matches is not known
 				continue
@@ -2132,7 +2272,7 @@ func (p *parser) copyTo(cmd string, args []word) {
 			}
 			t := *dirWord
 			t.text = inDir(t.text, filepath.Base(n))
-			t.glob = false
+			t.glob, t.pat = false, ""
 			p.add(t, Copy)
 		}
 	}
@@ -2161,7 +2301,7 @@ func (p *parser) add(w word, k Kind) {
 		return
 	}
 	if w.glob && !w.dynamic {
-		matches, ok := p.glob(w.text)
+		matches, ok := p.glob(w)
 		if !ok {
 			p.res.unknown++ // past a budget or not resolved: what it matches is not known
 			return
@@ -2209,7 +2349,8 @@ func (p *parser) abs(w word) (string, bool) {
 // another name: on Windows it writes a control character or one of
 // " * : < > ? | in a name as U+F000 plus that character, as Windows forbids
 // them. A leading drive, C:, is not a name. pattern skips a glob's *, ? and
-// […], which match names rather than being written.
+// […], which match names rather than being written, and reads a mark as the
+// character it marks.
 func (p *parser) remapped(word string, pattern bool) bool {
 	if !windows {
 		return false
@@ -2230,6 +2371,9 @@ func (p *parser) remapped(word string, pattern bool) bool {
 					continue
 				}
 			}
+			if m := unmark(c); m != 0 {
+				c = m
+			}
 		}
 		if c < 0x20 || strings.IndexByte(`"*:<>?|`, c) >= 0 {
 			return true
@@ -2249,30 +2393,47 @@ var (
 	maxGlobSteps   = 5000
 )
 
-// glob expands a pattern, segment by segment, within the budgets of directory
-// entries and steps. ok is false past either, and for every glob after it;
-// once maxGlob files have matched; and when the pattern cannot be resolved, as
-// after a cd stele cannot follow: what it matches is not known, and the word
-// as written is not what bash uses (#208). No match returns none, and the
-// caller takes the word as written, as bash does.
-// As in bash, a name starting with a dot needs a pattern starting with one, and
-// a pattern ending in / matches directories only.
-func (p *parser) glob(pattern string) (matches []string, ok bool) {
+// glob expands the glob w, segment by segment, within the budgets of
+// directory entries and steps. ok is false past either, and for every glob
+// after it; once maxGlob files have matched; when the pattern cannot be
+// resolved, as after a cd stele cannot follow: what it matches is not known,
+// and the word as written is not what bash uses (#208); and when stele cannot
+// match it as bash does. No match returns none, and the caller takes the word
+// as written, as bash does.
+// As in bash, a name starting with a dot needs a pattern starting with one, a
+// pattern ending in / matches directories only, and a quoted character
+// matches itself (#211).
+func (p *parser) glob(w word) (matches []string, ok bool) {
 	if p.res.entries > maxGlobEntries || p.res.steps > maxGlobSteps {
 		return nil, false
 	}
-	abs, ok := p.abs(word{text: pattern})
+	pattern, ok := w.pattern()
+	if !ok {
+		return nil, false
+	}
+	full, ok := p.abs(word{text: pattern})
 	if !ok || p.res.globbed >= maxGlob {
 		return nil, false
+	}
+	// The * ? and [ of the directory the command runs in are characters,
+	// not the word's: resolved again against it with them marked. Only a
+	// relative pattern, whose path just copied the directory, scans it.
+	if p.dirOK && relative(pattern) && strings.ContainsAny(p.dir, "*?[") {
+		if hasMarks(p.dir) {
+			return nil, false
+		}
+		if full, ok = abs(marked(p.dir, "*?["), pattern, p.res); !ok {
+			return nil, false
+		}
 	}
 	// Fixed text Git Bash looks up under another name matches nothing: the
 	// word stays as written, and is unknown (#207).
 	if p.remapped(pattern, true) {
 		return nil, true
 	}
-	vol := filepath.VolumeName(abs)
+	vol := filepath.VolumeName(full)
 	sep := string(filepath.Separator)
-	rest := strings.TrimPrefix(abs[len(vol):], sep)
+	rest := strings.TrimPrefix(full[len(vol):], sep)
 	segs := strings.Split(rest, sep)
 	// The fixed segments before the first glob are a prefix of a clean path:
 	// taking it whole keeps a long path linear.
@@ -2283,7 +2444,7 @@ func (p *parser) glob(pattern string) (matches []string, ok bool) {
 	}
 	base := vol + sep
 	if first > 0 {
-		base += rest[:end-1]
+		base += literal(rest[:end-1])
 	}
 	if p.res.steps += first; p.res.steps > maxGlobSteps {
 		return nil, false
@@ -2317,7 +2478,7 @@ func (p *parser) glob(pattern string) (matches []string, ok bool) {
 				}
 				return nil, true
 			}
-			run := strings.Join(segs[i:j], sep)
+			run := literal(strings.Join(segs[i:j], sep))
 			for _, b := range bases {
 				if p.res.steps += j - i; p.res.steps > maxGlobSteps {
 					p.res.steps = maxGlobSteps + 1 // where a step at a time stops
@@ -2337,7 +2498,15 @@ func (p *parser) glob(pattern string) (matches []string, ok bool) {
 			}
 			continue
 		}
-		match := matchPattern(seg)
+		match, ok := matchPattern(seg)
+		if !ok {
+			return nil, false
+		}
+		// A pattern filepath.Match cannot read, which it would only say on
+		// the name its error is reached at: unknown, never no match.
+		if _, err := filepath.Match(match, ""); err != nil {
+			return nil, false
+		}
 		for _, b := range bases {
 			if p.res.steps++; p.res.steps > maxGlobSteps {
 				return nil, false
@@ -2404,21 +2573,28 @@ func child(dir, name string) string {
 
 // matchPattern writes one segment of a bash glob as filepath.Match reads it:
 // [!x] is its [^x], and a ] first in a set is a member, which it must be told
-// by an escape. Windows has no escape, so there such a set matches nothing. A [
-// with no closing ] stays as it is.
-func matchPattern(seg string) string {
-	if !strings.Contains(seg, "[") {
-		return seg
+// by an escape. A [ with no closing ] is a character, and a marked one the
+// character it marks (#211). Windows has no escape: there a * ? or [ is
+// written as a set of itself, and ok is false for a ] or - in a set, or a ^
+// first in one, which it cannot write.
+func matchPattern(seg string) (match string, ok bool) {
+	if !strings.Contains(seg, "[") && !hasMarks(seg) {
+		return seg, true
 	}
 	var b strings.Builder
 	for i := 0; i < len(seg); {
+		c := seg[i]
 		switch {
-		case seg[i] == '\\' && !windows && i+1 < len(seg):
+		case unmark(c) != 0:
+			char(&b, unmark(c))
+			i++
+			continue
+		case c == '\\' && !windows && i+1 < len(seg):
 			b.WriteString(seg[i : i+2])
 			i += 2
 			continue
-		case seg[i] != '[':
-			b.WriteByte(seg[i])
+		case c != '[':
+			b.WriteByte(c)
 			i++
 			continue
 		}
@@ -2439,7 +2615,7 @@ func matchPattern(seg string) string {
 			end++
 		}
 		if end >= len(seg) {
-			b.WriteByte('[')
+			char(&b, '[')
 			i++
 			continue
 		}
@@ -2447,13 +2623,55 @@ func matchPattern(seg string) string {
 		if negate {
 			b.WriteByte('^')
 		}
-		if member && !windows {
-			b.WriteByte('\\')
+		if member {
+			if windows {
+				return "", false
+			}
+			b.WriteString(`\]`)
+			set++
 		}
-		b.WriteString(seg[set : end+1])
+		for k := set; k < end; k++ {
+			m := unmark(seg[k])
+			switch {
+			case m == 0:
+				b.WriteByte(seg[k])
+			case !windows:
+				b.WriteByte('\\')
+				b.WriteByte(m)
+			case m == ']' || m == '-' || m == '^' && k == set && !negate:
+				return "", false
+			default:
+				b.WriteByte(m)
+			}
+		}
+		b.WriteByte(']')
 		i = end + 1
 	}
-	return b.String()
+	return b.String(), true
+}
+
+// char writes c, outside a set, as filepath.Match reads it as itself.
+func char(b *strings.Builder, c byte) {
+	switch {
+	case !windows && strings.IndexByte(quotable, c) >= 0:
+		b.WriteByte('\\')
+		b.WriteByte(c)
+	case windows && (c == '*' || c == '?' || c == '['):
+		b.WriteByte('[')
+		b.WriteByte(c)
+		b.WriteByte(']')
+	default:
+		b.WriteByte(c)
+	}
+}
+
+// relative reports whether abs resolves pattern against the directory: on
+// Windows, a word starting with a slash, a backslash or a drive is not.
+func relative(pattern string) bool {
+	if pattern == "" || pattern[0] == '/' {
+		return false
+	}
+	return !windows || pattern[0] != '\\' && (len(pattern) < 2 || pattern[1] != ':')
 }
 
 // home is the home directory ~ stands for, or "" when the command set it:
