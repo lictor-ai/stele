@@ -75,6 +75,7 @@ func Targets(command, cwd string) (ts []Target, unknown int) {
 		return nil, 1
 	}
 	r := &results{seen: map[string]int{}}
+	r.readIFS(command)
 	p := &parser{src: command, res: r, vars: map[string]string{}, dyn: map[string]bool{}, dir: clean(cwd), dirOK: cwd != ""}
 	p.list("")
 	return r.out, r.unknown
@@ -113,6 +114,17 @@ type results struct {
 	seq   int
 	setAt map[string]int
 	envs  map[string]string
+	// ifs is set once a bash script read names IFS: an assignment to it
+	// changes how bash splits every unquoted expansion after it (#224).
+	ifs bool
+}
+
+// readIFS notes a bash script about to be read that names IFS. bash takes
+// none from the environment.
+func (r *results) readIFS(script string) {
+	if !r.ifs && strings.Contains(script, "IFS") {
+		r.ifs = true
+	}
 }
 
 // env reads an environment variable once a command: on Windows each read

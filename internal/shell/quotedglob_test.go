@@ -80,6 +80,11 @@ func TestTargetsQuotedGlob(t *testing.T) {
 		// bash reads a backslash an unquoted expansion wrote in a glob as an
 		// escape: stele does not follow it, unknown.
 		{command: `X='a\b'; rm $X*`, unknown: 1},
+		// bash's classes in a set, which filepath.Match does not know.
+		{command: `rm [[:alpha:]]*`, unknown: 1},
+		{command: `rm [[.a.]]*`, unknown: 1},
+		{command: `rm [[=a=]]*`, unknown: 1},
+		{command: `rm [![:digit:]]x`, unknown: 1},
 	}
 	for _, tt := range tests {
 		if tt.os == "windows" && runtime.GOOS != "windows" || tt.os == "unix" && runtime.GOOS == "windows" {
@@ -139,5 +144,67 @@ func TestTargetsGlobInDirectory(t *testing.T) {
 		if unknown != 0 {
 			t.Errorf("Targets(%q): unknown = %d", tt.command, unknown)
 		}
+	}
+}
+
+// bash splits an unquoted expansion on IFS: a value holding a space, tab or
+// newline, or any unquoted expansion once the command names IFS, is unknown
+// as a path, never the value whole (#224). Checked against Git Bash 5.2.
+func TestTargetsSplitExpansion(t *testing.T) {
+	dir := t.TempDir()
+	for _, f := range []string{"a", "b", "a b", "a bc", "bb", "bx"} {
+		if err := os.WriteFile(filepath.Join(dir, f), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tests := []struct {
+		command string
+		want    []string // relative to dir
+		unknown int
+	}{
+		{command: `X='a b'; rm $X`, unknown: 1},
+		{command: `X='a b*'; rm $X`, unknown: 1},
+		{command: `X=' '; rm a$X*`, unknown: 1},
+		{command: `X='a  b'; rm $X`, unknown: 1},
+		{command: "X='a\tb'; rm $X; X='a\nb'; rm $X", unknown: 2},
+		{command: "X=$'a\tb'; rm $X", unknown: 1},
+		{command: `IFS=x; X=axb; rm $X`, unknown: 1},
+		{command: `X=a; IFS=x; rm $X`, unknown: 1},
+		{command: `X=a; bash -c 'IFS=x'; rm $X`, unknown: 1},
+		{command: `X=a; rm $X; IFS=x`, unknown: 1},
+		{command: `X='a b'; echo > $X`, unknown: 1},
+		{command: `X='a b'; cd $X; rm b`, unknown: 1},
+		{command: `X='a b'; cp a $X`, unknown: 1},
+		// Quoted, or as an assignment, the value is not split.
+		{command: `X='a b'; rm "$X"`, want: []string{"a b"}},
+		{command: `X='a b'; rm "$X"*`, want: []string{"a b", "a bc"}},
+		{command: `X='a b'; Y=$X; rm "$Y"`, want: []string{"a b"}},
+		{command: `X='a b'; rm Y=$X`, unknown: 1},
+		{command: `X=a; rm $X`, want: []string{"a"}},
+	}
+	for _, tt := range tests {
+		var want []Target
+		for _, f := range tt.want {
+			want = append(want, Target{Path: filepath.Join(dir, f), Kind: Remove})
+		}
+		got, unknown := Targets(tt.command, dir)
+		if tt.command == `X='a b'; cp a $X` {
+			want, got = nil, nil // cp's targets aside: only the unknown counts
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("Targets(%q) (-want +got):\n%s", tt.command, diff)
+		}
+		if unknown != tt.unknown {
+			t.Errorf("Targets(%q): unknown = %d, want %d", tt.command, unknown, tt.unknown)
+		}
+	}
+}
+
+// A directory holding a byte that is a mark makes a relative glob unknown:
+// its marks would read as quoted glob characters.
+func TestTargetsGlobMarkInDirectory(t *testing.T) {
+	cwd := filepath.Join(t.TempDir(), "a\x01b")
+	if got, unknown := Targets("rm *", cwd); len(got) != 0 || unknown != 1 {
+		t.Errorf("Targets(rm *) in %q = %v, unknown %d; want none, unknown 1", cwd, got, unknown)
 	}
 }

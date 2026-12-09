@@ -1932,11 +1932,12 @@ func TestTargetsCaps(t *testing.T) {
 		t.Errorf("bash -c past the nesting cap: %v, %d", got, unknown)
 	}
 	// A variable that holds itself, evaluated four times a level, stops at
-	// the budget of nested script read, well before the depth would.
+	// the budget of nested script read, well before the depth would. It is
+	// quoted: unquoted, bash splits a value with spaces, which is unknown.
 	start := time.Now()
 	for _, cmd := range []string{
-		"X='eval $X;eval $X;eval $X;eval $X'; eval $X",
-		`X='eval $X; bash -c "eval x"; sh -c "echo > a"; eval $X'; eval $X`,
+		`X='eval "$X";eval "$X";eval "$X";eval "$X"'; eval "$X"`,
+		`X='eval "$X"; bash -c "eval x"; sh -c "echo > a"; eval "$X"'; eval "$X"`,
 	} {
 		r := globRun(cmd, cwd)
 		if r.unknown == 0 || r.nested <= maxNested {

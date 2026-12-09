@@ -153,9 +153,14 @@ type word struct {
 	// cannot write the glob: an unquoted expansion wrote a backslash, which
 	// bash's glob reads as an escape, or on Windows a backslash was quoted,
 	// a character to bash's glob but a separator to Git Bash's file calls.
-	pat     string
-	quoted  []int
-	blind   bool
+	pat    string
+	quoted []int
+	blind  bool
+	// split is set when an unquoted expansion holds a space, tab or
+	// newline, or the command names IFS: bash splits the word in fields
+	// stele does not follow (#224). As an assignment, which bash does not
+	// split, the word is kept; as a path it is unknown.
+	split   bool
 	procsub bool   // <(…) or >(…): a file descriptor, not a file
 	assign  string // NAME, when the word is NAME=value, NAME+=value or NAME[i]=value
 	value   string // the value, when assign is set and partial is not
@@ -228,15 +233,19 @@ func (w *word) quote(b *strings.Builder, n int, stand bool) {
 }
 
 // expanded writes v, a variable's value, to b. Quoted, its characters match
-// themselves in a glob; unquoted, bash globs its * ? and [, and reads a
-// backslash as an escape, unless stand is set as for quote.
-func (w *word) expanded(b *strings.Builder, v string, quoted, stand bool) {
+// themselves in a glob; unquoted, bash globs its * ? and [, reads a
+// backslash as an escape, unless stand is set as for quote, and splits the
+// word on IFS: ifs is set when the command names IFS.
+func (w *word) expanded(b *strings.Builder, v string, quoted, stand, ifs bool) {
 	n := b.Len()
 	b.WriteString(v)
 	switch {
 	case quoted:
 		w.quote(b, n, stand)
 	default:
+		if ifs || strings.ContainsAny(v, " \t\n") {
+			w.split = true
+		}
 		if strings.ContainsAny(v, "*?[") {
 			w.glob = true
 		}
@@ -251,7 +260,7 @@ func (w *word) expanded(b *strings.Builder, v string, quoted, stand bool) {
 // blind, its text holds a byte that is a mark, or the text was cut other than
 // at its start, so the marks no longer line up.
 func (w word) pattern() (string, bool) {
-	if w.blind {
+	if w.blind || w.split {
 		return "", false
 	}
 	if w.pat == "" {
@@ -1008,6 +1017,9 @@ func (p *parser) readWord() word {
 			w.dynamic = true
 		}
 	}
+	if w.split && w.assign == "" {
+		w.dynamic = true
+	}
 	if w.glob && len(w.quoted) > 0 {
 		pat := []byte(w.text)
 		for _, i := range w.quoted {
@@ -1199,7 +1211,7 @@ func (p *parser) expand(b *strings.Builder, w *word, name string, quoted bool) {
 			w.dynamic = true
 			return
 		}
-		w.expanded(b, v, quoted, windows && !ok)
+		w.expanded(b, v, quoted, windows && !ok, p.res.ifs)
 		return
 	case "OLDPWD":
 		w.dynamic = true
@@ -1229,7 +1241,7 @@ func (p *parser) expand(b *strings.Builder, w *word, name string, quoted bool) {
 		w.dynamic = true
 		return
 	}
-	w.expanded(b, v, quoted, stand)
+	w.expanded(b, v, quoted, stand, p.res.ifs)
 }
 
 // ansiC reads $'…', after the $, decoding its escapes as bash 5.2 does
@@ -1537,6 +1549,7 @@ func readBash(res *results, script, dir string, dirOK bool, depth int, dyn, fold
 	if crlfContinued(script) {
 		return false
 	}
+	res.readIFS(script)
 	q := &parser{src: script, res: res, vars: map[string]string{}, dyn: dyn, fold: fold, dir: dir, dirOK: dirOK, depth: depth}
 	// A shell of its own: what it assigns is not this one's (#198).
 	setAt := res.setAt
@@ -1591,6 +1604,7 @@ func (p *parser) eval(args []word, inPipe bool) {
 		}
 		return
 	}
+	p.res.readIFS(b.String())
 	q := &parser{src: b.String(), res: p.res, vars: p.vars, dyn: p.dyn, fold: p.fold, dir: p.dir, dirOK: p.dirOK, depth: p.depth, since: p.since}
 	if !inPipe {
 		// What it assigns in a body here is unknown at the body's end. Its
@@ -2327,7 +2341,7 @@ func (p *parser) add(w word, k Kind) {
 // and the one the command starts in comes from the system.
 func (p *parser) resolve(w word) (string, bool) {
 	path, ok := p.abs(w)
-	if !ok || p.remapped(w.text, false) {
+	if !ok || w.split || p.remapped(w.text, false) {
 		return "", false
 	}
 	return path, true
@@ -2418,12 +2432,15 @@ func (p *parser) glob(w word) (matches []string, ok bool) {
 	// The * ? and [ of the directory the command runs in are characters,
 	// not the word's: resolved again against it with them marked. Only a
 	// relative pattern, whose path just copied the directory, scans it.
-	if p.dirOK && relative(pattern) && strings.ContainsAny(p.dir, "*?[") {
+	// A directory holding a byte that is a mark is unknown.
+	if p.dirOK && relative(pattern) {
 		if hasMarks(p.dir) {
 			return nil, false
 		}
-		if full, ok = abs(marked(p.dir, "*?["), pattern, p.res); !ok {
-			return nil, false
+		if strings.ContainsAny(p.dir, "*?[") {
+			if full, ok = abs(marked(p.dir, "*?["), pattern, p.res); !ok {
+				return nil, false
+			}
 		}
 	}
 	// Fixed text Git Bash looks up under another name matches nothing: the
@@ -2629,6 +2646,11 @@ func matchPattern(seg string) (match string, ok bool) {
 			}
 			b.WriteString(`\]`)
 			set++
+		}
+		// [:alpha:], [.a.] and [=a=] in a set are bash's classes, which
+		// filepath.Match does not know.
+		if members := seg[set:end]; strings.Contains(members, "[:") || strings.Contains(members, "[.") || strings.Contains(members, "[=") {
+			return "", false
 		}
 		for k := set; k < end; k++ {
 			m := unmark(seg[k])
