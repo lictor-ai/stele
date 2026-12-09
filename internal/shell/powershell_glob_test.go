@@ -250,9 +250,69 @@ func TestPowerShellGlobMatchBudget(t *testing.T) {
 	if r.unknown == 0 {
 		t.Error("no wildcard reported over the budget")
 	}
+	// A set's members are compared one by one: they count too.
+	set := "*[" + strings.Repeat("a", 2500) + "]"
+	r = psGlobRun(strings.Repeat("Remove-Item "+set+"; ", 20), dir)
+	if r.matched > maxGlobMatch+3*(len(set)+2)*212 {
+		t.Errorf("a set of 2,500: compared %d characters, budget %d", r.matched, maxGlobMatch)
+	}
+	if r.unknown == 0 {
+		t.Error("a set of 2,500: no wildcard reported over the budget")
+	}
 	// An ordinary wildcard costs about the names' length.
 	r = psGlobRun("Remove-Item *1", dir)
 	if r.matched > 4*50*210 || len(r.out) != 5 {
 		t.Errorf("*1: compared %d characters, %d targets", r.matched, len(r.out))
+	}
+}
+
+// Set-Content and Add-Content resolve the path they found as a wildcard
+// again, the directory's part too, as Windows PowerShell 5.1 does: a path
+// with [ in it is unknown to them, unless written with -LiteralPath. Other
+// cmdlets and > resolve it once (#210).
+func TestPowerShellSetContentResolvesTwice(t *testing.T) {
+	dir := t.TempDir()
+	for _, f := range []string{"q[1].txt", "q1.txt", "br[x]/in.txt", "brx/in.txt", "fx[1]/a.go", "fx1/a.go"} {
+		p := filepath.Join(dir, filepath.FromSlash(f))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fx := filepath.Join(dir, "fx[1]")
+	for _, tt := range []struct {
+		cmd, cwd string
+		want     []string
+		unknown  int
+	}{
+		{"Set-Content q?1?.txt y", dir, nil, 1},
+		{"Add-Content q?1?.txt y", dir, nil, 1},
+		{"Set-Content *1?.txt y", dir, nil, 1},
+		{"Set-Content br?x?\\in.txt y", dir, nil, 1},
+		{"Set-Content br?x?\\* y", dir, nil, 1},
+		{"New-Item 'q[1].txt'; Set-Content q?1?.txt y", dir, []string{"q[1].txt"}, 1},
+		{"Set-Content a.go y", fx, nil, 1},
+		{"Add-Content a.go y", fx, nil, 1},
+		{"Set-Content .\\a.go y", fx, nil, 1},
+		{"Set-Content -Path a.go y", fx, nil, 1},
+		// -LiteralPath: written as it is.
+		{"Set-Content -LiteralPath 'q[1].txt' y", dir, []string{"q[1].txt"}, 0},
+		{"Add-Content -LiteralPath 'q[1].txt' y", dir, []string{"q[1].txt"}, 0},
+		{"Set-Content -LiteralPath a.go y", fx, []string{"a.go"}, 0},
+		{"Set-Content q1.txt y", dir, []string{"q1.txt"}, 0},
+		// Resolved once.
+		{"Clear-Content q?1?.txt", dir, []string{"q[1].txt"}, 0},
+		{"Remove-Item q?1?.txt", dir, []string{"q[1].txt"}, 0},
+		{"'y' > q?1?.txt", dir, []string{"q[1].txt"}, 0},
+		{"'y' | Out-File q?1?.txt", dir, []string{"q[1].txt"}, 0},
+		{"Remove-Item a.go", fx, []string{"a.go"}, 0},
+		{"'y' > a.go", fx, []string{"a.go"}, 0},
+	} {
+		got, u := psFiles(t, tt.cmd, tt.cwd)
+		if !slices.Equal(got, tt.want) || u != tt.unknown {
+			t.Errorf("%s in %s: %q, unknown %d; want %q, %d", tt.cmd, filepath.Base(tt.cwd), got, u, tt.want, tt.unknown)
+		}
 	}
 }

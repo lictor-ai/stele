@@ -509,8 +509,9 @@ type psReader struct {
 
 // psWild is how a command takes a wildcard: force matches hidden entries too
 // (-Force); one takes the single match, as Out-File and > do, and never a
-// hidden one.
-type psWild struct{ force, one bool }
+// hidden one; twice resolves the path it found as a wildcard again, as
+// Set-Content and Add-Content do without -LiteralPath.
+type psWild struct{ force, one, twice bool }
 
 // psLoc is a location Push-Location saved.
 type psLoc struct {
@@ -1160,6 +1161,7 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 	switch kind {
 	case "set", "out":
 		if ps, lit := path(0); needPath(ps) {
+			p.wild.twice = kind == "set" && !lit
 			p.addAll(ps, Redirect, lit)
 		}
 	case "tee":
@@ -1724,6 +1726,23 @@ func (p *psReader) addTok(t psTok, k Kind, literal bool) {
 		p.glob(v, path, k)
 		return
 	}
+	p.add(path, k)
+}
+
+// add adds a path the command resolved. Set-Content and Add-Content resolve
+// it again as a wildcard, the current directory's part too, and write what
+// that matches: q[1].txt found by q?1?.txt, or a.go in a directory fx[1],
+// is written as q1.txt or fx1\a.go. A path with [ in it, on Unix with any
+// of * ? [, is unknown to them; -LiteralPath writes the path as it is (#210).
+func (p *psReader) add(path string, k Kind) {
+	chars := "*?["
+	if windows {
+		chars = "["
+	}
+	if p.wild.twice && strings.ContainsAny(path, chars) {
+		p.res.unknown++
+		return
+	}
 	p.res.add(path, k)
 }
 
@@ -1753,7 +1772,7 @@ func (p *psReader) glob(v, path string, k Kind) {
 			return
 		}
 		p.res.globbed++
-		p.res.add(m, k)
+		p.add(m, k)
 	}
 }
 
@@ -2049,7 +2068,7 @@ func (pt *psPattern) run(rs []rune, mode int, r *results) bool {
 				star, starN = pi, ni
 				pi++
 				continue
-			} else if t.one(rs[ni], mode) {
+			} else if t.one(rs[ni], mode, r) {
 				pi++
 				ni++
 				continue
@@ -2067,8 +2086,10 @@ func (pt *psPattern) run(rs []rune, mode int, r *results) bool {
 	return pi == len(pt.toks)
 }
 
-// one reports whether a token other than * matches c.
-func (t *psPatTok) one(c rune, mode int) bool {
+// one reports whether a token other than * matches c. A set's members are
+// counted as compared.
+func (t *psPatTok) one(c rune, mode int, r *results) bool {
+	r.matched += len(t.chars) + len(t.ranges)
 	switch t.op {
 	case '?':
 		return true
