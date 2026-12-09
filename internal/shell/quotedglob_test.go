@@ -289,3 +289,25 @@ func TestPowerShellBashEnvSet(t *testing.T) {
 		t.Errorf("PowerShellTargets(%q) = %v, unknown %d; want none, unknown 1", command, got, unknown)
 	}
 }
+
+// A PowerShell command that sets an environment variable it names only by
+// an expression may set BASH_ENV for a bash -c in it (#224).
+func TestPowerShellBashEnvComputed(t *testing.T) {
+	dir := t.TempDir()
+	for _, command := range []string{
+		`$n='BASH'+'_ENV'; Set-Item "env:$n" './e.sh'; bash -c 'Y=axb; rm $Y'`,
+		`$n='BASH'+'_ENV'; [Environment]::SetEnvironmentVariable($n, './e.sh'); bash -c 'Y=axb; rm $Y'`,
+		`Set-Item "env:$n" './e.sh'; bash -c 'Y=axb; rm $Y'`,
+		`$n='bash_env'; Set-Item "env:$n" './e.sh'; bash -c 'Y=axb; rm $Y'`,
+	} {
+		if got, unknown := PowerShellTargets(command, dir); len(got) != 0 || unknown != 1 {
+			t.Errorf("PowerShellTargets(%q) = %v, unknown %d; want none, unknown 1", command, got, unknown)
+		}
+	}
+	// A variable it names, not BASH_ENV, leaves the script's expansions known.
+	command := `$env:FOO = 'x'; bash -c 'Y=axb; rm $Y'`
+	want := []Target{{Path: filepath.Join(dir, "axb"), Kind: Remove}}
+	if got, unknown := PowerShellTargets(command, dir); !cmp.Equal(got, want) || unknown != 0 {
+		t.Errorf("PowerShellTargets(%q) = %v, unknown %d; want %v", command, got, unknown, want)
+	}
+}
