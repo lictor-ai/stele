@@ -1469,11 +1469,7 @@ func (p *parser) finish(c *command, inPipe bool) {
 	case "git":
 		p.gitAdd(args)
 	case "bash", "sh", "zsh", "dash", "ksh":
-		for _, a := range args {
-			if strings.HasPrefix(a.text, "-O") || strings.HasPrefix(a.text, "+O") {
-				p.res.globOpt = true // -O dotglob, as shopt -s
-			}
-		}
+		p.shellOptions(args)
 		if i, ok := shellScript(args); ok {
 			p.nestedShell(args[i])
 		}
@@ -2146,6 +2142,28 @@ func dotdotAfterGlob(text string) bool {
 	return false
 }
 
+// shellOptions notes the options of a bash, sh or such command, those before
+// its script or file, that change what a glob matches: -O or +O, as shopt, and
+// a single-dash cluster with f, as -f, -fc or -ef, which is set -f. -o noglob
+// is found by the text scan, as the whole command names it.
+func (p *parser) shellOptions(args []word) {
+	for i := 0; i < len(args); i++ {
+		t := args[i].text
+		switch {
+		case args[i].dynamic || len(t) < 2 || t[0] != '-' && t[0] != '+' || t == "--":
+			return
+		case strings.HasPrefix(t, "--"):
+			if t == "--rcfile" || t == "--init-file" {
+				i++
+			}
+		case strings.ContainsAny(t, "O") || t[0] == '-' && strings.Contains(t, "f"):
+			p.res.globOpt = true
+		case strings.ContainsAny(t, "o"):
+			i++
+		}
+	}
+}
+
 // optionLike reports whether the command would read the match m of the glob w
 // as an option: a name starting with -, or + for pushd. A pattern that does
 // not start with a wildcard only matches names starting as it does.
@@ -2383,8 +2401,8 @@ func (p *parser) copyTo(cmd string, args []word) {
 }
 
 // maxRoles is the most matches of a destination glob stele tries as each
-// destination: that many times the sources are added. Past it the matches
-// themselves are reported.
+// destination, and eachRole tries them only when the targets they add fit a
+// quarter of the room left. Past either the matches themselves are reported.
 const maxRoles = 8
 
 // eachRole reports cmd for every way bash may read the several matches ms of a
@@ -2392,7 +2410,11 @@ const maxRoles = 8
 // so each may be the destination, the others sources. base are the other
 // operands, the sources when dir is set, by -t.
 func (p *parser) eachRole(cmd string, base []word, ms []string, dir bool) {
-	if len(ms) > maxRoles {
+	// Each role adds the match into every other, a pair for each ordered two
+	// of the matches, and the sources into each: only while all that fits a
+	// quarter of the targets left, or later writes would not be seen.
+	n, b := len(ms), len(base)
+	if n > maxRoles || n*(n-1+b)+n+b > (maxTargets-len(p.res.out))/4 {
 		for _, s := range base {
 			if cmd == "mv" {
 				p.add(s, Remove)

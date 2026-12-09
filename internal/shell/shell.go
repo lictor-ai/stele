@@ -405,28 +405,42 @@ func device(word string) bool {
 
 // setsNoglob reports whether the script may set noglob, which stops bash
 // expanding any glob: it names noglob, or has set with an option cluster
-// holding f, or with an argument stele cannot read, which may be one. It reads
-// the text, so a set in a function, a trap or a later command counts wherever
-// it runs.
+// holding f, or with an argument stele cannot read, which may be one, or a
+// command word stele cannot read, as $X -f, followed by such a cluster. It
+// reads the text, so a set in a function, a trap or a later command counts
+// wherever it runs, and drops the quotes and backslashes that bash removes, as
+// in s"e"t -f.
 func setsNoglob(script string) bool {
 	if strings.Contains(script, "noglob") {
 		return true
 	}
-	if !strings.Contains(script, "set") {
+	text := strings.NewReplacer(`"`, "", `'`, "", `\`, "").Replace(script)
+	if strings.Contains(text, "noglob") {
+		return true
+	}
+	if !strings.Contains(text, "set") && !strings.ContainsAny(text, "$`") {
 		return false
 	}
-	cmds := strings.FieldsFunc(script, func(r rune) bool { return strings.ContainsRune(";&|\n(){}", r) })
-	for _, c := range cmds {
-		toks := strings.FieldsFunc(c, func(r rune) bool { return r == ' ' || r == '\t' || r == '"' || r == '\'' })
+	text = strings.NewReplacer("$(", "$ ", "${", "$ ", "(", " ", ")", " ", "{", " ", "}", " ").Replace(text)
+	cluster := func(a string) bool {
+		return (a[0] == '-' || a[0] == '+') && !strings.HasPrefix(a, "--") && strings.Contains(a, "f")
+	}
+	for _, c := range strings.FieldsFunc(text, func(r rune) bool { return strings.ContainsRune(";&|\n", r) }) {
+		toks := strings.Fields(c)
+		k := 0 // the command word: past the assignments before it
+		for k < len(toks) && nameLen(toks[k]) > 0 && strings.HasPrefix(toks[k][nameLen(toks[k]):], "=") {
+			k++
+		}
+		dynamic := k < len(toks) && strings.ContainsAny(toks[k], "$`")
 		for i, tok := range toks {
+			if dynamic && i > k && cluster(tok) {
+				return true
+			}
 			if tok != "set" {
 				continue
 			}
 			for _, a := range toks[i+1:] {
-				if strings.ContainsAny(a, "$`\\") {
-					return true
-				}
-				if (a[0] == '-' || a[0] == '+') && !strings.HasPrefix(a, "--") && strings.Contains(a, "f") {
+				if strings.ContainsAny(a, "$`") || cluster(a) {
 					return true
 				}
 			}
