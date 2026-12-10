@@ -2120,6 +2120,9 @@ func (p *parser) cd(pushd bool, args []word) {
 		p.dir = to
 	} else {
 		p.dirOK = false
+		if dropsDir(p.dir, w.text) {
+			p.res.over = true // a directory too long to follow
+		}
 	}
 }
 

@@ -1912,6 +1912,9 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 			p.dir, p.loc = d, ""
 		} else {
 			p.dirOK = false
+			if dropsDir(p.dir, v) {
+				p.res.over = true // a directory too long to follow
+			}
 		}
 	case "popd":
 		if n := len(p.stack); n > 0 {

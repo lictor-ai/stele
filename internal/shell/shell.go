@@ -342,6 +342,13 @@ const (
 	maxJoined = maxExpand
 )
 
+// dropsDir reports whether a directory cd moves to, written v from dir, is
+// dropped for its length: its value is known, so the rest of the command,
+// whose relative paths it decides, is not read (D101).
+func dropsDir(dir, v string) bool {
+	return len(v) > maxPath || len(dir)+len(v)+1 > maxPath
+}
+
 // short returns path if it is no longer than maxPath, else not ok.
 func short(path string) (string, bool) {
 	if len(path) > maxPath {
