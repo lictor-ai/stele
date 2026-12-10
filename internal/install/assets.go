@@ -94,6 +94,25 @@ var refuseMessage string
 
 var refuseTemplate = template.Must(template.New("refuse-message").Parse(refuseMessage))
 
+// overMessage is what the user (or, for an agent that cannot ask, the agent)
+// reads when a shell command is more than stele reads in full (D101).
+//
+//go:embed assets/over-message.tmpl
+var overMessage string
+
+var overTemplate = template.Must(template.New("over-message").Parse(overMessage))
+
+// AskOverMessage is the ask for a shell command stele did not read in full:
+// too many files, too long or too complex (#229). For an agent that cannot
+// ask, it is the refusal: split the command.
+func AskOverMessage(w adapter.Words) string {
+	var b strings.Builder
+	if err := overTemplate.Execute(&b, struct{ Words adapter.Words }{w}); err != nil {
+		panic(err) // the template is compiled in and tested
+	}
+	return strings.TrimSpace(b.String())
+}
+
 // AskMessage renders the prompt for a write to path, one of stele's own
 // files, w naming the agent. For an agent that cannot ask, it is the
 // refusal the agent reads.

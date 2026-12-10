@@ -2,6 +2,8 @@ package shell
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -37,5 +39,61 @@ func TestReadOver(t *testing.T) {
 	}
 	if !Read(strings.Repeat("x", maxCommand+1), cwd).Over || !ReadPowerShell(strings.Repeat("x", maxCommand+1), cwd).Over {
 		t.Error("a command too long to read is not Over")
+	}
+}
+
+// Matches past the 1,000 a command's globs may take are dropped, and the
+// read says so, though there are fewer than maxTargets different files (#229).
+func TestReadOverGlob(t *testing.T) {
+	cwd := t.TempDir()
+	mk(t, cwd, "d", 60)
+	star := func(n int, sep, pre string) string { return pre + strings.Repeat("d/*"+sep, n) }
+	for _, c := range []struct {
+		name, bash, ps string
+		over           bool
+	}{
+		{"within the budget", star(16, " ", "sed -i s/a/b/ "), star(16, ",", "Remove-Item ") + "x", false},
+		{"past it", star(17, " ", "sed -i s/a/b/ "), star(17, ",", "Remove-Item ") + "x", true},
+	} {
+		if got := Read(c.bash, cwd); got.Over != c.over {
+			t.Errorf("bash %s: Over = %v, want %v (%d targets, %d unknown)", c.name, got.Over, c.over, len(got.Targets), got.Unknown)
+		}
+		if got := ReadPowerShell(c.ps, cwd); got.Over != c.over {
+			t.Errorf("PowerShell %s: Over = %v, want %v (%d targets, %d unknown)", c.name, got.Over, c.over, len(got.Targets), got.Unknown)
+		}
+	}
+}
+
+// mk makes n files in the folder dir under cwd.
+func mk(t *testing.T, cwd, dir string, n int) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(cwd, dir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for i := range n {
+		if err := os.WriteFile(filepath.Join(cwd, dir, fmt.Sprintf("f%02d", i)), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// A command with a CR LF line continuation is not read at all (#229).
+func TestReadOverCRLF(t *testing.T) {
+	if !Read("echo x \\\r\n > a.go", t.TempDir()).Over {
+		t.Error("a CR LF continuation is not Over")
+	}
+	if !Read("eval 'echo x \\\r\n > a.go'", t.TempDir()).Over {
+		t.Error("an eval with a CR LF continuation is not Over")
+	}
+}
+
+// A word whose value is unknown, or a path too long, is plain unknown: the
+// rest of the command is read (#229).
+func TestReadNotOver(t *testing.T) {
+	cwd := t.TempDir()
+	for _, command := range []string{"echo x > $RANDOM/a.go", "echo x > " + strings.Repeat("a/", maxPath) + "x", "echo $(date) > a.go"} {
+		if got := Read(command, cwd); got.Over || got.Unknown == 0 && len(got.Targets) == 0 {
+			t.Errorf("%.40q: Over = %v, %d unknown, %d targets", command, got.Over, got.Unknown, len(got.Targets))
+		}
 	}
 }

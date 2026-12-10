@@ -415,8 +415,13 @@ func TestHookBashAfter(t *testing.T) {
 	}
 }
 
-// 13. A command with more targets than stele reads asks, as the rest may be
-// one of stele's own files or one a rule covers (#229, D101).
+// iexOf nests script in one more level of PowerShell iex.
+func iexOf(script string) string { return "iex '" + strings.ReplaceAll(script, "'", "''") + "'" }
+
+// 13. A command stele did not read in full asks, as the rest may be one of
+// stele's own files or one a rule covers (#229, D101): more targets than it
+// keeps, a command too long, one with a CR LF line continuation, and one
+// that runs past a budget of depth, nested scripts or expansion.
 func TestHookBashOverTargets(t *testing.T) {
 	root := project(t, hookRules)
 	clock(t, time.Now())
@@ -426,6 +431,11 @@ func TestHookBashOverTargets(t *testing.T) {
 	}
 	bashTouch := "touch " + strings.Join(names, " ")
 	psTouch := "ni " + strings.Join(names, ",") + " -Force"
+	deep := "echo x"
+	for range 20 {
+		deep = iexOf(deep)
+	}
+	big := strings.Repeat("a", 100<<10)
 	ev := adapter.Event{Kind: adapter.PreShell, SessionID: "s1", PromptID: "p1", Cwd: root}
 	ps := ev
 	ps.Dialect = adapter.PowerShell
@@ -434,28 +444,68 @@ func TestHookBashOverTargets(t *testing.T) {
 		ev      adapter.Event
 		command string
 		ask     bool
+		deny    bool
 	}{
-		{"bash: 64 targets", ev, bashTouch, false},
-		{"bash: past 64, a redirect a rule covers", ev, bashTouch + "; echo x > internal/secret.go", true},
-		{"bash: past 64, a duplicate", ev, bashTouch + "; echo x > a00", false},
-		{"PowerShell: 64 targets", ps, psTouch, false},
-		{"PowerShell: past 64, a redirect a rule covers", ps, psTouch + "; 'x' > internal/secret.go", true},
-		{"PowerShell: past 64, a duplicate", ps, psTouch + "; 'x' > a00", false},
+		{"bash: 64 targets", ev, bashTouch, false, false},
+		{"bash: past 64, a redirect a rule covers", ev, bashTouch + "; echo x > internal/secret.go", true, false},
+		{"bash: past 64, a duplicate", ev, bashTouch + "; echo x > a00", false, false},
+		{"bash: a deny among those read wins", ev, "echo x > a.go; " + bashTouch, false, true},
+		{"bash: too long", ev, "echo " + strings.Repeat("x", 256<<10), true, false},
+		{"bash: CR LF continuation", ev, "echo x \\\r\n > internal/secret.go", true, false},
+		{"bash: too deep", ev, strings.Repeat("$(", 20) + "true" + strings.Repeat(")", 20) + "; echo x > out.txt", true, false},
+		{"bash: too many nested scripts", ev, strings.Repeat("eval :;", 1100) + "eval 'echo x > internal/secret.go'", true, false},
+		{"bash: too much expanded", ev, "X=" + big + "; echo " + strings.Repeat("$X", 12) + "; echo x > out.txt", true, false},
+		{"PowerShell: 64 targets", ps, psTouch, false, false},
+		{"PowerShell: past 64, a redirect a rule covers", ps, psTouch + "; 'x' > internal/secret.go", true, false},
+		{"PowerShell: past 64, a duplicate", ps, psTouch + "; 'x' > a00", false, false},
+		{"PowerShell: a deny among those read wins", ps, "'x' > a.go; " + psTouch, false, true},
+		{"PowerShell: too long", ps, "echo " + strings.Repeat("x", 256<<10), true, false},
+		{"PowerShell: too deep", ps, deep + "; 'x' > internal/secret.go", true, false},
+		{"PowerShell: too many nested scripts", ps, strings.Repeat("iex ':';", 1100) + "iex 'x'; 'x' > out.txt", true, false},
+		{"PowerShell: too much expanded", ps, "$x='" + big + "'; " + strings.Repeat(`$y = "$x"; `, 12) + "'x' > out.txt", true, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			c.ev.Command = c.command
 			a := beforeBash(c.ev, adapter.Switches{})
-			if a.Deny {
-				t.Fatalf("denied: %+v", a)
+			if a.Deny != c.deny {
+				t.Fatalf("deny = %v, want %v: %+v", a.Deny, c.deny, a)
+			}
+			if c.deny {
+				if a.Ask != "" {
+					t.Errorf("a deny also asks: %s", a.Ask)
+				}
+				return
 			}
 			if (a.Ask != "") != c.ask {
 				t.Fatalf("ask = %q, want an ask: %v", a.Ask, c.ask)
 			}
-			if c.ask {
-				if !strings.Contains(a.Ask, overNote) || len(a.Ask) > install.MaxMessage {
-					t.Errorf("the ask does not say targets were dropped, or is too long (%d):\n%s", len(a.Ask), a.Ask)
-				}
+			if c.ask && (!strings.Contains(a.Ask, "more than stele can read in full") || len(a.Ask) > install.MaxMessage) {
+				t.Errorf("the ask does not say the command is more than stele reads, or is too long (%d):\n%s", len(a.Ask), a.Ask)
 			}
 		})
+	}
+}
+
+// 14. For an agent that cannot ask (Codex), the refusal tells it to split
+// the command, not to give up (D101).
+func TestHookBashOverNoAsk(t *testing.T) {
+	root := project(t, hookRules)
+	clock(t, time.Now())
+	var names []string
+	for i := range 65 {
+		names = append(names, fmt.Sprintf("a%02d", i))
+	}
+	ev := adapter.Event{Kind: adapter.PreShell, SessionID: "s1", PromptID: "p1", Cwd: root, Command: "touch " + strings.Join(names, " ")}
+	msg := install.AskOverMessage(adapter.Words{Agent: "Codex", Shell: "shell", NoAsk: true})
+	for _, want := range []string{"Split it into smaller commands", "64 files or fewer"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("the refusal lacks %q:\n%s", want, msg)
+		}
+	}
+	if strings.Contains(msg, "Do not try another way") || !strings.Contains(msg, "shell command") {
+		t.Errorf("the refusal:\n%s", msg)
+	}
+	if a := beforeBash(ev, adapter.Switches{}); !strings.Contains(a.Ask, "more than stele can read in full") {
+		t.Errorf("no over ask: %+v", a)
 	}
 }

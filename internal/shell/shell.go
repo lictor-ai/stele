@@ -88,7 +88,7 @@ type Result struct {
 // Read is Targets for bash with the cost of the read made known: see Result.
 func Read(command, cwd string) Result {
 	if len(command) > maxCommand || crlfContinued(command) {
-		return Result{Unknown: 1, Over: len(command) > maxCommand}
+		return Result{Unknown: 1, Over: true} // not read at all
 	}
 	r := readCommand(command, cwd, false)
 	return Result{r.out, r.unknown, r.over}
@@ -124,7 +124,11 @@ type results struct {
 	out     []Target
 	seen    map[string]int // path to its index in out
 	unknown int
-	over    bool // a target was dropped: a new one past maxTargets (#229)
+	// over is set when part of the command was not read: a new target past
+	// maxTargets, matches past a glob budget, or the rest of a command past
+	// a budget of depth, nested scripts, expansion or copied directories. A
+	// word whose value is unknown does not set it (#229, D101).
+	over bool
 	globbed int // files matched by globs
 	entries int // directory entries globs read
 	steps   int // directories globs opened and fixed path segments they walked
@@ -240,10 +244,15 @@ const readCost = 256
 // bound the work. It reports whether the script is within the budget.
 func (r *results) reread(n int) bool {
 	if r.nested > maxNested {
+		r.over = true
 		return false
 	}
 	r.nested += n + readCost
-	return r.nested <= maxNested
+	if r.nested > maxNested {
+		r.over = true
+		return false
+	}
+	return true
 }
 
 // expand counts n bytes of a variable's value about to be written into a
@@ -261,6 +270,7 @@ func (r *results) expand(n int) bool {
 	}
 	if n > maxExpand-r.grown {
 		r.grown = maxExpand + 1 // spent
+		r.over = true
 		r.unknown++
 		return false
 	}
@@ -417,6 +427,7 @@ func (r *results) isDir(path string) (dir, known bool) {
 func (r *results) join(n int) bool {
 	if r.joined > maxJoined-n {
 		r.joined = maxJoined + 1
+		r.over = true
 		return false
 	}
 	r.joined += n

@@ -329,6 +329,7 @@ func (p *parser) list(term string) {
 	}()
 	if p.depth > maxDepth {
 		p.err = true
+		p.res.over = true // what follows is not read
 		return
 	}
 	var c command
@@ -1229,6 +1230,7 @@ func (p *parser) expand(b *strings.Builder, w *word, name string, quoted bool) {
 			return
 		}
 		if p.res.grown > maxExpand { // spent: not even looked up
+			p.res.over = true
 			w.dynamic = true
 			return
 		}
@@ -1557,6 +1559,7 @@ func readBash(res *results, script, dir string, dirOK bool, depth int, dyn, fold
 		return false
 	}
 	if crlfContinued(script) {
+		res.over = true // not read
 		return false
 	}
 	res.bashEnv()
@@ -1581,6 +1584,7 @@ func readBash(res *results, script, dir string, dirOK bool, depth int, dyn, fold
 func (p *parser) eval(args []word, inPipe bool) {
 	if p.res.nested > maxNested {
 		p.res.unknown++ // past the budget of nested scripts: not read
+		p.res.over = true
 		return
 	}
 	// The string's length first: it is counted against the budget before
@@ -1615,6 +1619,7 @@ func (p *parser) eval(args []word, inPipe bool) {
 	}
 	if crlfContinued(b.String()) {
 		p.res.unknown++
+		p.res.over = true // not read
 		if !inPipe {
 			p.forgetAll() // it may set any variable
 		}
@@ -2676,6 +2681,7 @@ var (
 // matches itself (#211).
 func (p *parser) glob(w word) (matches []string, ok bool) {
 	if p.res.entries > maxGlobEntries || p.res.steps > maxGlobSteps {
+		p.res.over = true
 		return nil, false
 	}
 	pattern, ok := w.pattern()
@@ -2683,7 +2689,11 @@ func (p *parser) glob(w word) (matches []string, ok bool) {
 		return nil, false
 	}
 	full, ok := p.abs(word{text: pattern})
-	if !ok || p.res.globbed >= maxGlob {
+	if !ok {
+		return nil, false
+	}
+	if p.res.globbed >= maxGlob {
+		p.res.over = true
 		return nil, false
 	}
 	// The * ? and [ of the directory the command runs in are characters,
@@ -2721,6 +2731,7 @@ func (p *parser) glob(w word) (matches []string, ok bool) {
 		base += literal(rest[:end-1])
 	}
 	if p.res.steps += first; p.res.steps > maxGlobSteps {
+		p.res.over = true
 		return nil, false
 	}
 	bases := []string{base}
@@ -2748,6 +2759,7 @@ func (p *parser) glob(w word) (matches []string, ok bool) {
 				}
 				if p.res.steps += n * len(bases); p.res.steps > maxGlobSteps {
 					p.res.steps = maxGlobSteps + 1 // where a step at a time stops
+					p.res.over = true
 					return nil, false
 				}
 				return nil, true
@@ -2756,6 +2768,7 @@ func (p *parser) glob(w word) (matches []string, ok bool) {
 			for _, b := range bases {
 				if p.res.steps += j - i; p.res.steps > maxGlobSteps {
 					p.res.steps = maxGlobSteps + 1 // where a step at a time stops
+					p.res.over = true
 					return nil, false
 				}
 				c := child(b, run)
@@ -2783,6 +2796,7 @@ func (p *parser) glob(w word) (matches []string, ok bool) {
 		}
 		for _, b := range bases {
 			if p.res.steps++; p.res.steps > maxGlobSteps {
+				p.res.over = true
 				return nil, false
 			}
 			f, err := os.Open(b)
@@ -2792,6 +2806,7 @@ func (p *parser) glob(w word) (matches []string, ok bool) {
 			es, _ := f.ReadDir(maxGlobEntries - p.res.entries + 1)
 			f.Close()
 			if p.res.entries += len(es); p.res.entries > maxGlobEntries {
+				p.res.over = true
 				return nil, false
 			}
 			for _, e := range es {
@@ -2810,6 +2825,7 @@ func (p *parser) glob(w word) (matches []string, ok bool) {
 	sort.Strings(bases)
 	if room := maxGlob - p.res.globbed; len(bases) > room {
 		bases = bases[:room] // more than maxTargets: the rest are not seen anyway
+		p.res.over = true    // but they are dropped: globbed counts duplicates
 	}
 	p.res.globbed += len(bases)
 	return bases, true
