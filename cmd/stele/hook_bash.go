@@ -21,11 +21,12 @@ import (
 // write does (#52). stele reads the command; it never runs it, and a
 // command that writes nothing costs a parse.
 func beforeBash(ev adapter.Event, sw adapter.Switches) adapter.Answer {
-	read := shell.Targets
+	read := shell.Read
 	if ev.Dialect == adapter.PowerShell {
-		read = shell.PowerShellTargets // Codex's shell on Windows (D77)
+		read = shell.ReadPowerShell // Codex's shell on Windows (D77)
 	}
-	targets, _ := read(ev.Command, ev.Cwd)
+	res := read(ev.Command, ev.Cwd)
+	targets := res.Targets
 	var asks, unchecked, roots []string
 	folders := 0 // asks for a folder that holds stele's signing key
 	rels := map[string][]string{}
@@ -72,10 +73,15 @@ func beforeBash(ev adapter.Event, sw adapter.Switches) adapter.Answer {
 		if folders == len(asks) {
 			ask = install.AskKeyFolderMessage
 		}
-		a.Ask = ask(agent.Words(), showPath(strings.Join(asks, ", ")))
+		a.Ask = ask(agent.Words(), showPath(shownPaths(asks)))
 	}
 	if !a.Deny && len(unchecked) > 0 {
 		a.Ask = joinNotes(a.Ask, install.AskUncheckedMessage(agent.Words(), showPath(shownPaths(unchecked))))
+	}
+	// A command stele did not read in full may hold a write it never saw: ask
+	// (D101). A deny above wins, and this follows when it runs again.
+	if !a.Deny && res.Over {
+		a.Ask = joinNotes(a.Ask, install.AskOverMessage(agent.Words()))
 	}
 	return a
 }

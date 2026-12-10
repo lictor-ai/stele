@@ -49,8 +49,15 @@ import (
 // $PSHOME, unknown variables, paths bound from the pipeline, any other
 // Invoke-Expression, Start-Process and scripts are unknown or not seen.
 func PowerShellTargets(command, cwd string) (ts []Target, unknown int) {
+	r := ReadPowerShell(command, cwd)
+	return r.Targets, r.Unknown
+}
+
+// ReadPowerShell is PowerShellTargets with the cost of the read made known:
+// see Result.
+func ReadPowerShell(command, cwd string) Result {
 	if len(command) > maxCommand {
-		return nil, 1
+		return Result{Unknown: 1, Over: true}
 	}
 	r := &results{seen: map[string]int{}}
 	// A bash -c in it sources BASH_ENV first, which the command may set
@@ -67,7 +74,7 @@ func PowerShellTargets(command, cwd string) (ts []Target, unknown int) {
 		p = &psReader{res: r, vars: map[string]string{}, set: map[string]bool{}, dir: clean(cwd), dirOK: cwd != ""}
 		p.run(command)
 	}
-	return r.out, r.unknown
+	return Result{r.out, r.unknown, r.over}
 }
 
 // psKind is what a token is.
@@ -803,6 +810,7 @@ func (p *psReader) lookup(name string) (string, bool) {
 		return v, true
 	}
 	if p.res.grown > maxExpand {
+		p.res.over = true
 		return "", false
 	}
 	var v string
@@ -1589,6 +1597,7 @@ func (p *psReader) groups(g psTok, depth int) {
 func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 	if (kind == "iex" || kind == "pwsh" || kind == "bash" || kind == "wsl" || kind == "cmd") && p.res.nested > maxNested {
 		p.res.unknown++ // past the budget of nested scripts: not read
+		p.res.over = true
 		if kind == "iex" {
 			p.unknownItem() // and it may set any variable
 		}
@@ -1903,6 +1912,9 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 			p.dir, p.loc = d, ""
 		} else {
 			p.dirOK = false
+			if dropsDir(p.dir, v) {
+				p.res.over = true // a directory too long to follow
+			}
 		}
 	case "popd":
 		if n := len(p.stack); n > 0 {
@@ -2001,6 +2013,9 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 		if len(script) == 1 {
 			v, ok = p.value(script[0])
 		}
+		if p.depth >= maxDepth {
+			p.res.over = true // not read
+		}
 		if !ok || p.depth >= maxDepth || !p.res.reread(len(v)) {
 			p.res.unknown++ // from the pipeline, or what stele cannot know
 			p.unknownItem() // and it may set any variable (#226)
@@ -2011,6 +2026,7 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 		for _, inner := range l.statements(false) {
 			if p.res.nested > maxNested {
 				p.res.unknown++ // past the budget: the rest is not read
+				p.res.over = true
 				p.unknownItem()
 				break
 			}
@@ -2131,6 +2147,9 @@ func (p *psReader) nested(script []psTok, bash bool) {
 
 // nestedText reads a nested shell's script, in the directory as it is.
 func (p *psReader) nestedText(script string, bash bool) {
+	if p.depth >= maxDepth {
+		p.res.over = true // not read
+	}
 	if p.depth >= maxDepth || !p.dirOK {
 		p.res.unknown++
 		return
@@ -2404,6 +2423,7 @@ func (p *psReader) glob(v, path string, k Kind) {
 	for _, m := range matches {
 		if p.res.globbed >= maxGlob {
 			p.res.unknown++
+			p.res.over = true
 			return
 		}
 		p.res.globbed++
@@ -2435,6 +2455,7 @@ var maxGlobMatch = 1 << 22
 func (r *results) step(n int) bool {
 	if r.steps += n; r.steps > maxGlobSteps {
 		r.steps = maxGlobSteps + 1 // where a step at a time stops
+		r.over = true
 		return false
 	}
 	return true
@@ -2449,6 +2470,7 @@ func (r *results) step(n int) bool {
 func (p *psReader) wildcard(abs string) (matches []string, ok bool) {
 	r := p.res
 	if r.entries > maxGlobEntries || r.steps > maxGlobSteps || r.matched > maxGlobMatch {
+		r.over = true
 		return nil, false
 	}
 	vol := filepath.VolumeName(abs)
@@ -2521,6 +2543,7 @@ func (p *psReader) wildcard(abs string) (matches []string, ok bool) {
 			es, _ := f.ReadDir(maxGlobEntries - r.entries + 1)
 			f.Close()
 			if r.entries += len(es); r.entries > maxGlobEntries {
+				r.over = true
 				return nil, false
 			}
 			for _, e := range es {
@@ -2658,7 +2681,11 @@ const (
 // set match one UTF-16 unit, so a name with a character outside the BMP is
 // not known to them.
 func (pt *psPattern) match(name string, r *results) (m, ok bool) {
-	if r.matched > maxGlobMatch || !utf8.ValidString(name) {
+	if r.matched > maxGlobMatch {
+		r.over = true
+		return false, false
+	}
+	if !utf8.ValidString(name) {
 		return false, false
 	}
 	rs := []rune(name)
