@@ -44,7 +44,12 @@ import (
 // nested bash too: by assignment, any cmdlet on env: or variable:,
 // Set-Variable and its kin, foreach, [Environment]::SetEnvironmentVariable,
 // or a write after cd env: (#181). A cmdlet that writes items given a name
-// stele cannot read sets every one (#226). A cmd /c script with %VAR% is unknown.
+// stele cannot read sets every one (#226), as does code it cannot read that
+// runs in the session: a script, Import-Module, $ExecutionContext, a script
+// block made from a string or kept in a variable (#228). A variable written
+// by -OutVariable and its kin, a scope, a drive, an assignment in an
+// argument or a group, or the object Get-Variable gives, is unknown (#228).
+// A cmd /c script with %VAR% is unknown.
 // Expressions as paths ($x.Name too), splatting, $(...), other automatic variables such as
 // $PSHOME, unknown variables, paths bound from the pipeline, any other
 // Invoke-Expression, Start-Process and scripts are unknown or not seen.
@@ -106,7 +111,17 @@ type psTok struct {
 	lit   bool
 	chain bool
 	unary bool // a comma that starts an array, ,'a'
+	// subs are the statements a word holds that run when it is evaluated:
+	// $(...), in the word or in a string in it, and the arguments of a method
+	// called on a variable, $x.Set(($n = 'b')). deep is set for what is nested
+	// too far to read: it may do anything (#228).
+	subs []psStmt
+	deep bool
 }
+
+// maxSubNest is how deep $(...) and method arguments are read inside one
+// another; one deeper is not read, and runs as code stele cannot see.
+const maxSubNest = 8
 
 // psUnary reports whether a comma after t starts an array: t is an operator
 // or a comma that did, not a value.
@@ -130,6 +145,11 @@ type psStmt struct {
 	depth int
 	piped bool
 	out   bool // its output goes to a pipe: $n = 'a' | % { $_ + 'b' }
+	blk   bool // a block follows it: $s = { … }, function f { … }, if (…) { … }
+	// later is set in a block that runs when something calls it, not where
+	// it is written: a function's body, a script block kept in a variable.
+	// What it reads is not what is known where it is written (#228).
+	later bool
 }
 
 // psLexer splits a command into statements.
@@ -137,18 +157,47 @@ type psLexer struct {
 	s     string
 	i     int
 	depth int
+	nest  int    // how deep this reads inside $(...) and method arguments
+	kept  []bool // for each block open, whether it runs later
+}
+
+// later reports whether the block being read runs when it is called.
+func (l *psLexer) later() bool { return len(l.kept) > 0 && l.kept[len(l.kept)-1] }
+
+// defers reports whether a block that follows a statement with these words
+// is kept to run later: function f { … }, filter f { … }, $s = { … }.
+func defers(toks []psTok) bool {
+	if len(toks) == 0 {
+		return false
+	}
+	if f := toks[0]; f.kind == psWordK && !f.quoted {
+		switch l := strings.ToLower(f.text); {
+		case l == "function", l == "filter", l == "workflow":
+			return true
+		case strings.HasPrefix(l, "register-"), l == "add-member", l == "set-psbreakpoint":
+			return true // an event's action, a script method, a breakpoint's: run when it fires
+		}
+	}
+	last := toks[len(toks)-1]
+	if last.kind != psWordK || last.quoted {
+		return false
+	}
+	if last.param && len(last.text) > 2 && strings.HasPrefix("-action", strings.ToLower(last.text)) {
+		return true
+	}
+	return psAssign[last.text]
 }
 
 // statements reads statements up to the end, or up to a ) that closes a
 // group when inGroup.
 func (l *psLexer) statements(inGroup bool) []psStmt {
 	var out []psStmt
-	cur := psStmt{depth: l.depth}
+	cur := psStmt{depth: l.depth, later: l.later()}
 	end := func(piped bool) {
 		if len(cur.toks) > 0 {
 			out = append(out, cur)
 		}
-		cur = psStmt{depth: l.depth, piped: piped}
+		cur = psStmt{depth: l.depth, piped: piped, later: l.later()}
 	}
 	for l.i < len(l.s) {
 		s, i := l.s, l.i
@@ -164,16 +213,20 @@ func (l *psLexer) statements(inGroup bool) []psStmt {
 			end(false)
 			l.i++
 		case c == '{':
+			later := l.later() || defers(cur.toks)
+			cur.blk = true
 			end(false)
 			l.depth++
-			cur.depth = l.depth
+			l.kept = append(l.kept, later)
+			cur.depth, cur.later = l.depth, later
 			l.i++
 		case c == '}':
 			end(false)
 			if l.depth > 0 {
 				l.depth--
+				l.kept = l.kept[:max(0, len(l.kept)-1)]
 			}
-			cur.depth = l.depth
+			cur.depth, cur.later = l.depth, l.later()
 			l.i++
 		case c == '|' && i+1 < len(s) && s[i+1] == '|', c == '&' && i+1 < len(s) && s[i+1] == '&':
 			end(false)
@@ -220,6 +273,7 @@ func (l *psLexer) statements(inGroup bool) []psStmt {
 			// A hash table: its keys and values are no command.
 			end(false)
 			l.depth++
+			l.kept = append(l.kept, l.later())
 			cur.depth = l.depth
 			l.i += 2
 		case c == '@' && i+1 < len(s) && psQuoteClass(s, i+1) != 0 && hereOpens(s[i+1+psQuoteLen(s, i+1):]):
@@ -238,7 +292,7 @@ func (l *psLexer) statements(inGroup bool) []psStmt {
 				l.i += n
 				continue
 			}
-			t, n := psWord(s[i:])
+			t, n := psWord(s[i:], l.nest)
 			if n == 0 {
 				l.i++
 				continue
@@ -317,8 +371,8 @@ func (l *psLexer) hereString() psTok {
 			b.WriteByte(text[k])
 		}
 		b.WriteByte('"')
-		w, _ := psWord(b.String())
-		t.text, t.dynamic = w.text, w.dynamic
+		w, _ := psWord(b.String(), l.nest)
+		t.text, t.dynamic, t.subs, t.deep = w.text, w.dynamic, w.subs, w.deep
 	} else {
 		t.text = text
 	}
@@ -356,7 +410,7 @@ func psRedirect(s string) (psTok, int) {
 // quotes take ` escapes and variables; outside quotes ` escapes the next
 // character. A word that is only a variable ends before = so $x='a' is an
 // assignment.
-func psWord(s string) (psTok, int) {
+func psWord(s string, nest int) (psTok, int) {
 	var t psTok
 	var b strings.Builder
 	i := 0
@@ -403,7 +457,7 @@ func psWord(s string) (psTok, int) {
 			if psQuoteClass(s, i) == '\'' {
 				i, dyn = psSingle(s, i, &b)
 			} else {
-				i, dyn = psDouble(s, i, &b)
+				i, dyn = psDouble(s, i, &b, &t, nest)
 			}
 			t.dynamic = t.dynamic || dyn
 			t.quoted = true
@@ -421,7 +475,7 @@ func psWord(s string) (psTok, int) {
 			i += 2
 		case c == '$' && i+1 < len(s) && s[i+1] == '(':
 			t.dynamic = true
-			i = psSkipParen(s, i+1)
+			i = psSubExpr(s, i+1, nest, &t)
 		case c == '$' && i+1 < len(s) && psVarStart(s[i+1]):
 			first := b.Len() == 0 && !t.quoted && !t.dynamic
 			name, n := psVarName(s[i+1:])
@@ -433,6 +487,7 @@ func psWord(s string) (psTok, int) {
 				// "<x>.bak", and it ends after its members (#181).
 				b.WriteString(s[i:j])
 				t.text, t.dynamic = b.String(), true
+				psMemberSubs(s[i:j], nest, &t)
 				return t, j
 			}
 		default:
@@ -500,7 +555,7 @@ func psSingle(s string, i int, b *strings.Builder) (end int, dynamic bool) {
 // psDouble reads a double-quoted string from its quote at i into b, variables
 // as \x00name\x00, and returns the index after it. dynamic is set when it
 // holds a $(...), or a doubled quote that is not an ASCII one.
-func psDouble(s string, i int, b *strings.Builder) (end int, dynamic bool) {
+func psDouble(s string, i int, b *strings.Builder, t *psTok, nest int) (end int, dynamic bool) {
 	i += psQuoteLen(s, i)
 	for i < len(s) {
 		switch {
@@ -521,7 +576,10 @@ func psDouble(s string, i int, b *strings.Builder) (end int, dynamic bool) {
 			i += 2
 		case s[i] == '$' && i+1 < len(s) && s[i+1] == '(':
 			dynamic = true
-			i = psSkipParen(s, i+1)
+			if t == nil {
+				return i, true // psChain only asks whether the string is plain
+			}
+			i = psSubExpr(s, i+1, nest, t)
 		case s[i] == '$' && i+1 < len(s) && psVarStart(s[i+1]):
 			name, n := psVarName(s[i+1:])
 			b.WriteString("\x00" + name + "\x00")
@@ -532,6 +590,33 @@ func psDouble(s string, i int, b *strings.Builder) (end int, dynamic bool) {
 		}
 	}
 	return i, dynamic
+}
+
+// psSubExpr reads the $( ... ) whose ( is at s[i], into t.subs, and returns the
+// index after it. Statements nested more than maxSubNest deep are not read: t
+// is marked deep.
+func psSubExpr(s string, i, nest int, t *psTok) int {
+	if nest >= maxSubNest {
+		t.deep = true
+		return psSkipParen(s, i)
+	}
+	l := &psLexer{s: s[i+1:], nest: nest + 1}
+	t.subs = append(t.subs, l.statements(true)...)
+	return i + 1 + l.i
+}
+
+// psMemberSubs reads the members written after a variable, .Set(($n = 'b')),
+// into t.subs: what is in their parentheses and brackets runs.
+func psMemberSubs(members string, nest int, t *psTok) {
+	if !strings.ContainsAny(members, "([") {
+		return
+	}
+	if nest >= maxSubNest {
+		t.deep = true
+		return
+	}
+	l := &psLexer{s: members, nest: nest + 1}
+	t.subs = append(t.subs, l.statements(false)...)
 }
 
 // psEnds reports whether the word being read ends at s[i], after a quoted
@@ -569,7 +654,7 @@ func psChain(s string, i int, first string) (end int, text string, ok bool) {
 			}
 		case psQuoteClass(s, i) == '"':
 			var dyn bool
-			if i, dyn = psDouble(s, i, &b); dyn {
+			if i, dyn = psDouble(s, i, &b, nil, 0); dyn {
 				return 0, "", false
 			}
 		case s[i] == '$' && i+1 < len(s) && psVarStart(s[i+1]):
@@ -729,6 +814,17 @@ type psReader struct {
 	// typedAll is every variable, for a name stele cannot read (#226).
 	typed    map[string]bool
 	typedAll bool
+	// later is above 0 while a block that runs when it is called is read, a
+	// function's body: what it reads is not what is known here, and the
+	// directory it changes is not changed here (#228).
+	later int
+	// fns are the functions the command defines, lower case; blocks the
+	// variables that hold a script block. A call or a mention may run it.
+	fns, blocks map[string]bool
+	// alias is set once the command makes an alias or a function by
+	// name: a command it does not know may be one. drives is set once it
+	// makes a drive, which may be on the environment or on variables.
+	alias, drives bool
 }
 
 // psWild is how a command takes a wildcard: force matches hidden entries too
@@ -802,6 +898,9 @@ func (p *psReader) value(t psTok) (string, bool) {
 // stele cannot tell from an unset one. The environment is read once a name
 // (results.env), and not at all once the budget is spent.
 func (p *psReader) lookup(name string) (string, bool) {
+	if p.later > 0 {
+		return "", false // read where it is written, run where it is called
+	}
 	lower := strings.ToLower(name)
 	if p.typed[unscoped(lower)] || p.set[lower] || (p.set[allEnv] && strings.HasPrefix(lower, "env:")) {
 		return "", false
@@ -852,6 +951,9 @@ func (p *psReader) unset(name string) {
 		return
 	}
 	p.set[name] = true
+	if name == "env:path" || name == "env:psmodulepath" || name == allEnv {
+		p.alias = true // a command it finds may be a script or a module that loads
+	}
 	if env, ok := strings.CutPrefix(name, "env:"); ok {
 		p.res.fold(env)
 	}
@@ -882,6 +984,12 @@ func (p *psReader) setItem(drive, item string) {
 		delete(p.vars, item)
 		if automatic(item) {
 			p.unset(item)
+		}
+	case "alias", "function":
+		p.alias = true // a name for a command stele does not know
+	default:
+		if p.drives {
+			p.unknownItem() // a drive the command made: on the environment or on variables
 		}
 	}
 }
@@ -1009,6 +1117,8 @@ func (p *psReader) markItem(t psTok, wide bool) {
 		p.setItem(drive, item)
 	} else if wide && p.loc != "" && !filepath.IsAbs(psPath(v)) {
 		p.setItem(p.loc, v) // after cd env:, Set-Item BASH_ENV x names an item there
+	} else if wide && p.drives && len(v) >= 2 && v[1] == ':' && letter(v[0]) {
+		p.unknownItem() // V:\n, a drive the command made on variables
 	}
 }
 
@@ -1332,8 +1442,8 @@ func psParam(word string, names []string) (name, inline string, hasInline, ok bo
 	return word, inline, hasInline, false
 }
 
-// statement reads one statement.
-func (p *psReader) statement(st psStmt) {
+// read reads one statement's command: statement reads what its words do first.
+func (p *psReader) read(st psStmt) {
 	// Redirections first: they write whatever the command is.
 	var words []psTok
 	for i := 0; i < len(st.toks); i++ {
@@ -1383,7 +1493,7 @@ func (p *psReader) statement(st psStmt) {
 	if multi {
 		// $y, $n = 1, 2 assigns each of them, what stele does not follow: after
 		// the right side, which may assign them too, as ($n = 'q'), 'b'.
-		p.statement(psStmt{toks: words[opIdx+1:], depth: st.depth, piped: st.piped})
+		p.read(psStmt{toks: words[opIdx+1:], depth: st.depth, piped: st.piped})
 		for _, w := range targets {
 			p.forgetTarget(w)
 		}
@@ -1408,14 +1518,9 @@ func (p *psReader) statement(st psStmt) {
 		return
 	}
 	if words[0].kind == psGroupK {
-		p.groups(words[0], st.depth)
+		// (its group, and any other, was read with the statement's words)
 		if len(words) > 1 && strings.HasPrefix(words[1].text, "::") {
 			p.setItem("env", "") // ([Environment])::SetEnvironmentVariable(…): a type stele does not name
-		}
-		for _, w := range words[1:] {
-			if w.kind == psGroupK {
-				p.groups(w, st.depth)
-			}
 		}
 		if opIdx == 1 {
 			p.forgetAll() // ($a, $b) = 1, 2, after the right side, which may assign them
@@ -1427,35 +1532,40 @@ func (p *psReader) statement(st psStmt) {
 	if len(words) >= 2 && words[1].kind == psWordK && psAssign[words[1].text] {
 		if name, ok := varName(words[0]); ok {
 			rhs := words[2:]
-			delete(p.vars, name)
-			if automatic(name) {
-				// $env:X = …, or $HOME, which PowerShell refuses: unknown
-				// from then on, rather than read from outside.
-				p.unset(name)
+			// $env:X = …, or $HOME, which PowerShell refuses: unknown from
+			// then on, rather than read from outside. $script:n = … is n.
+			p.forgetVar(name)
+			p.fileVar(words[0])
+			if len(rhs) == 0 && st.blk {
+				// $s = { … }: the block runs where it is called.
+				if p.blocks == nil {
+					p.blocks = map[string]bool{}
+				}
+				p.blocks[unscoped(name)] = true
 			}
 			// A string, written in quotes or joined by +, or a variable's value;
 			// a bare word is a command, a number a number (#226).
 			// Not one whose output is piped on, not a typed or constrained one.
-			if v, ok := p.concat(rhs); ok && words[1].text == "=" && st.depth == 0 && !strings.Contains(name, ":") && !st.out && !p.typed[unscoped(name)] && !p.typedAll {
+			if v, ok := p.concat(rhs); ok && words[1].text == "=" && st.depth == 0 && !strings.Contains(name, ":") && !st.out && !p.typed[unscoped(name)] && !p.typedAll && !psImplicit[name] {
 				if _, cmd := psCommands[strings.ToLower(v)]; !cmd || rhs[0].quoted {
 					p.vars[name] = v
 					return
 				}
 			}
-			p.statement(psStmt{toks: rhs, depth: st.depth, piped: st.piped})
+			p.read(psStmt{toks: rhs, depth: st.depth, piped: st.piped})
 			// A group on the right may have assigned it: $n = ($n = 'q') + 'r'.
-			delete(p.vars, name)
-			if automatic(name) {
-				p.unset(name)
-			}
+			p.forgetVar(name)
 			return
 		}
 	}
 	// & cmd, . cmd: the command is the next word.
+	viaOp := false
 	if (words[0].text == "&" || words[0].text == ".") && !words[0].quoted && len(words) > 1 {
 		words = words[1:]
+		viaOp = true
 	}
 	head := words[0]
+	p.callee(head, words, viaOp)
 	if head.kind == psGroupK && len(words) > 1 {
 		// & (Get-Command Set-Item) env:X v: a command stele cannot name.
 		p.markItems(words[1:], true, true, st.piped)
@@ -1474,10 +1584,7 @@ func (p *psReader) statement(st psStmt) {
 		// foreach ($x in …) sets $x, $env:X too, to each item (#181).
 		if g := words[1].group; len(g) > 0 && len(g[0].toks) > 1 && strings.EqualFold(g[0].toks[1].text, "in") {
 			if v, ok := varName(g[0].toks[0]); ok {
-				delete(p.vars, v)
-				if automatic(v) {
-					p.unset(v)
-				}
+				p.forgetVar(v)
 			}
 		}
 		return
@@ -1545,12 +1652,7 @@ func (p *psReader) forgetTarget(w psTok) {
 	}
 	parts := strings.Split(w.text, "\x00")
 	for i := 1; i < len(parts); i += 2 {
-		name := strings.ToLower(parts[i])
-		delete(p.vars, name)
-		delete(p.vars, unscoped(name))
-		if automatic(name) {
-			p.unset(name)
-		}
+		p.forgetVar(strings.ToLower(parts[i]))
 	}
 }
 
@@ -1599,7 +1701,7 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 		p.res.unknown++ // past the budget of nested scripts: not read
 		p.res.over = true
 		if kind == "iex" {
-			p.unknownItem() // and it may set any variable
+			p.opaque() // and it may set any variable
 		}
 		return
 	}
@@ -1646,9 +1748,6 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 	var pos [][]psTok
 	for i := 0; i < len(args); i++ {
 		a := args[i]
-		if a.kind == psGroupK && !a.array {
-			p.groups(a, st.depth) // a command in parentheses runs
-		}
 		if a.param && a.kind == psWordK {
 			name, inline, hasInline, known := psParam(a.text, names)
 			if !known && psSwitches[name] && !hasInline {
@@ -1887,6 +1986,9 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 			}
 		}
 	case "cd", "pushd":
+		if p.later > 0 {
+			return // in a block that runs when it is called: not moved here
+		}
 		ps, _ := path(0)
 		if kind == "pushd" {
 			p.stack = append(p.stack, psLoc{p.dir, p.loc, p.dirOK})
@@ -1917,6 +2019,9 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 			}
 		}
 	case "popd":
+		if p.later > 0 {
+			return
+		}
 		if n := len(p.stack); n > 0 {
 			l := p.stack[n-1]
 			p.dir, p.loc, p.dirOK, p.stack = l.dir, l.loc, l.ok, p.stack[:n-1]
@@ -1931,6 +2036,9 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 		typ := named["typename"]
 		if typ == nil {
 			typ = at(0)
+		}
+		if named["comobject"] != nil {
+			p.setItem("env", "") // WScript.Shell sets the environment
 		}
 		if len(typ) == 0 || !streamType(typ[0].text) {
 			return
@@ -2018,7 +2126,7 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 		}
 		if !ok || p.depth >= maxDepth || !p.res.reread(len(v)) {
 			p.res.unknown++ // from the pipeline, or what stele cannot know
-			p.unknownItem() // and it may set any variable (#226)
+			p.opaque()      // and it may set any variable (#226), or change the directory
 			return
 		}
 		p.depth++
@@ -2027,7 +2135,7 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 			if p.res.nested > maxNested {
 				p.res.unknown++ // past the budget: the rest is not read
 				p.res.over = true
-				p.unknownItem()
+				p.opaque()
 				break
 			}
 			inner.depth += st.depth
@@ -2833,8 +2941,8 @@ func (p *psReader) abs(v string) (string, bool) {
 	if strings.HasPrefix(v, string(filepath.Separator)) || (len(v) >= 2 && v[1] == ':') {
 		return "", false
 	}
-	if !p.dirOK {
-		return "", false
+	if !p.dirOK || p.later > 0 {
+		return "", false // (in a function's body, the folder it is called in is not this one)
 	}
 	return join(p.dir, v, p.res)
 }
