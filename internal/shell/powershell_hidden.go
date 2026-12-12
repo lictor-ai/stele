@@ -577,7 +577,7 @@ func (p *psReader) fileVar(w psTok) {
 		}
 		return
 	}
-	if len(raw) >= 3 && raw[1] == ':' && letter(raw[0]) {
+	if (len(raw) >= 3 && raw[1] == ':' && letter(raw[0])) || (!windows && strings.HasPrefix(raw, "/")) {
 		p.addTok(psTok{text: raw, quoted: true}, Redirect, true)
 	}
 }
