@@ -118,6 +118,10 @@ func (p *psReader) statement(st psStmt) {
 		p.later++
 		defer func() { p.later-- }()
 	}
+	if st.async {
+		p.async++
+		defer func() { p.async-- }()
+	}
 	p.prologue(st)
 	p.read(st)
 }
@@ -127,8 +131,12 @@ func (p *psReader) statement(st psStmt) {
 // read-only so a later assignment fails. No variable or environment variable
 // is known from then on (#228).
 func (p *psReader) forget() {
+	if p.later > 0 {
+		p.writes = true // when the body is called
+		return
+	}
 	p.unknownItem()
-	p.typedAll = true
+	p.blind = true
 }
 
 // lose notes code that may change the folder: Set-Location in a script, a
@@ -140,6 +148,8 @@ func (p *psReader) lose() {
 		p.moves = true
 		return
 	}
+	p.moved()
+	p.blind = true
 	p.dirOK = false
 	p.dirLost = true
 	p.stack = nil
@@ -156,7 +166,9 @@ func (p *psReader) opaque() {
 // whose body stele read: it does what its statements did, and moves the
 // folder only if one of them did, or ran code stele cannot read.
 func (p *psReader) call() {
-	p.forget()
+	if p.writes {
+		p.forget()
+	}
 	if p.moves {
 		p.lose()
 	}
@@ -166,6 +178,7 @@ func (p *psReader) call() {
 // lower case, with its scope, $script:n, or its drive, ${variable:n}, which
 // the variable it names does not know.
 func (p *psReader) forgetVar(name string) {
+	p.bodyWrites()
 	delete(p.vars, name)
 	base := unscoped(name)
 	delete(p.vars, base)
@@ -374,7 +387,9 @@ func (p *psReader) callee(head psTok, words []psTok, viaOp bool) {
 	}
 	switch {
 	case lower == "add-type":
-		p.forget() // it compiles code: a call of it may set a variable, but not move the folder
+		if !addsAssembly(words[1:]) {
+			p.forget() // it compiles code: a call of it may set a variable, but not move the folder
+		}
 	case psLoads[lower]:
 		p.opaque()
 	case p.fns[unscoped(lower)]:
@@ -403,7 +418,8 @@ func (p *psReader) callee(head psTok, words []psTok, viaOp bool) {
 			case p.alias:
 				p.opaque() // an alias may have named it
 			case psProgram(lower):
-				p.forget() // a program, but a changed PATH may find a script of the name
+				// a program: the folder is kept, and a .ps1 of its name the changed
+				// PATH finds first is a limit (D102)
 			default:
 				p.opaque() // a script, or a module the changed path loads, may move the folder
 			}
@@ -553,3 +569,26 @@ var psKeywords = map[string]bool{"if": true, "else": true, "elseif": true, "fore
 	"do": true, "until": true, "switch": true, "try": true, "catch": true, "finally": true, "return": true,
 	"break": true, "continue": true, "throw": true, "param": true, "begin": true, "process": true, "end": true,
 	"default": true, "in": true, "exit": true, "trap": true, "data": true, "class": true, "enum": true}
+
+// addsAssembly reports whether an Add-Type only loads an assembly by name,
+// -AssemblyName System.Web, with no code to compile.
+func addsAssembly(args []psTok) bool {
+	named := false
+	for i, a := range args {
+		if a.kind != psWordK {
+			return false
+		}
+		if a.param {
+			name, _, _ := strings.Cut(strings.ToLower(a.text[1:]), ":")
+			if len(name) < 2 || !strings.HasPrefix("assemblyname", name) {
+				return false
+			}
+			named = true
+			continue
+		}
+		if i == 0 || !args[i-1].param || strings.Contains(args[i-1].text, ":") {
+			return false
+		}
+	}
+	return named
+}

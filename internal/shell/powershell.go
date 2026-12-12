@@ -150,6 +150,9 @@ type psStmt struct {
 	// it is written: a function's body, a script block kept in a variable.
 	// What it reads is not what is known where it is written (#228).
 	later bool
+	// async is set in a block that runs when an event fires, a breakpoint hits
+	// or a method is called: Register-*, -Action. It is no folder's but its own.
+	async bool
 }
 
 // psLexer splits a command into statements.
@@ -158,46 +161,55 @@ type psLexer struct {
 	i     int
 	depth int
 	nest  int    // how deep this reads inside $(...) and method arguments
-	kept  []bool // for each block open, whether it runs later
+	kept  []int8 // for each block open: 0 runs here, 1 when called, 2 when something fires
 }
 
-// later reports whether the block being read runs when it is called.
-func (l *psLexer) later() bool { return len(l.kept) > 0 && l.kept[len(l.kept)-1] }
+// top is how the block being read runs: 0 here, 1 when it is called, 2 when an
+// event fires or the like, at a time and in a folder no one can tell.
+func (l *psLexer) top() int8 {
+	if len(l.kept) == 0 {
+		return 0
+	}
+	return l.kept[len(l.kept)-1]
+}
 
 // defers reports whether a block that follows a statement with these words
 // is kept to run later: function f { … }, filter f { … }, $s = { … }.
-func defers(toks []psTok) bool {
+func defers(toks []psTok) int8 {
 	if len(toks) == 0 {
-		return false
+		return 0
 	}
 	if f := toks[0]; f.kind == psWordK && !f.quoted {
 		switch l := strings.ToLower(f.text); {
 		case l == "function", l == "filter", l == "workflow":
-			return true
+			return 1
 		case strings.HasPrefix(l, "register-"), l == "add-member", l == "set-psbreakpoint":
-			return true // an event's action, a script method, a breakpoint's: run when it fires
+			return 2 // an event's action, a script method, a breakpoint's: run when it fires
 		}
 	}
 	last := toks[len(toks)-1]
 	if last.kind != psWordK || last.quoted {
-		return false
+		return 0
 	}
 	if last.param && len(last.text) > 2 && strings.HasPrefix("-action", strings.ToLower(last.text)) {
-		return true
+		return 2
 	}
-	return psAssign[last.text]
+	if psAssign[last.text] {
+		return 1
+	}
+	return 0
 }
 
 // statements reads statements up to the end, or up to a ) that closes a
 // group when inGroup.
 func (l *psLexer) statements(inGroup bool) []psStmt {
 	var out []psStmt
-	cur := psStmt{depth: l.depth, later: l.later()}
+	cur := psStmt{depth: l.depth, later: l.top() != 0, async: l.top() == 2}
 	end := func(piped bool) {
 		if len(cur.toks) > 0 {
 			out = append(out, cur)
 		}
-		cur = psStmt{depth: l.depth, piped: piped, later: l.later()}
+		cur = psStmt{depth: l.depth, piped: piped, later: l.top() != 0, async: l.top() == 2}
 	}
 	for l.i < len(l.s) {
 		s, i := l.s, l.i
@@ -213,12 +225,12 @@ func (l *psLexer) statements(inGroup bool) []psStmt {
 			end(false)
 			l.i++
 		case c == '{':
-			later := l.later() || defers(cur.toks)
+			k := max(l.top(), defers(cur.toks))
 			cur.blk = true
 			end(false)
 			l.depth++
-			l.kept = append(l.kept, later)
-			cur.depth, cur.later = l.depth, later
+			l.kept = append(l.kept, k)
+			cur.depth, cur.later, cur.async = l.depth, k != 0, k == 2
 			l.i++
 		case c == '}':
 			end(false)
@@ -226,7 +238,7 @@ func (l *psLexer) statements(inGroup bool) []psStmt {
 				l.depth--
 				l.kept = l.kept[:max(0, len(l.kept)-1)]
 			}
-			cur.depth, cur.later = l.depth, l.later()
+			cur.depth, cur.later, cur.async = l.depth, l.top() != 0, l.top() == 2
 			l.i++
 		case c == '|' && i+1 < len(s) && s[i+1] == '|', c == '&' && i+1 < len(s) && s[i+1] == '&':
 			end(false)
@@ -273,7 +285,7 @@ func (l *psLexer) statements(inGroup bool) []psStmt {
 			// A hash table: its keys and values are no command.
 			end(false)
 			l.depth++
-			l.kept = append(l.kept, l.later())
+			l.kept = append(l.kept, l.top())
 			cur.depth = l.depth
 			l.i += 2
 		case c == '@' && i+1 < len(s) && psQuoteClass(s, i+1) != 0 && hereOpens(s[i+1+psQuoteLen(s, i+1):]):
@@ -818,6 +830,9 @@ type psReader struct {
 	// function's body: what it reads is not what is known here, and the
 	// directory it changes is not changed here (#228).
 	later int
+	// async is above 0 in a block that runs when an event fires: a relative
+	// path in it is placed in no folder (D102).
+	async int
 	// fns are the functions the command defines, lower case; blocks the
 	// variables that hold a script block. A call or a mention may run it.
 	fns, blocks map[string]bool
@@ -830,6 +845,12 @@ type psReader struct {
 	// moved the folder ran (D102), and moves, once a body that is not run
 	// here may move it.
 	pathSet, dirLost, moves bool
+	// blind is set once code stele cannot read ran here and may have set any
+	// variable, or moved the folder: a path it then cannot place is not read in
+	// full (D102). writes is set once a body that is not run here sets a
+	// variable or the environment; deferred, once one wrote a relative path,
+	// placed in the folder as it is: moving the folder then is not read in full.
+	blind, writes, deferred bool
 }
 
 // psWild is how a command takes a wildcard: force matches hidden entries too
@@ -841,7 +862,7 @@ type psWild struct{ force, one, twice bool }
 // psLoc is a location Push-Location saved.
 type psLoc struct {
 	dir, loc string
-	ok       bool
+	ok, lost bool
 }
 
 // run reads a command's statements.
@@ -956,6 +977,7 @@ func (p *psReader) unset(name string) {
 		return
 	}
 	p.set[name] = true
+	p.bodyWrites()
 	if name == "env:path" || name == "env:psmodulepath" || name == allEnv {
 		p.pathSet = true // a command it finds may be a script or a module that loads
 	}
@@ -972,6 +994,7 @@ const allEnv = "env:\x00"
 // command: env:X, variable:x. An item stele cannot name, a wildcard, or the
 // drive itself, marks them all.
 func (p *psReader) setItem(drive, item string) {
+	p.bodyWrites()
 	item = strings.ToLower(strings.TrimLeft(item, `/\`))
 	all := item == "" || strings.ContainsAny(item, "*?[")
 	switch drive {
@@ -1995,9 +2018,10 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 			p.moves = true
 			return // in a block that runs when it is called: not moved here
 		}
+		p.moved()
 		ps, _ := path(0)
 		if kind == "pushd" {
-			p.stack = append(p.stack, psLoc{p.dir, p.loc, p.dirOK})
+			p.stack = append(p.stack, psLoc{p.dir, p.loc, p.dirOK, p.dirLost})
 		}
 		if len(ps) == 0 {
 			return
@@ -2032,9 +2056,10 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 			p.moves = true
 			return
 		}
+		p.moved()
 		if n := len(p.stack); n > 0 {
 			l := p.stack[n-1]
-			p.dir, p.loc, p.dirOK, p.stack = l.dir, l.loc, l.ok, p.stack[:n-1]
+			p.dir, p.loc, p.dirOK, p.dirLost, p.stack = l.dir, l.loc, l.ok, l.lost, p.stack[:n-1]
 		} else {
 			p.dirOK = false
 		}
@@ -2257,7 +2282,7 @@ func (p *psReader) nested(script []psTok, bash bool) {
 	}
 	v, ok := p.value(script[0])
 	if !ok {
-		p.res.unknown++
+		p.unplaced()
 		return
 	}
 	p.nestedText(v, bash)
@@ -2268,8 +2293,17 @@ func (p *psReader) nestedText(script string, bash bool) {
 	if p.depth >= maxDepth {
 		p.res.over = true // not read
 	}
-	if p.depth >= maxDepth || !p.dirOK {
+	if p.depth >= maxDepth {
 		p.res.unknown++
+		return
+	}
+	if !p.dirOK && (bash || !p.dirLost) {
+		// A script run where the folder is not known places no relative path.
+		// After code that may have moved it, that is not read in full (D102).
+		p.unplaced()
+		if p.dirLost {
+			p.res.over = true
+		}
 		return
 	}
 	if bash {
@@ -2298,7 +2332,8 @@ func (p *psReader) nestedText(script string, bash bool) {
 	}
 	// The environment variables set so far, and any the script sets, stay
 	// unknown on both sides.
-	q := &psReader{res: p.res, vars: map[string]string{}, set: p.set, dir: p.dir, dirOK: p.dirOK, depth: p.depth + 1}
+	q := &psReader{res: p.res, vars: map[string]string{}, set: p.set, dir: p.dir, dirOK: p.dirOK, depth: p.depth + 1,
+		blind: p.blind, dirLost: p.dirLost}
 	q.run(script)
 }
 
@@ -2444,7 +2479,7 @@ func (p *psReader) addAll(ts []psTok, k Kind, literal bool) {
 func (p *psReader) addTok(t psTok, k Kind, literal bool) {
 	if t.kind == psGroupK {
 		if !t.array {
-			p.res.unknown++
+			p.unplaced()
 			return
 		}
 		// An array's elements bind commas tighter than +: 'a','b'+'c' is
@@ -2462,7 +2497,7 @@ func (p *psReader) addTok(t psTok, k Kind, literal bool) {
 	}
 	v, ok := p.value(t)
 	if !ok {
-		p.res.unknown++
+		p.unplaced()
 		return
 	}
 	if v == "" {
@@ -2491,9 +2526,9 @@ func (p *psReader) addTok(t psTok, k Kind, literal bool) {
 	}
 	path, ok := p.abs(v)
 	if !ok {
-		p.res.unknown++
-		if (p.dirLost && !p.dirOK || p.later > 0) && !strings.HasPrefix(v, "~") && !strings.ContainsAny(v[:1], `\/`) && !(len(v) > 1 && v[1] == ':') {
-			p.res.over = true // a relative path: the folder it is in is not known (D102)
+		p.unplaced()
+		if (p.async > 0 || p.later > 0) && !psRooted(v) {
+			p.res.over = true // in a body or an event's action: the folder it runs in is not known
 		}
 		return
 	}
@@ -2954,8 +2989,45 @@ func (p *psReader) abs(v string) (string, bool) {
 	if strings.HasPrefix(v, string(filepath.Separator)) || (len(v) >= 2 && v[1] == ':') {
 		return "", false
 	}
-	if !p.dirOK || p.later > 0 {
-		return "", false // (in a function's body, the folder it is called in is not this one)
+	if !p.dirOK || p.async > 0 {
+		return "", false // (in an event's action, no folder is the one it runs in)
+	}
+	if p.later > 0 {
+		if p.moves {
+			return "", false // a body moved the folder: the one this runs in is not this
+		}
+		p.deferred = true // placed where it is written; moving the folder after it asks
 	}
 	return join(p.dir, v, p.res)
+}
+
+// psRooted reports whether a path names its folder, or one that is no
+// relative path's: C:\x, \x, ~.
+func psRooted(v string) bool {
+	return strings.HasPrefix(v, "~") || strings.ContainsAny(v[:1], `\/`) || (len(v) > 1 && v[1] == ':')
+}
+
+// unplaced counts a path the reader cannot place. After code it cannot read
+// ran, the path may be one a rule covers: it is not read in full (D102).
+func (p *psReader) unplaced() {
+	p.res.unknown++
+	if p.blind {
+		p.res.over = true
+	}
+}
+
+// moved notes a change of the folder: a relative path a body wrote was
+// placed in the one before it, and may run in this one (D102).
+func (p *psReader) moved() {
+	if p.deferred {
+		p.res.over = true
+	}
+}
+
+// bodyWrites notes that a body that is not run here sets a variable or the
+// environment, which its call does.
+func (p *psReader) bodyWrites() {
+	if p.later > 0 {
+		p.writes = true
+	}
 }
