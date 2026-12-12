@@ -23,7 +23,8 @@ import (
 // Export-Csv, Export-Clixml, Start-Transcript and Invoke-WebRequest -OutFile,
 // by any alias or module-qualified name, with abbreviated and colon-joined
 // parameters and the common ones; [IO.File]'s write, copy, move and delete
-// methods, their Async forms, and an IO.StreamWriter made on a path. It
+// methods, their Async forms, and an IO.StreamWriter made on a path, which
+// place a relative path in the process's folder, not the location (#234). It
 // follows Set-Location, Push-Location and Pop-Location, and variables set to
 // a string at the top level, in quotes or joined by +: one set in a block, from
 // a command, to anything else, or added to, is unknown from then on. A word
@@ -70,13 +71,13 @@ func ReadPowerShell(command, cwd string) Result {
 	// one in the environment.
 	r.ifs = strings.Contains(command, "BASH_ENV")
 	from := r.ifs
-	p := &psReader{res: r, vars: map[string]string{}, set: map[string]bool{}, dir: clean(cwd), dirOK: cwd != ""}
+	p := &psReader{res: r, vars: map[string]string{}, set: map[string]bool{}, dir: clean(cwd), dirOK: cwd != "", net: clean(cwd), netOK: cwd != ""}
 	p.run(command)
 	if r.ifs && !from {
 		// A bash script in it noted IFS as set: read it again with IFS
 		// set from the start, as Targets does (#224).
 		r = &results{seen: map[string]int{}, ifs: true}
-		p = &psReader{res: r, vars: map[string]string{}, set: map[string]bool{}, dir: clean(cwd), dirOK: cwd != ""}
+		p = &psReader{res: r, vars: map[string]string{}, set: map[string]bool{}, dir: clean(cwd), dirOK: cwd != "", net: clean(cwd), netOK: cwd != ""}
 		p.run(command)
 	}
 	return Result{r.out, r.unknown, r.over}
@@ -851,6 +852,17 @@ type psReader struct {
 	// variable or the environment; deferred, once one wrote a relative path,
 	// placed in the folder as it is: moving the folder then is not read in full.
 	blind, writes, deferred, hidden bool
+	// net is the folder .NET places a relative path in, the process's:
+	// [IO.File]::WriteAllText('a') writes there, not where Set-Location is.
+	// It starts as the folder the command starts in, which a cd, Push-Location
+	// and Pop-Location do not move; [IO.Directory]::SetCurrentDirectory and
+	// [Environment]::CurrentDirectory do. A powershell the command starts is a
+	// new process, started in the location (#234). useNet is set while a .NET
+	// path is read.
+	net         string
+	netOK       bool
+	useNet      bool
+	netDeferred bool
 }
 
 // psWild is how a command takes a wildcard: force matches hidden entries too
@@ -1600,12 +1612,14 @@ func (p *psReader) read(st psStmt) {
 	}
 	if head.kind == psWordK && head.dynamic && strings.Contains(head.text, "::") {
 		p.setItem("env", "") // $t::SetEnvironmentVariable(…): a type in a variable (#226)
+		p.netLost()          // or $t::SetCurrentDirectory(…) (#234)
 	}
 	if head.kind != psWordK || head.dynamic {
 		return
 	}
 	if h := strings.ToLower(head.text); strings.HasPrefix(h, "[") && strings.Contains(h, "environment]") && !strings.Contains(h, "]::") {
 		p.setItem("env", "") // [Environment].GetMethod(…).Invoke(…): reflection
+		p.netLost()
 	}
 	name := head.text
 	if strings.EqualFold(name, "foreach") && !head.quoted && len(words) > 1 && words[1].kind == psGroupK {
@@ -2089,7 +2103,7 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 			argl = groupArgs(argl[0])
 		}
 		if len(argl) > 0 {
-			p.addTok(argl[0], Redirect, true)
+			p.addNet(argl[0], Redirect)
 		}
 	case "pwsh":
 		script := named["command"]
@@ -2332,7 +2346,7 @@ func (p *psReader) nestedText(script string, bash bool) {
 	}
 	// The environment variables set so far, and any the script sets, stay
 	// unknown on both sides.
-	q := &psReader{res: p.res, vars: map[string]string{}, set: p.set, dir: p.dir, dirOK: p.dirOK, depth: p.depth + 1,
+	q := &psReader{res: p.res, vars: map[string]string{}, set: p.set, dir: p.dir, dirOK: p.dirOK, net: p.dir, netOK: p.dirOK, depth: p.depth + 1,
 		blind: p.blind, dirLost: p.dirLost}
 	q.run(script)
 }
@@ -2420,6 +2434,14 @@ func (p *psReader) dotnet(head string, rest []psTok) {
 	}
 	if isEnvType(typ) {
 		switch {
+		case method == "currentdirectory":
+			// [Environment]::CurrentDirectory = 'C:\x'
+			if len(args) >= 2 && !args[0].quoted && args[0].text == "=" {
+				v, ok := p.concat(args[1:])
+				p.setNet(v, ok)
+			} else {
+				p.netLost() // += or a read
+			}
 		case method == "setenvironmentvariable":
 			// [Environment]::SetEnvironmentVariable('X', …) sets $env:X.
 			name := ""
@@ -2431,6 +2453,24 @@ func (p *psReader) dotnet(head string, rest []psTok) {
 			// [Environment]::('Set'+'EnvironmentVariable')(…), ::$m(…): a
 			// method stele cannot name may set any (#226).
 			p.setItem("env", "")
+			p.netLost()
+		}
+		return
+	}
+	if strings.Contains(method, "currentdirectory") && !(isEnvType(typ) && method == "currentdirectory") &&
+		!((typ == "io.directory" || typ == "system.io.directory") && method == "setcurrentdirectory") {
+		p.netLost() // another type's, or one stele reads another way
+	}
+	if typ == "io.directory" || typ == "system.io.directory" {
+		switch {
+		case method == "setcurrentdirectory":
+			v, ok := "", false
+			if len(args) > 0 {
+				v, ok = p.value(args[0])
+			}
+			p.setNet(v, ok)
+		case method == "" || strings.Contains(method, "\x00"):
+			p.netLost() // [IO.Directory]::('Set'+'CurrentDirectory')(…)
 		}
 		return
 	}
@@ -2462,9 +2502,51 @@ func (p *psReader) dotnet(head string, rest []psTok) {
 			return
 		}
 		if k >= 0 {
-			p.addTok(args[i], k, true)
+			p.addNet(args[i], k)
 		}
 	}
+}
+
+// addNet adds a path .NET places: a relative one in the process's folder, not
+// the location, and a ~ is no home (#234).
+func (p *psReader) addNet(t psTok, k Kind) {
+	was := p.useNet
+	p.useNet = true
+	p.addTok(t, k, true)
+	p.useNet = was
+}
+
+// setNet notes that the .NET folder is set to v, a path as written, or to
+// one stele cannot read. It does not move the location. A relative path is
+// taken from the .NET folder, as Path.GetFullPath takes it. In a body that is
+// not run here it is set when the body is called (#234).
+func (p *psReader) setNet(v string, known bool) {
+	if p.later > 0 {
+		p.moves = true
+		return
+	}
+	if p.netDeferred {
+		p.res.over = true // a body wrote a path placed in the folder it was written in
+	}
+	if !known {
+		p.netOK = false
+		return
+	}
+	was := p.useNet
+	p.useNet = true
+	d, ok := p.abs(v)
+	p.useNet = was
+	p.net, p.netOK = d, ok
+}
+
+// netLost notes that the .NET folder may have been set to a folder stele
+// does not know: a relative .NET path after it is not placed (#234).
+func (p *psReader) netLost() {
+	if p.later > 0 {
+		p.moves = true
+		return
+	}
+	p.netOK = false
 }
 
 // addAll adds each path of an array.
@@ -2516,7 +2598,7 @@ func (p *psReader) addTok(t psTok, k Kind, literal bool) {
 	if device(v) {
 		return
 	}
-	if p.loc != "" && !filepath.IsAbs(psPath(v)) {
+	if p.loc != "" && !p.useNet && !filepath.IsAbs(psPath(v)) {
 		// After cd env: or the like, a relative path is an item there.
 		p.setItem(p.loc, v)
 		if p.loc != "env" && p.loc != "variable" {
@@ -2976,7 +3058,7 @@ func psPath(v string) string { return filepath.FromSlash(strings.ReplaceAll(v, `
 // unknown, as is one with no directory to resolve against.
 func (p *psReader) abs(v string) (string, bool) {
 	v = psPath(v)
-	if v == "~" || strings.HasPrefix(v, "~"+string(filepath.Separator)) {
+	if !p.useNet && (v == "~" || strings.HasPrefix(v, "~"+string(filepath.Separator))) {
 		home := p.home()
 		if home == "" || !p.res.expand(len(home)) {
 			return "", false
@@ -2989,16 +3071,24 @@ func (p *psReader) abs(v string) (string, bool) {
 	if strings.HasPrefix(v, string(filepath.Separator)) || (len(v) >= 2 && v[1] == ':') {
 		return "", false
 	}
-	if !p.dirOK || p.async > 0 {
+	dir, known := p.dir, p.dirOK
+	if p.useNet {
+		dir, known = p.net, p.netOK // .NET does not read ~, and its folder is the process's
+	}
+	if !known || p.async > 0 {
 		return "", false // (in an event's action, no folder is the one it runs in)
 	}
 	if p.later > 0 {
 		if p.moves {
 			return "", false // a body moved the folder: the one this runs in is not this
 		}
-		p.deferred = true // placed where it is written; moving the folder after it asks
+		if p.useNet {
+			p.netDeferred = true // the same, for the .NET folder (#234)
+		} else {
+			p.deferred = true // placed where it is written; moving the folder after it asks
+		}
 	}
-	return join(p.dir, v, p.res)
+	return join(dir, v, p.res)
 }
 
 // psRooted reports whether a path names its folder, or one that is no

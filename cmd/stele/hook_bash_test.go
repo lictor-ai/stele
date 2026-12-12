@@ -587,3 +587,54 @@ func TestHookBashPowerShellOpaque(t *testing.T) {
 		})
 	}
 }
+
+// 16. A .NET call places a relative path in the process's folder, which
+// Set-Location does not move: the file it writes is the one there, not the one
+// in the location (#234). The project is the one folder; the other is outside
+// every project, so a wrong target is a denial that should not come, or one
+// that does not.
+func TestHookBashPowerShellDotNetFolder(t *testing.T) {
+	root := project(t, hookRules)
+	clock(t, time.Now())
+	outside := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "internal"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	net := `[IO.File]::WriteAllText('a.go','x')`
+	for i, c := range []struct {
+		name, cwd, command string
+		deny, ask          bool
+	}{
+		// The process starts in the project: a cd does not move .NET out of it.
+		{"cd, then .NET: the start folder", root, `cd internal; ` + net, true, false},
+		{"cd out, then .NET: still the project", root, `cd '` + outside + `'; ` + net, true, false},
+		{"cd, then a cmdlet: the location", root, `cd internal; Set-Content a.go x`, true, false},
+		{"cd out, then a cmdlet: outside", root, `cd '` + outside + `'; Set-Content a.go x`, false, false},
+		// The process starts outside it.
+		{"cd in, then .NET: the start folder", outside, `cd '` + root + `'; ` + net, false, false},
+		{"cd in, then a cmdlet: the project", outside, `cd '` + root + `'; Set-Content a.go x`, true, false},
+		// The .NET folder is set, the location is not.
+		{"SetCurrentDirectory out, then .NET", root, `[IO.Directory]::SetCurrentDirectory('` + outside + `'); ` + net, false, false},
+		{"CurrentDirectory = out, then .NET", root, `[Environment]::CurrentDirectory = '` + outside + `'; ` + net, false, false},
+		{"SetCurrentDirectory out, then a cmdlet", root, `[IO.Directory]::SetCurrentDirectory('` + outside + `'); Set-Content a.go x`, true, false},
+		{"SetCurrentDirectory in, then .NET", outside, `[IO.Directory]::SetCurrentDirectory('` + root + `'); ` + net, true, false},
+		// A folder stele cannot read is unknown, not a guess.
+		{"SetCurrentDirectory of a variable", root, `[IO.Directory]::SetCurrentDirectory($d); ` + net, false, false},
+		// Code stele cannot read may set it: a relative .NET path asks.
+		{"a script, then .NET", root, `./setup.ps1; ` + net, false, true},
+		{"a script, then a full path", root, `./setup.ps1; [IO.File]::WriteAllText('` + filepath.Join(root, "a.go") + `','x')`, true, false},
+		// A powershell it starts is a new process, in the location.
+		{"a nested powershell, after a cd", root, `cd '` + outside + `'; powershell -c "` + net + `"`, false, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ev := adapter.Event{Kind: adapter.PreShell, SessionID: "s1", PromptID: fmt.Sprintf("p%d", i), Cwd: c.cwd, Dialect: adapter.PowerShell, Command: c.command}
+			a := beforeBash(ev, adapter.Switches{})
+			if a.Deny != c.deny {
+				t.Fatalf("deny = %v, want %v: %+v", a.Deny, c.deny, a)
+			}
+			if !c.deny && (a.Ask != "") != c.ask {
+				t.Fatalf("ask = %q, want an ask: %v", a.Ask, c.ask)
+			}
+		})
+	}
+}

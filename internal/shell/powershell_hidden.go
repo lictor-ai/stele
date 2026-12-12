@@ -152,6 +152,10 @@ func (p *psReader) lose() {
 	p.blind = true
 	p.dirOK = false
 	p.dirLost = true
+	p.netOK = false // it may set the .NET folder too (#234)
+	if p.netDeferred {
+		p.res.over = true
+	}
 	p.stack = nil
 }
 
@@ -274,6 +278,17 @@ func (p *psReader) word(st psStmt, i int) {
 			if p.blocks[name] && !p.assigned(st.toks, i) {
 				p.call() // a script block kept in a variable: it may be run from here
 			}
+		}
+	}
+	if strings.Contains(strings.ToLower(t.text), "currentdirectory") {
+		// [IO.Directory]::SetCurrentDirectory, [Environment]::CurrentDirectory:
+		// the .NET folder. The statement sets it itself when it starts with
+		// the call, which stele reads whole; anywhere else, a string a
+		// script runs or a form stele does not read, it may be set to what
+		// stele does not know (#234).
+		l := strings.ToLower(strings.ReplaceAll(t.text, "\x00", ""))
+		if t.quoted || i != headIndex(st.toks) || !(strings.HasSuffix(l, "]::currentdirectory") || strings.HasSuffix(l, "]::setcurrentdirectory")) {
+			p.netLost()
 		}
 	}
 	if t.quoted {
