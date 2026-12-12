@@ -825,6 +825,11 @@ type psReader struct {
 	// name: a command it does not know may be one. drives is set once it
 	// makes a drive, which may be on the environment or on variables.
 	alias, drives bool
+	// pathSet is set once the command changes $env:PATH or $env:PSModulePath: a
+	// command found there may be a script. dirLost, once code that may have
+	// moved the folder ran (D102), and moves, once a body that is not run
+	// here may move it.
+	pathSet, dirLost, moves bool
 }
 
 // psWild is how a command takes a wildcard: force matches hidden entries too
@@ -952,7 +957,7 @@ func (p *psReader) unset(name string) {
 	}
 	p.set[name] = true
 	if name == "env:path" || name == "env:psmodulepath" || name == allEnv {
-		p.alias = true // a command it finds may be a script or a module that loads
+		p.pathSet = true // a command it finds may be a script or a module that loads
 	}
 	if env, ok := strings.CutPrefix(name, "env:"); ok {
 		p.res.fold(env)
@@ -1987,6 +1992,7 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 		}
 	case "cd", "pushd":
 		if p.later > 0 {
+			p.moves = true
 			return // in a block that runs when it is called: not moved here
 		}
 		ps, _ := path(0)
@@ -2012,6 +2018,9 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 		}
 		if d, ok := p.abs(v); ok {
 			p.dir, p.loc = d, ""
+			if p.dirLost && filepath.IsAbs(psPath(v)) {
+				p.dirOK, p.dirLost = true, false // it names the folder, as it is
+			}
 		} else {
 			p.dirOK = false
 			if dropsDir(p.dir, v) {
@@ -2020,6 +2029,7 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 		}
 	case "popd":
 		if p.later > 0 {
+			p.moves = true
 			return
 		}
 		if n := len(p.stack); n > 0 {
@@ -2482,6 +2492,9 @@ func (p *psReader) addTok(t psTok, k Kind, literal bool) {
 	path, ok := p.abs(v)
 	if !ok {
 		p.res.unknown++
+		if (p.dirLost && !p.dirOK || p.later > 0) && !strings.HasPrefix(v, "~") && !strings.ContainsAny(v[:1], `\/`) && !(len(v) > 1 && v[1] == ':') {
+			p.res.over = true // a relative path: the folder it is in is not known (D102)
+		}
 		return
 	}
 	if !literal && strings.ContainsAny(v, "*?[`") {

@@ -15,15 +15,58 @@ import (
 // made unknown: the variable it names, or, when it names none stele can
 // read, everything (opaque).
 
-// psHazards are the texts in a word, in lower case, that run code stele
-// cannot read in this process, or reach the session's variables and
-// environment other than by name: $ExecutionContext (its SessionState,
-// InvokeProvider and InvokeCommand), a script block made from a string or
-// run with .Invoke(), a runspace, assemblies and types loaded from code.
+// psHazards are the texts in a word, in lower case and without the marks of a
+// variable, that call code stele cannot read in this process, or reach the
+// session's state other than by name: a member of $ExecutionContext (its
+// SessionState, InvokeProvider and InvokeCommand), a script block made from a
+// string or run with .Invoke(), a runspace, assemblies and types loaded from
+// code. They are calls and members, not names: $ExecutionContext on its own,
+// or [System.Management.Automation.PSCredential], is a value that runs
+// nothing. Such code may move the folder too.
 var psHazards = []string{
-	"executioncontext", "scriptblock", "sessionstate", "runspace", "pscmdlet", "psvariable",
-	"invokecommand", ".invoke", "::invoke", ".dynamicinvoke", "management.automation",
-	"[powershell]", "[reflection.", "system.reflection", "[activator]", "appdomain]", "psdefaultparametervalues",
+	"executioncontext.", "executioncontext[", "scriptblock]::", ".sessionstate", "runspace]::", ".runspace",
+	"runspacefactory", ".pscmdlet", "pscmdlet.", ".psvariable", "invokecommand.", ".invokecommand",
+	".invoke", "::invoke", ".dynamicinvoke", "[powershell]::", "powershell]::", "[reflection.",
+	"system.reflection", "[activator]::", "activator]::", "appdomain]::", "appdomain.",
+}
+
+// psPrograms are the program names stele knows: a bare one runs a program,
+// which cannot change the session's folder, variables or environment.
+var psPrograms = map[string]bool{"go": true, "npm": true, "npx": true, "node": true, "python": true, "python3": true,
+	"py": true, "pip": true, "pip3": true, "cargo": true, "rustc": true, "dotnet": true, "make": true, "cmake": true,
+	"gcc": true, "g++": true, "clang": true, "java": true, "javac": true, "mvn": true, "gradle": true, "yarn": true,
+	"pnpm": true, "bun": true, "deno": true, "docker": true, "kubectl": true, "terraform": true, "ssh": true, "scp": true,
+	"rsync": true, "grep": true, "sed": true, "awk": true, "find": true, "tar": true, "zip": true, "unzip": true,
+	"msbuild": true, "pytest": true, "ruff": true, "eslint": true, "tsc": true, "prettier": true, "gofmt": true,
+	"gh": true, "stele": true, "ping": true, "ipconfig": true, "whoami": true, "hostname": true, "tasklist": true,
+	"taskkill": true, "where": true, "nuget": true, "composer": true, "php": true, "ruby": true, "gem": true,
+	"bundle": true, "rake": true}
+
+// psBuiltins are the cmdlets and aliases of PowerShell itself that a PATH or
+// PSModulePath cannot replace: a command is an alias, a function or a cmdlet
+// before it is a file found on the path.
+var psBuiltins = map[string]bool{"get-date": true, "select-string": true, "sls": true, "select-object": true, "select": true,
+	"where-object": true, "where": true, "foreach-object": true, "sort-object": true, "sort": true, "measure-object": true,
+	"measure": true, "group-object": true, "group": true, "format-table": true, "ft": true, "format-list": true, "fl": true,
+	"out-null": true, "out-string": true, "out-host": true, "write-error": true, "write-warning": true, "write-verbose": true,
+	"write-debug": true, "convertto-json": true, "convertfrom-json": true, "get-process": true, "get-command": true,
+	"get-location": true, "pwd": true, "gl": true, "get-random": true, "start-sleep": true, "sleep": true, "join-path": true,
+	"split-path": true, "get-host": true, "get-service": true, "get-member": true, "compare-object": true, "diff": true,
+	"get-filehash": true, "get-help": true, "test-connection": true, "get-childitem": true, "get-alias": true,
+	"set-strictmode": true, "get-unique": true, "get-module": true, "get-psdrive": true, "clear-host": true, "cls": true}
+
+// psProgram reports whether a bare command name keeps the session as it is
+// under a PATH that was changed: a program stele knows, or a name with the
+// extension of one, which no PowerShell script has.
+func psProgram(name string) bool {
+	if psPrograms[name] || psBuiltins[name] {
+		return true
+	}
+	switch filepath.Ext(name) {
+	case ".exe", ".cmd", ".bat", ".com":
+		return true
+	}
+	return false
 }
 
 // psBindParams are the parameters that bind a variable by name, in lower
@@ -79,15 +122,44 @@ func (p *psReader) statement(st psStmt) {
 	p.read(st)
 }
 
-// opaque notes code that stele cannot read, run in this process: it may set
-// any variable or environment variable, give one a type or make it read-only
-// so a later assignment fails, and change the directory. Nothing is known
-// from then on (#228).
-func (p *psReader) opaque() {
+// forget notes code stele cannot read that cannot move the folder: it may set
+// any variable or environment variable, or give one a type or make it
+// read-only so a later assignment fails. No variable or environment variable
+// is known from then on (#228).
+func (p *psReader) forget() {
 	p.unknownItem()
 	p.typedAll = true
+}
+
+// lose notes code that may change the folder: Set-Location in a script, a
+// module or code run from text. A path the command writes by a relative path
+// from then on is not placed, and the command is not read in full (D102). In a
+// body that is not run here, the folder is lost when the body is called.
+func (p *psReader) lose() {
+	if p.later > 0 {
+		p.moves = true
+		return
+	}
 	p.dirOK = false
+	p.dirLost = true
 	p.stack = nil
+}
+
+// opaque notes code stele cannot read, run in this process: it may do what
+// forget says, and change the folder.
+func (p *psReader) opaque() {
+	p.forget()
+	p.lose()
+}
+
+// call notes the call of a function or a script block the command defined,
+// whose body stele read: it does what its statements did, and moves the
+// folder only if one of them did, or ran code stele cannot read.
+func (p *psReader) call() {
+	p.forget()
+	if p.moves {
+		p.lose()
+	}
 }
 
 // forgetVar makes the variable a name writes unknown: the name as written,
@@ -152,6 +224,7 @@ func (p *psReader) prologue(st psStmt) {
 func (p *psReader) word(st psStmt, i int) {
 	t := st.toks[i]
 	if t.deep {
+		p.res.over = true // nested deeper than stele reads: not read in full (D101)
 		p.opaque()
 	}
 	if len(t.subs) > 0 {
@@ -170,19 +243,22 @@ func (p *psReader) word(st psStmt, i int) {
 		for j := 1; j < len(parts); j += 2 {
 			name := strings.ToLower(parts[j])
 			if p.blocks[name] && !p.assigned(st.toks, i) {
-				p.opaque() // a script block kept in a variable: it may be run from here
+				p.call() // a script block kept in a variable: it may be run from here
 			}
 		}
 	}
 	if t.quoted {
 		return // a string is only text
 	}
-	lower := strings.ToLower(t.text)
+	lower := strings.ReplaceAll(strings.ToLower(t.text), "\x00", "")
 	for _, h := range psHazards {
 		if strings.Contains(lower, h) {
 			p.opaque()
 			break
 		}
+	}
+	if strings.Contains(lower, "psdefaultparametervalues") {
+		p.forget() // a default for a parameter may be -OutVariable
 	}
 	if strings.Contains(t.text, ".$") || strings.Contains(t.text, ".'") || strings.Contains(t.text, `."`) ||
 		(strings.HasSuffix(t.text, ".") && len(t.text) > 1 && !strings.HasSuffix(t.text, "..") && i+1 < len(st.toks) && st.toks[i+1].kind == psGroupK) {
@@ -279,6 +355,9 @@ var psDrives = map[string]bool{"new-psdrive": true, "ndr": true, "mount": true}
 func (p *psReader) callee(head psTok, words []psTok, viaOp bool) {
 	lower := strings.ToLower(head.text)
 	if head.kind != psWordK || head.dynamic || strings.IndexByte(head.text, 0) >= 0 {
+		if name, ok := strings.CutPrefix(lower, "\x00"); viaOp && ok && strings.HasSuffix(name, "\x00") && p.blocks[strings.TrimSuffix(name, "\x00")] && !head.dynamic {
+			return // a script block the command defined: word has read what it does
+		}
 		if viaOp {
 			p.opaque() // & $q, . $q, & (expr): code stele cannot name
 		}
@@ -294,10 +373,12 @@ func (p *psReader) callee(head psTok, words []psTok, viaOp bool) {
 		return
 	}
 	switch {
+	case lower == "add-type":
+		p.forget() // it compiles code: a call of it may set a variable, but not move the folder
 	case psLoads[lower]:
 		p.opaque()
 	case p.fns[unscoped(lower)]:
-		p.opaque() // a function the command defined: it runs again
+		p.call() // a function the command defined: it runs again
 	case psAliases[lower]:
 		p.alias = true
 	case psDrives[lower]:
@@ -316,9 +397,16 @@ func (p *psReader) callee(head psTok, words []psTok, viaOp bool) {
 	case lower == "invoke-command" || lower == "icm":
 		p.invokeCommand(words[1:])
 	default:
-		if _, known := psCommands[lower]; !known && p.alias && !psReadOnly[lower] && !psItemCmds[lower] && !psKeywords[lower] &&
+		if _, known := psCommands[lower]; !known && (p.alias || p.pathSet) && !psReadOnly[lower] && !psItemCmds[lower] && !psKeywords[lower] &&
 			lower != "" && (letter(lower[0]) || lower[0] == '_') && !strings.ContainsAny(lower, `\/`) {
-			p.opaque() // an alias may have named it
+			switch {
+			case p.alias:
+				p.opaque() // an alias may have named it
+			case psProgram(lower):
+				p.forget() // a program, but a changed PATH may find a script of the name
+			default:
+				p.opaque() // a script, or a module the changed path loads, may move the folder
+			}
 		}
 	}
 }

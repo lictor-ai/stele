@@ -761,3 +761,79 @@ func TestPowerShellParentDirectoryIsNotOpaque(t *testing.T) {
 		t.Errorf("%v, unknown %d; want %v", got, unknown, want)
 	}
 }
+
+// Code stele cannot read keeps the folder when it cannot move it, and when it
+// can, a relative path written after it is Over, not dropped unseen (D102).
+func TestPowerShellFolderAfterOpaqueCode(t *testing.T) {
+	env(t, map[string]string{})
+	cwd := t.TempDir()
+	a := filepath.Join(cwd, "a.go")
+	abs := filepath.Join(cwd, "abs.txt")
+	for _, c := range []struct {
+		name, cmd string
+		kept      bool // the folder is known: a.go is the target
+		over      bool
+	}{
+		// Code that cannot move the folder.
+		{"PATH idiom", `$env:PATH += ';x'; go build; Set-Content a.go x`, true, false},
+		{"PATH rebuilt", `$env:Path = [System.Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [System.Environment]::GetEnvironmentVariable('Path','User'); npm test; Set-Content a.go x`, true, false},
+		{"PATH, an exe", `$env:PATH += ';x'; tool.exe; Set-Content a.go x`, true, false},
+		{"PSModulePath, a program", `$env:PSModulePath = 'x'; git status; Set-Content a.go x`, true, false},
+		{"a cmdlet of PowerShell", `$env:PATH += ';x'; Get-Date; Set-Content a.go x`, true, false},
+		{"$ExecutionContext named", `Write-Host $ExecutionContext; Set-Content a.go x`, true, false},
+		{"an Automation type named", `$p = [System.Management.Automation.PSCredential]::Empty; Set-Content a.go x`, true, false},
+		{"Add-Type", `Add-Type -AssemblyName System.Web; Set-Content a.go x`, true, false},
+		{"a function that moves nothing", `function f { 'x' }; f; Set-Content a.go x`, true, false},
+		{"a block that moves nothing", `$sb = { go vet }; & $sb; Set-Content a.go x`, true, false},
+		{"a function that calls one", `function g { 1 }; function f { g }; f; Set-Content a.go x`, true, false},
+		// Code that may move it.
+		{"PATH, a name that may be a script", `$env:PATH += ';x'; build; Set-Content a.go x`, false, true},
+		{"PSModulePath, a cmdlet that loads", `$env:PSModulePath = 'x'; Get-Foo; Set-Content a.go x`, false, true},
+		{"a script", `./build.ps1; Set-Content a.go x`, false, true},
+		{"a script, dot-sourced", `. ./env.ps1; Set-Content a.go x`, false, true},
+		{"Import-Module", `Import-Module foo; Set-Content a.go x`, false, true},
+		{"iex of text", `iex $s; Set-Content a.go x`, false, true},
+		{"& a variable", `& $q; Set-Content a.go x`, false, true},
+		{"a script block made from text", `[scriptblock]::Create($s).Invoke(); Set-Content a.go x`, false, true},
+		{"a member of $ExecutionContext", `$ExecutionContext.SessionState.Path.SetLocation($d); Set-Content a.go x`, false, true},
+		{"a function that moves", `function f { cd sub }; f; Set-Content a.go x`, false, true},
+		{"a function that calls a script", `function f { ./x.ps1 }; f; Set-Content a.go x`, false, true},
+		{"a block that moves", `$sb = { Set-Location sub }; & $sb; Set-Content a.go x`, false, true},
+		{"deeper than stele reads", `Write-Host ` + strings.Repeat("$(", 9) + `1` + strings.Repeat(")", 9) + `; Set-Content a.go x`, false, true},
+		// A relative path in a body is placed when the body is called.
+		{"a relative write in a body", `function f { Set-Content a.go x }; f`, false, true},
+	} {
+		res := ReadPowerShell(c.cmd, cwd)
+		var found bool
+		for _, g := range res.Targets {
+			if g.Path == a {
+				found = true
+			}
+		}
+		if found != c.kept || res.Over != c.over {
+			t.Errorf("%s: %q: targets %v, over %v; want a.go %v, over %v", c.name, c.cmd, res.Targets, res.Over, c.kept, c.over)
+		}
+	}
+	// No relative path afterwards, nothing to ask for; an absolute one is read.
+	for _, c := range []struct {
+		name, cmd string
+		targets   int
+	}{
+		{"a script, nothing after", `./build.ps1`, 0},
+		{"a script, then an absolute path", `./build.ps1; Set-Content ` + abs + ` x`, 1},
+		{"PATH, nothing written", `$env:PATH += ';x'; go build`, 0},
+		{"PATH, an unknown name, nothing written", `$env:PATH += ';x'; build`, 0},
+		{"a script, then a read", `./build.ps1; Get-Content a.go`, 0},
+		{"Import-Module, then an absolute path", `Import-Module m; Remove-Item ` + abs, 1},
+		{"a cd to a variable, then a relative path", `cd $u; Set-Content a.go x`, 0},
+	} {
+		res := ReadPowerShell(c.cmd, cwd)
+		if res.Over || len(res.Targets) != c.targets {
+			t.Errorf("%s: %q: targets %v, over %v; want %d targets, not over", c.name, c.cmd, res.Targets, res.Over, c.targets)
+		}
+	}
+	// The folder is known again after a cd to an absolute path.
+	if res := ReadPowerShell(`./build.ps1; cd `+cwd+`; Set-Content a.go x`, cwd); res.Over || len(res.Targets) != 1 || res.Targets[0].Path != a {
+		t.Errorf("after cd to an absolute path: %v, over %v", res.Targets, res.Over)
+	}
+}

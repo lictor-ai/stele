@@ -509,3 +509,60 @@ func TestHookBashOverNoAsk(t *testing.T) {
 		t.Errorf("no over ask: %+v", a)
 	}
 }
+
+// 15. PowerShell code stele cannot read (#228, D102): code that cannot move
+// the folder keeps it, so a write after it is still denied; code that may
+// move it makes a relative write after it ask, and a command that writes
+// nothing relative after it does not.
+func TestHookBashPowerShellOpaque(t *testing.T) {
+	root := project(t, hookRules)
+	clock(t, time.Now())
+	abs := filepath.Join(root, "out.txt")
+	ev := adapter.Event{Kind: adapter.PreShell, SessionID: "s1", PromptID: "p1", Cwd: root, Dialect: adapter.PowerShell}
+	write := "; Set-Content internal/secret.go x"
+	for _, c := range []struct {
+		name, command string
+		deny, ask     bool
+	}{
+		// Code that cannot move the folder: the write is read, and denied.
+		{"PATH idiom", `$env:PATH += ';x'; go build` + write, true, false},
+		{"PATH rebuilt", `$env:Path = [System.Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [System.Environment]::GetEnvironmentVariable('Path','User'); npm test` + write, true, false},
+		{"$ExecutionContext named", `Write-Host $ExecutionContext` + write, true, false},
+		{"Add-Type", `Add-Type -AssemblyName System.Web` + write, true, false},
+		{"a function that moves nothing", `function f { 'x' }; f` + write, true, false},
+		{"a block that moves nothing", `$sb = { go vet }; & $sb` + write, true, false},
+		{"a type of Automation named", `$p = [System.Management.Automation.PSCredential]::Empty` + write, true, false},
+		// Code that may move it: the relative write is not read, and asks.
+		{"a script, dot-sourced", `. ./env.ps1` + write, false, true},
+		{"a script", `./build.ps1` + write, false, true},
+		{"Import-Module", `Import-Module foo` + write, false, true},
+		{"iex of text", `iex $s` + write, false, true},
+		{"a script block made from text", `[scriptblock]::Create($s).Invoke()` + write, false, true},
+		{"a function that moves", `function f { cd sub }; f` + write, false, true},
+		{"PATH, a name that may be a script", `$env:PATH += ';x'; build` + write, false, true},
+		{"nested deeper than stele reads", `Write-Host ` + strings.Repeat("$(", 9) + `1` + strings.Repeat(")", 9) + write, false, true},
+		// Nothing relative written after it: nothing to ask about.
+		{"PATH, nothing written", `$env:PATH = 'x'; go build`, false, false},
+		{"a script, nothing written", `./build.ps1`, false, false},
+		{"a script, then an absolute path", `./build.ps1; Set-Content ` + abs + ` x`, false, false},
+		{"a script, then a read", `./build.ps1; Get-Content internal/secret.go`, false, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := ev
+			e.Command = c.command
+			a := beforeBash(e, adapter.Switches{})
+			if a.Deny != c.deny {
+				t.Fatalf("deny = %v, want %v: %+v", a.Deny, c.deny, a)
+			}
+			if c.deny {
+				return
+			}
+			if (a.Ask != "") != c.ask {
+				t.Fatalf("ask = %q, want an ask: %v", a.Ask, c.ask)
+			}
+			if c.ask && !strings.Contains(a.Ask, "more than stele can read in full") {
+				t.Errorf("the ask does not say the command is more than stele reads:\n%s", a.Ask)
+			}
+		})
+	}
+}
