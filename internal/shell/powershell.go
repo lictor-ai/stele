@@ -850,7 +850,7 @@ type psReader struct {
 	// full (D102). writes is set once a body that is not run here sets a
 	// variable or the environment; deferred, once one wrote a relative path,
 	// placed in the folder as it is: moving the folder then is not read in full.
-	blind, writes, deferred bool
+	blind, writes, deferred, hidden bool
 }
 
 // psWild is how a command takes a wildcard: force matches hidden entries too

@@ -159,13 +159,29 @@ func (p *psReader) lose() {
 // forget says, and change the folder.
 func (p *psReader) opaque() {
 	p.forget()
+	p.constrained()
 	p.lose()
+}
+
+// constrained notes code stele cannot read that ran: it may have made a
+// variable read-only or typed, so a later assignment fails or changes what is
+// assigned. No variable is a known string from then on (#226, D102). In a body
+// not run here, when it is called.
+func (p *psReader) constrained() {
+	if p.later > 0 {
+		p.hidden = true
+		return
+	}
+	p.typedAll = true
 }
 
 // call notes the call of a function or a script block the command defined,
 // whose body stele read: it does what its statements did, and moves the
 // folder only if one of them did, or ran code stele cannot read.
 func (p *psReader) call() {
+	if p.hidden {
+		p.constrained()
+	}
 	if p.writes {
 		p.forget()
 	}
@@ -272,6 +288,7 @@ func (p *psReader) word(st psStmt, i int) {
 	}
 	if strings.Contains(lower, "psdefaultparametervalues") {
 		p.forget() // a default for a parameter may be -OutVariable
+		p.constrained()
 	}
 	if strings.Contains(t.text, ".$") || strings.Contains(t.text, ".'") || strings.Contains(t.text, `."`) ||
 		(strings.HasSuffix(t.text, ".") && len(t.text) > 1 && !strings.HasSuffix(t.text, "..") && i+1 < len(st.toks) && st.toks[i+1].kind == psGroupK) {
@@ -388,7 +405,8 @@ func (p *psReader) callee(head psTok, words []psTok, viaOp bool) {
 	switch {
 	case lower == "add-type":
 		if !addsAssembly(words[1:]) {
-			p.forget() // it compiles code: a call of it may set a variable, but not move the folder
+			p.forget()
+			p.constrained() // it compiles code: a call of it may set a variable, but not move the folder
 		}
 	case psLoads[lower]:
 		p.opaque()
