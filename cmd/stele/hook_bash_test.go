@@ -638,3 +638,46 @@ func TestHookBashPowerShellDotNetFolder(t *testing.T) {
 		})
 	}
 }
+
+// psTool is a PreToolUse payload for Claude Code's PowerShell tool.
+func psTool(command, cwd string) map[string]any {
+	return map[string]any{
+		"hook_event_name": "PreToolUse", "session_id": "s1", "prompt_id": "p1", "cwd": cwd,
+		"tool_name": "PowerShell", "tool_use_id": "toolu_1",
+		"tool_input": map[string]any{"command": command, "description": "write a file"},
+	}
+}
+
+// Claude Code's PowerShell tool is read like Codex's shell (#237): a write a
+// rule covers is denied, and stele's own files are asked about. Its process
+// lives between calls, so its .NET folder is unknown (D104): a relative .NET
+// path asks, an absolute one is placed.
+func TestHookPowerShellTool(t *testing.T) {
+	root := project(t, hookRules)
+	clock(t, time.Date(2026, 10, 24, 9, 0, 0, 0, time.UTC))
+
+	o, _ := hook(t, psTool("Set-Content internal/secret.go x", root))
+	if !denied(o) || !strings.Contains(o.HookSpecificOutput.PermissionDecisionReason, "internal/secret.go") {
+		t.Errorf("a Set-Content under a rule: %+v", o)
+	}
+	o, _ = hook(t, psTool("Set-Content stele.json x", root))
+	if o.HookSpecificOutput.PermissionDecision != "ask" {
+		t.Errorf("an edit of stele's own file: %+v", o)
+	}
+	// A relative .NET path: the process folder is not known, so it asks.
+	o, _ = hook(t, psTool("[IO.File]::WriteAllText('x.go','y')", root))
+	if o.HookSpecificOutput.PermissionDecision != "ask" {
+		t.Errorf("a relative .NET path: want an ask, got %+v", o)
+	}
+	// An absolute one is placed, and denied by the rule that covers it.
+	abs := strings.ReplaceAll(filepath.Join(root, "internal", "secret.go"), `\`, `/`)
+	o, _ = hook(t, psTool("[IO.File]::WriteAllText('"+abs+"','y')", root))
+	if !denied(o) {
+		t.Errorf("an absolute .NET path under a rule: %+v", o)
+	}
+	// Once the command sets the folder, a relative path is placed again.
+	o, _ = hook(t, psTool("[IO.Directory]::SetCurrentDirectory('"+strings.ReplaceAll(root, `\`, `/`)+"'); [IO.File]::WriteAllText('internal/b.go','y')", root))
+	if !denied(o) {
+		t.Errorf("a relative .NET path after SetCurrentDirectory: %+v", o)
+	}
+}

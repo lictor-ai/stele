@@ -15,7 +15,7 @@ const fresh = `{
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Write|Edit|MultiEdit|Bash",
+        "matcher": "Write|Edit|MultiEdit|Bash|PowerShell",
         "hooks": [
           {
             "type": "command",
@@ -240,7 +240,7 @@ func TestInstallAddsNewEvents(t *testing.T) {
 
 // An install from before Bash was hooked (#57) is out of date: init adds it.
 func TestInstallAddsBash(t *testing.T) {
-	before := strings.Replace(fresh, `"matcher": "Write|Edit|MultiEdit|Bash"`, `"matcher": "Write|Edit|MultiEdit"`, 1)
+	before := strings.Replace(fresh, `"matcher": "Write|Edit|MultiEdit|Bash|PowerShell"`, `"matcher": "Write|Edit|MultiEdit"`, 1)
 	out, changed, _, err := Install([]byte(before), "v1.2.0", adapter.Switches{})
 	if err != nil || !changed {
 		t.Fatalf("Install = changed %v, err %v", changed, err)
@@ -471,5 +471,24 @@ func TestInstalledVersion(t *testing.T) {
 		if got := InstalledVersion(tt.args); got != tt.want {
 			t.Errorf("InstalledVersion(%q) = %q, want %q", tt.args, got, tt.want)
 		}
+	}
+}
+
+// An install from before the PowerShell tool was hooked (#237) is rewritten
+// to the new matcher, in the same group.
+func TestInstallAddsPowerShell(t *testing.T) {
+	before := strings.Replace(fresh, `"matcher": "Write|Edit|MultiEdit|Bash|PowerShell"`, `"matcher": "Write|Edit|MultiEdit|Bash"`, 1)
+	if before == fresh {
+		t.Fatal("fresh lacks the PowerShell matcher")
+	}
+	out, changed, _, err := Install([]byte(before), "v1.2.0", adapter.Switches{})
+	if err != nil || !changed {
+		t.Fatalf("Install = changed %v, err %v", changed, err)
+	}
+	if diff := cmp.Diff(fresh, string(out)); diff != "" {
+		t.Errorf("mismatch (-want +got):\n%s", diff)
+	}
+	if _, changed, _, _ := Install(out, "v1.2.0", adapter.Switches{}); changed {
+		t.Error("a second Install changed the settings")
 	}
 }

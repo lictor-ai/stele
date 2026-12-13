@@ -62,6 +62,16 @@ func PowerShellTargets(command, cwd string) (ts []Target, unknown int) {
 // ReadPowerShell is PowerShellTargets with the cost of the read made known:
 // see Result.
 func ReadPowerShell(command, cwd string) Result {
+	return ReadPowerShellIn(command, cwd, true)
+}
+
+// ReadPowerShellIn is ReadPowerShell for a shell whose process may be older
+// than the command. netKnown is whether the process's .NET folder starts as
+// cwd: true for a command run in a new process, as Codex's is; false for one
+// run in a session that lives between commands, as Claude Code's PowerShell
+// tool is, where an earlier call may have moved it (D104). A relative .NET
+// path is then not placed, and asks.
+func ReadPowerShellIn(command, cwd string, netKnown bool) Result {
 	if len(command) > maxCommand {
 		return Result{Unknown: 1, Over: true}
 	}
@@ -71,13 +81,13 @@ func ReadPowerShell(command, cwd string) Result {
 	// one in the environment.
 	r.ifs = strings.Contains(command, "BASH_ENV")
 	from := r.ifs
-	p := &psReader{res: r, vars: map[string]string{}, set: map[string]bool{}, dir: clean(cwd), dirOK: cwd != "", net: clean(cwd), netOK: cwd != ""}
+	p := &psReader{res: r, vars: map[string]string{}, set: map[string]bool{}, dir: clean(cwd), dirOK: cwd != "", net: clean(cwd), netOK: cwd != "" && netKnown, netUnsure: !netKnown}
 	p.run(command)
 	if r.ifs && !from {
 		// A bash script in it noted IFS as set: read it again with IFS
 		// set from the start, as Targets does (#224).
 		r = &results{seen: map[string]int{}, ifs: true}
-		p = &psReader{res: r, vars: map[string]string{}, set: map[string]bool{}, dir: clean(cwd), dirOK: cwd != "", net: clean(cwd), netOK: cwd != ""}
+		p = &psReader{res: r, vars: map[string]string{}, set: map[string]bool{}, dir: clean(cwd), dirOK: cwd != "", net: clean(cwd), netOK: cwd != "" && netKnown, netUnsure: !netKnown}
 		p.run(command)
 	}
 	return Result{r.out, r.unknown, r.over}
@@ -863,6 +873,10 @@ type psReader struct {
 	netOK       bool
 	useNet      bool
 	netDeferred bool
+	// netUnsure is set when the process may be older than the command: a .NET
+	// path then not placed is not read in full, as after code stele cannot
+	// read (D104).
+	netUnsure bool
 }
 
 // psWild is how a command takes a wildcard: force matches hidden entries too
@@ -3101,7 +3115,7 @@ func psRooted(v string) bool {
 // ran, the path may be one a rule covers: it is not read in full (D102).
 func (p *psReader) unplaced() {
 	p.res.unknown++
-	if p.blind {
+	if p.blind || (p.useNet && p.netUnsure) {
 		p.res.over = true
 	}
 }

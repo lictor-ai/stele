@@ -21,11 +21,14 @@ import (
 // write does (#52). stele reads the command; it never runs it, and a
 // command that writes nothing costs a parse.
 func beforeBash(ev adapter.Event, sw adapter.Switches) adapter.Answer {
-	read := shell.Read
+	var res shell.Result
 	if ev.Dialect == adapter.PowerShell {
-		read = shell.ReadPowerShell // Codex's shell on Windows (D77)
+		// Codex's shell on Windows (D77), and Claude Code's PowerShell tool,
+		// whose process folder is unknown (D104).
+		res = shell.ReadPowerShellIn(ev.Command, ev.Cwd, !ev.Persistent)
+	} else {
+		res = shell.Read(ev.Command, ev.Cwd)
 	}
-	res := read(ev.Command, ev.Cwd)
 	targets := res.Targets
 	var asks, unchecked, roots []string
 	folders := 0 // asks for a folder that holds stele's signing key

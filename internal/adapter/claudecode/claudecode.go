@@ -93,11 +93,12 @@ func added(hunks []hunk) (lines []adapter.Lines, ok bool) {
 // their result. A Read also names a file_path. Write replaces the whole file.
 var writeTool = map[string]bool{"Write": true, "Edit": true, "MultiEdit": true}
 
-// kind is what a hook event, run for tool, is about: Bash is the shell.
+// kind is what a hook event, run for tool, is about: Bash and PowerShell are
+// the shell.
 func kind(event, tool string) adapter.Kind {
 	switch event {
 	case "PreToolUse":
-		if tool == "Bash" {
+		if tool == "Bash" || tool == "PowerShell" {
 			return adapter.PreShell
 		}
 		return adapter.PreTool
@@ -163,8 +164,13 @@ func Parse(stdin []byte) (adapter.Event, error) {
 	if e.Kind.Starts() {
 		e.Native = start{Source: p.Source, AgentType: p.AgentType}
 	}
-	if p.ToolName == "Bash" {
+	switch p.ToolName {
+	case "Bash":
 		e.Command, e.Background = p.ToolInput.Command, p.ToolInput.RunInBackground
+	case "PowerShell":
+		// One session between calls: its .NET folder is not the cwd (D104).
+		e.Command, e.Background = p.ToolInput.Command, p.ToolInput.RunInBackground
+		e.Dialect, e.Persistent = adapter.PowerShell, true
 	}
 	f := p.ToolInput.FilePath
 	if f == "" {

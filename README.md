@@ -169,7 +169,7 @@ hooks: remind on, check on
 ```
 
 - It works on the current directory only, and says so if a parent directory looks like the repository root (not when the current directory is a git worktree or submodule).
-- It adds `stele hook --installed=<version>` to `.claude/settings.json` on `PreToolUse` (matcher `Write|Edit|MultiEdit|Bash`), `PostToolUse` (matcher `Write|Edit|MultiEdit`), `SessionStart` and `SubagentStart`, each with a timeout of 10 s. The rest of the file is kept. `<version>` is the release tag, or `devel` for a build from a commit (`go install ./cmd/stele` in a clone, or `@latest` before a tag); a build from a commit never replaces a release's stamp.
+- It adds `stele hook --installed=<version>` to `.claude/settings.json` on `PreToolUse` (matcher `Write|Edit|MultiEdit|Bash|PowerShell`), `PostToolUse` (matcher `Write|Edit|MultiEdit`), `SessionStart` and `SubagentStart`, each with a timeout of 10 s. The rest of the file is kept. `<version>` is the release tag, or `devel` for a build from a commit (`go install ./cmd/stele` in a clone, or `@latest` before a tag); a build from a commit never replaces a release's stamp.
 - It creates `stele.md` only if there is none. stele never writes `stele.md` or `stele.json` after that.
 - It compiles the rules: `stele.lock`, and `.claude/rules/stele-rules.md`, which Claude Code loads at the start of every session and subagent, like `CLAUDE.md`. So the agent has the rules before its first write. It also builds this machine's rules index in `.stele/`, which the hook reads, and says so with the number of rules; in a fresh clone of a project with [shared rules](#shared-rules), that is what lets the hook enforce them.
 - Running it again prints `up to date, nothing written`. Every run ends with the state of the two write hooks.
@@ -1000,7 +1000,7 @@ stele makes the rules hard to miss. It doesn't make them impossible to break. Kn
 | | Limit | What covers it |
 |---|---|---|
 | 🚪 | A missing, crashed or timed-out hook lets writes through | `stele check` in CI |
-| 🐚 | Bash, NotebookEdit and PowerShell writes aren't checked | `stele check` in CI |
+| 🐚 | Bash, PowerShell and NotebookEdit writes aren't checked | `stele check` in CI |
 | 🤷 | The agent can ignore the rules | Blocks after a write, then CI |
 | 🔍 | A regex sees text, not code | Precise patterns, review |
 | 📁 | Rules are chosen by path, not by task | Few unscoped rules |
@@ -1024,6 +1024,8 @@ stele makes the rules hard to miss. It doesn't make them impossible to break. Kn
 
 <details>
 <summary>What happens to writes through Bash</summary>
+
+Claude Code's PowerShell tool is hooked the same way and read as PowerShell, like Codex's shell below. Its session lasts between calls, so the process's .NET folder at the start of a command is not known: a relative .NET path (`[IO.File]::WriteAllText('x.go','y')`) asks, an absolute one is read.
 
 A Bash command that writes, by redirection, `tee`, `sed -i` or `perl -i`, into a file a scoped rule covers is stopped once per file each turn: the agent gets the rules and is told to use Write or Edit; run again, the command goes through unchecked. With `--remind=off` it is not stopped at all.
 
