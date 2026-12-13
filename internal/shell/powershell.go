@@ -882,6 +882,7 @@ type psReader struct {
 	// depends on such a value, dirSess once a cd went to one.
 	persist, pend, dirSess bool
 	touched, tainted       map[string]bool
+	params                 []psFrame
 }
 
 // start is the state of a process older than the command (D104). Code stele
@@ -905,6 +906,11 @@ func (p *psReader) start() {
 func (p *psReader) sessVar(name string) bool {
 	if p.tainted[name] || p.tainted[unscoped(name)] {
 		return true
+	}
+	for _, f := range p.params {
+		if f.names[name] {
+			return false
+		}
 	}
 	if psAutomatic[name] || name == "home" || name == "pwd" || p.touched[name] || p.touched[unscoped(name)] {
 		return false
@@ -1131,6 +1137,10 @@ func (p *psReader) setItem(drive, item string) {
 			return
 		}
 		delete(p.vars, item)
+		if p.touched == nil {
+			p.touched = map[string]bool{}
+		}
+		p.touched[item] = true // Set-Item variable:f 'a' assigns it
 		if automatic(item) {
 			p.unset(item)
 		}
@@ -1593,6 +1603,9 @@ func psParam(word string, names []string) (name, inline string, hasInline, ok bo
 
 // read reads one statement's command: statement reads what its words do first.
 func (p *psReader) read(st psStmt) {
+	for n := len(p.params); n > 0 && st.depth < p.params[n-1].depth; n-- {
+		p.params = p.params[:n-1] // the body the parameters belong to is over
+	}
 	// Redirections first: they write whatever the command is.
 	var words []psTok
 	for i := 0; i < len(st.toks); i++ {
@@ -1760,9 +1773,18 @@ func (p *psReader) read(st psStmt) {
 	if l := strings.ToLower(name); p.persist && (l == "function" || l == "filter" || l == "param") && !head.quoted {
 		// function f($p) { … }, param($p): the variables are bound when it is
 		// called, not set by an earlier call.
+		// They are known inside that body only: the outer variable is not
+		// touched.
+		d := st.depth
+		if l != "param" {
+			d++
+		}
+		if n := len(p.params); n == 0 || p.params[n-1].depth != d {
+			p.params = append(p.params, psFrame{depth: d, names: map[string]bool{}})
+		}
 		for _, w := range words[1:] {
 			if w.kind == psGroupK {
-				p.touchGroup(w)
+				p.paramNames(w, p.params[len(p.params)-1].names)
 			}
 		}
 	}
@@ -2287,6 +2309,9 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 						if v, ok := p.value(w); ok {
 							rest = append(rest, v)
 						} else {
+							if p.persist && p.tokSess(w) {
+								p.res.sessOver |= sessSet // "echo x > $o": an earlier call may have set it
+							}
 							p.res.unknown++
 							return
 						}
@@ -3289,17 +3314,24 @@ func (p *psReader) bodyWrites() {
 var psItemDrive = map[string]bool{"env": true, "variable": true, "function": true, "alias": true,
 	"hklm": true, "hkcu": true, "cert": true, "wsman": true}
 
-// touchGroup notes the variables a group names as assigned by the command.
-func (p *psReader) touchGroup(g psTok) {
+// psFrame holds the parameters of a function or script block, known while the
+// statements at depth or deeper are read.
+type psFrame struct {
+	depth int
+	names map[string]bool
+}
+
+// paramNames adds the variables a parameter group names, lower case.
+func (p *psReader) paramNames(g psTok, names map[string]bool) {
 	for _, st := range g.group {
 		for _, u := range st.toks {
 			if u.kind == psGroupK {
-				p.touchGroup(u)
+				p.paramNames(u, names)
 				continue
 			}
 			parts := strings.Split(u.text, "\x00")
 			for i := 1; i < len(parts); i += 2 {
-				p.forgetVar(strings.ToLower(parts[i]))
+				names[strings.ToLower(parts[i])] = true
 			}
 		}
 	}
