@@ -2,7 +2,6 @@ package shell
 
 import (
 	"path/filepath"
-	"runtime"
 	"testing"
 )
 
@@ -14,7 +13,7 @@ func TestPowerShellSession(t *testing.T) {
 	cwd := t.TempDir()
 	other := t.TempDir()
 	sub := filepath.Join(cwd, "sub")
-	env(t, map[string]string{"TEMP": other})
+	env(t, map[string]string{"TEMP": other, "STELE_T": other})
 	w := `[IO.File]::WriteAllText('a.go','x')`
 	for _, c := range []struct {
 		name, cmd string
@@ -50,6 +49,24 @@ func TestPowerShellSession(t *testing.T) {
 		// with no volume.
 		{"a drive made by New-PSDrive", `Set-Content src:a.go x`, nil, true},
 		{"a drive with a path", `Set-Content src:\a.go x`, nil, true},
+		// A variable the command never assigns may have been set by an earlier call.
+		{"a variable no command assigns", `Set-Content $out x`, nil, true},
+		{"a variable in a string", `Set-Content "$out\a.go" x`, nil, true},
+		{"an $env: value this command sets", `$env:X = 'e'; Set-Content $env:X x`, nil, false},
+		// A nested bash reads no environment variable of the hook's.
+		{"bash -c, an environment variable", `bash -c 'echo x > $STELE_T/a.go'`, nil, true},
+		{"bash -c, quoted", `bash -c 'echo x > "$STELE_T/a.go"'`, nil, true},
+		{"wsl bash -c", `wsl bash -c 'echo x > $STELE_T/a.go'`, nil, true},
+		{"bash -c, no variable", `bash -c 'echo x > a.go'`, []string{filepath.Join(cwd, "a.go")}, false},
+		// What asks only for its own cause: none of these does.
+		{"a variable made of the location", `$d = Join-Path $PWD build; New-Item -ItemType Directory $d`, nil, false},
+		{"a variable set from a command", `$d = (Get-Item .).FullName; Set-Content $d x`, nil, false},
+		{"foreach over a glob", `foreach ($f in Get-ChildItem *.txt) { Set-Content $f x }`, nil, false},
+		{"Tee-Object after a program", `npm test | Tee-Object -FilePath log.txt`, []string{filepath.Join(cwd, "log.txt")}, false},
+		{"Out-File after a program", `go test 2>&1 | Out-File log.txt`, []string{filepath.Join(cwd, "log.txt")}, false},
+		{"a program, then a cmdlet", `npm install; Set-Content x.txt y`, []string{filepath.Join(cwd, "x.txt")}, false},
+		{"a variable set to a literal", `$f = 'out.txt'; Set-Content $f x`, []string{filepath.Join(cwd, "out.txt")}, false},
+		{"$HOME", `Set-Content $HOME\a.go x`, nil, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			r := ReadPowerShellIn(c.cmd, cwd, false)
@@ -69,6 +86,26 @@ func TestPowerShellSession(t *testing.T) {
 				t.Errorf("over = %v, want %v (unknown %d)", r.Over, c.over, r.Unknown)
 			}
 		})
+	}
+}
+
+// The same commands, run as Codex runs them in a new process: what the
+// session adds asks nothing there, and every path is read as it was.
+func TestPowerShellNewProcessSame(t *testing.T) {
+	cwd := t.TempDir()
+	other := t.TempDir()
+	env(t, map[string]string{"STELE_T": other})
+	for _, cmd := range []string{
+		`bash -c 'echo x > $STELE_T/a.go'`, `Set-Content $out x`, `Set-Content src:a.go x`, `[IO.File]::WriteAllText('a.go','x')`,
+		`npm install; Set-Content x.txt y`,
+	} {
+		if r := ReadPowerShell(cmd, cwd); r.Over || r.NetFolder {
+			t.Errorf("%s: %+v", cmd, r)
+		}
+	}
+	r := ReadPowerShell(`bash -c 'echo x > $STELE_T/a.go'`, cwd)
+	if len(r.Targets) != 1 || r.Targets[0].Path != filepath.Join(other, "a.go") {
+		t.Errorf("a nested bash in a new process: %+v", r)
 	}
 }
 
@@ -92,28 +129,14 @@ func TestPowerShellNewProcessUnchanged(t *testing.T) {
 	}
 }
 
-// A drive letter of this machine is real: PowerShell cannot make a drive of a
-// name a volume has. One that is not there may be a folder an earlier call
-// chose.
-func TestPowerShellSessionDriveLetters(t *testing.T) {
-	oldWin, oldExists := windows, driveExists
-	t.Cleanup(func() { windows, driveExists = oldWin, oldExists })
-	windows = true
-	driveExists = func(c byte) bool { return c == 'C' || c == 'c' }
+// A drive letter is read as written, as for a new process: a drive an earlier
+// call remapped (Remove-PSDrive, subst, net use) is a documented gap (D104).
+func TestPowerShellSessionDriveLetter(t *testing.T) {
 	cwd := t.TempDir()
-	r := ReadPowerShellIn(`Set-Content Q:\a.go x`, cwd, false)
-	if len(r.Targets) != 0 || !r.Over {
-		t.Errorf("a letter with no volume: %+v", r)
+	if r := ReadPowerShellIn(`Set-Content C:\a.go x`, cwd, false); r.Over {
+		t.Errorf("a drive letter asks: %+v", r)
 	}
-	r = ReadPowerShell(`Set-Content Q:\a.go x`, cwd)
-	if r.Over {
-		t.Errorf("a new process: %+v", r)
-	}
-	if runtime.GOOS != "windows" {
-		return // C:\ is no absolute path here
-	}
-	r = ReadPowerShellIn(`Set-Content C:\a.go x`, cwd, false)
-	if len(r.Targets) != 1 || r.Over {
-		t.Errorf("a letter that is there: %+v", r)
+	if r := ReadPowerShellIn(`Set-Content Q:\a.go x`, cwd, false); r.Over {
+		t.Errorf("a drive letter asks: %+v", r)
 	}
 }

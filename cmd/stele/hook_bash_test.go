@@ -678,6 +678,15 @@ func TestHookPowerShellTool(t *testing.T) {
 			t.Errorf("%s: want an ask, got %+v", command, o)
 		}
 	}
+	if o, _ = hook(t, psTool(`Set-Content $out x`, root)); !strings.Contains(o.HookSpecificOutput.PermissionDecisionReason, "this PowerShell command writes a path that depends") {
+		t.Errorf("a variable no command assigns: %+v", o)
+	}
+	// What the session adds asks only for its own causes.
+	for _, command := range []string{`npm install; Set-Content x.txt y`, `go test 2>&1 | Out-File log.txt`, `$f = 'out.txt'; Set-Content $f x`} {
+		if o, out := hook(t, psTool(command, root)); out != "" {
+			t.Errorf("%s: want no answer, got %+v", command, o)
+		}
+	}
 	// stele's own files named in a message say PowerShell too.
 	if o, _ = hook(t, psTool("Set-Content stele.json x", root)); !strings.Contains(o.HookSpecificOutput.PermissionDecisionReason, "stele") {
 		t.Errorf("ask: %+v", o)

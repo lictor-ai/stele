@@ -69,11 +69,9 @@ func ReadPowerShell(command, cwd string) Result {
 // than the command. netKnown is whether the process starts as the command's
 // own: true for a command run in a new process, as Codex's is; false for one
 // run in a session that lives between commands, as Claude Code's PowerShell
-// tool is (D104). An earlier call may then have moved the .NET folder, set
-// any $env: variable, or made a drive (New-PSDrive) on a folder or on the
-// environment: none is assumed. A path stele cannot place for that is not
-// read in full, so the hook asks; a drive letter that exists on this machine
-// is real, since PowerShell cannot make a drive of that name.
+// tool is (D104). An earlier call may then have moved the .NET folder, set an
+// $env: variable or any other, or made a drive: a path that depends on one is
+// not placed and not read in full, so the hook asks (see start).
 func ReadPowerShellIn(command, cwd string, netKnown bool) Result {
 	if len(command) > maxCommand {
 		return Result{Unknown: 1, Over: true}
@@ -95,7 +93,7 @@ func ReadPowerShellIn(command, cwd string, netKnown bool) Result {
 		p.start()
 		p.run(command)
 	}
-	return Result{Targets: r.out, Unknown: r.unknown, Over: r.over, NetFolder: r.netFolder}
+	return Result{Targets: r.out, Unknown: r.unknown, Over: r.over || r.sessOver != 0, NetFolder: !r.over && r.sessOver == sessNet, SessionSet: !r.over && r.sessOver&sessSet != 0}
 }
 
 // psKind is what a token is.
@@ -879,35 +877,40 @@ type psReader struct {
 	useNet      bool
 	netDeferred bool
 	// persist is set when the process may be older than the command (D104):
-	// see start.
-	persist bool
+	// see start. sess is set when a lookup found a value an earlier call may
+	// have set. touched are the variables the command assigns, touchedAll
+	// once it cannot say which.
+	persist, sess, touchedAll bool
+	touched                   map[string]bool
 }
 
-// start is the state of a process older than the command: code stele never
-// saw ran in it, so it is blind, every $env: variable and any drive may have
-// been set, and a name for a command may have been made.
+// start is the state of a process older than the command (D104). Code stele
+// never saw ran in it, so it asks (the session causes) for four things only:
+// a relative .NET path while the process folder is unknown, an $env: value, a
+// variable the command never assigns, and a path on a named drive that is no
+// known non-folder one. Anything else is read as for a new process: a
+// function, an alias, a typed variable, a drive letter and subst an earlier
+// call made are a documented gap.
 func (p *psReader) start() {
 	if !p.persist {
 		return
 	}
-	p.blind, p.drives, p.alias = true, true, true
-	if p.set == nil {
-		p.set = map[string]bool{}
-	}
-	p.set[allEnv] = true
+	p.res.sess = true
+	p.res.fold("\x00") // a bash it runs reads no environment variable of the hook's
 }
 
-// driveReal reports whether the letter names a drive of this machine. On
-// Windows PowerShell cannot make a drive of a letter a volume already has, so
-// only a letter that is not there may map to a folder an earlier call chose.
-// Elsewhere there are no drive letters, and a path with one is no file.
-func driveReal(c byte) bool { return windows && driveExists(c) }
+// Causes of a path stele cannot place that a persistent session adds.
+const (
+	sessNet = 1 << iota // a relative .NET path, the process folder unknown
+	sessSet             // a value an earlier call may have set
+)
 
-// driveExists is whether volume c: is present; a variable for tests.
-var driveExists = func(c byte) bool {
-	_, err := os.Stat(string(c) + `:\`)
-	return err == nil
-}
+// psAutomatic are the variables PowerShell sets itself in every scope: no
+// earlier call set them.
+var psAutomatic = map[string]bool{"_": true, "args": true, "input": true, "null": true, "true": true, "false": true,
+	"psitem": true, "psscriptroot": true, "pscommandpath": true, "pshome": true, "pid": true, "error": true,
+	"matches": true, "lastexitcode": true, "host": true, "myinvocation": true, "this": true, "foreach": true,
+	"switch": true, "psboundparameters": true, "profile": true, "psversiontable": true, "shellid": true}
 
 // psWild is how a command takes a wildcard: force matches hidden entries too
 // (-Force); one takes the single match, as Out-File and > do, and never a
@@ -951,6 +954,10 @@ func (p *psReader) value(t psTok) (string, bool) {
 		}
 		v, ok := p.lookup(part)
 		if !ok {
+			if p.persist && p.sess {
+				p.res.sessOver |= sessSet // an earlier call may have set it (D104)
+			}
+			p.sess = false
 			return "", false
 		}
 		if grown <= maxExpand {
@@ -989,6 +996,11 @@ func (p *psReader) lookup(name string) (string, bool) {
 	}
 	if v, ok := p.vars[lower]; ok {
 		return v, true
+	}
+	if p.persist && !psAutomatic[lower] && lower != "home" && lower != "pwd" && !p.touchedAll && !p.touched[lower] && !p.touched[unscoped(lower)] {
+		// Not set by this command: an earlier call may have (D104).
+		p.sess = true
+		return "", false
 	}
 	if p.res.grown > maxExpand {
 		p.res.over = true
@@ -1080,6 +1092,7 @@ func (p *psReader) setItem(drive, item string) {
 
 // forgetAll forgets every variable but $env:, as when Remove-Variable * runs.
 func (p *psReader) forgetAll() {
+	p.touchedAll = true
 	if len(p.vars) > 0 { // clear costs the map's size, even when it is empty
 		clear(p.vars)
 	}
@@ -1201,7 +1214,7 @@ func (p *psReader) markItem(t psTok, wide bool) {
 		p.setItem(drive, item)
 	} else if wide && p.loc != "" && !filepath.IsAbs(psPath(v)) {
 		p.setItem(p.loc, v) // after cd env:, Set-Item BASH_ENV x names an item there
-	} else if wide && p.drives && len(v) >= 2 && v[1] == ':' && letter(v[0]) && !(p.persist && driveReal(v[0])) {
+	} else if wide && p.drives && len(v) >= 2 && v[1] == ':' && letter(v[0]) {
 		p.unknownItem() // V:\n, a drive the command made on variables
 	}
 }
@@ -2635,6 +2648,7 @@ func (p *psReader) addTok(t psTok, k Kind, literal bool) {
 	if _, drive, item, ok := psProvider(v); ok {
 		p.setItem(drive, item)
 		if p.persist && !psItemDrive[drive] {
+			p.res.sessOver |= sessSet
 			p.unplaced() // src:a.go: a drive an earlier call may have mapped to a folder
 		}
 		return
@@ -3112,9 +3126,6 @@ func (p *psReader) abs(v string) (string, bool) {
 		}
 		return short(filepath.Join(home, v[1:]))
 	}
-	if p.persist && len(v) >= 2 && v[1] == ':' && letter(v[0]) && !driveReal(v[0]) {
-		return "", false // a drive an earlier call may have mapped into a folder
-	}
 	if filepath.IsAbs(v) {
 		return short(filepath.Clean(v))
 	}
@@ -3151,11 +3162,11 @@ func psRooted(v string) bool {
 // ran, the path may be one a rule covers: it is not read in full (D102).
 func (p *psReader) unplaced() {
 	p.res.unknown++
-	if p.useNet && p.persist && !p.netOK {
-		p.res.netFolder = true
-	}
 	if p.blind {
 		p.res.over = true
+	}
+	if p.persist && p.useNet && !p.netOK {
+		p.res.sessOver |= sessNet // a .NET path, the process's folder not known (D104)
 	}
 }
 

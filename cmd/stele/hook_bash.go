@@ -85,8 +85,11 @@ func beforeBash(ev adapter.Event, sw adapter.Switches) adapter.Answer {
 	// (D101). A deny above wins, and this follows when it runs again.
 	if !a.Deny && res.Over {
 		over := install.AskOverMessage(wordsFor(ev))
-		if res.NetFolder {
+		switch {
+		case res.NetFolder:
 			over = install.AskNetFolderMessage(wordsFor(ev))
+		case res.SessionSet:
+			over = install.AskSessionMessage(wordsFor(ev))
 		}
 		a.Ask = joinNotes(a.Ask, over)
 	}

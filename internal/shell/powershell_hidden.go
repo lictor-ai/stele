@@ -201,6 +201,10 @@ func (p *psReader) forgetVar(name string) {
 	p.bodyWrites()
 	delete(p.vars, name)
 	base := unscoped(name)
+	if p.touched == nil {
+		p.touched = map[string]bool{}
+	}
+	p.touched[name], p.touched[base] = true, true
 	delete(p.vars, base)
 	switch {
 	case automatic(base):

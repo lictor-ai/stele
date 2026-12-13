@@ -83,9 +83,10 @@ type Result struct {
 	// than 64 (maxTargets) or is too long to be read: something it writes
 	// was never seen, so the hook must not take what was seen as all (#229).
 	Over bool
-	// NetFolder is set when a relative .NET path was not placed because the
-	// process's folder is not known (D104).
-	NetFolder bool
+	// NetFolder is set when the only reason Over is set is a .NET path not
+	// placed because the process's folder is not known; SessionSet, when the
+	// only reasons are that and a value an earlier call may have set (D104).
+	NetFolder, SessionSet bool
 }
 
 // Read is Targets for bash with the cost of the read made known: see Result.
@@ -132,19 +133,22 @@ type results struct {
 	// a budget of depth, nested scripts, expansion or copied directories. A
 	// word whose value is unknown does not set it (#229, D101).
 	over bool
-	netFolder bool
-	globbed int // files matched by globs
-	entries int // directory entries globs read
-	steps   int // directories globs opened and fixed path segments they walked
-	matched int // characters PowerShell wildcards compared to names
-	nested  int // bytes of nested scripts read, each read counted readCost more
-	grown   int // bytes variables expanded to; maxExpand+1 once spent
-	arith   int // bytes arithmetic was scanned for assignments, a cost tests bound
-	frames  int // bodies opened and closed, and their assignments forgotten: a cost tests bound
-	conts   int // bytes of line continuations looked past, a cost tests bound
-	cleaned int // bytes of paths cleaned, a cost tests bound
-	joined  int // bytes of directories copied into paths; maxJoined+1 once spent
-	named   int // bytes of words checked for names Git Bash remaps, a cost tests bound
+	// sess is set for a command run in a session that lives between commands
+	// (D104); sessOver holds the causes it added to over: sessNet, sessSet.
+	sess     bool
+	sessOver int
+	globbed  int // files matched by globs
+	entries  int // directory entries globs read
+	steps    int // directories globs opened and fixed path segments they walked
+	matched  int // characters PowerShell wildcards compared to names
+	nested   int // bytes of nested scripts read, each read counted readCost more
+	grown    int // bytes variables expanded to; maxExpand+1 once spent
+	arith    int // bytes arithmetic was scanned for assignments, a cost tests bound
+	frames   int // bodies opened and closed, and their assignments forgotten: a cost tests bound
+	conts    int // bytes of line continuations looked past, a cost tests bound
+	cleaned  int // bytes of paths cleaned, a cost tests bound
+	joined   int // bytes of directories copied into paths; maxJoined+1 once spent
+	named    int // bytes of words checked for names Git Bash remaps, a cost tests bound
 	// looked counts the paths the copy checks looked at on disk,
 	// maxDirLooks+1 once spent; dirs holds what each found: a directory or not.
 	looked int
