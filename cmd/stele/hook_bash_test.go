@@ -669,6 +669,19 @@ func TestHookPowerShellTool(t *testing.T) {
 	if o.HookSpecificOutput.PermissionDecision != "ask" {
 		t.Errorf("a relative .NET path: want an ask, got %+v", o)
 	}
+	if ask := o.HookSpecificOutput.PermissionDecisionReason; !strings.Contains(ask, "this PowerShell command") || !strings.Contains(ask, "absolute path") || strings.Contains(ask, "64 files") {
+		t.Errorf("the ask should name the tool and the fix: %s", ask)
+	}
+	// Nothing an earlier call did is assumed: $env: values and drives.
+	for _, command := range []string{`Set-Content $env:TEMP\secret.go x`, `Set-Content src:secret.go x`} {
+		if o, _ = hook(t, psTool(command, root)); o.HookSpecificOutput.PermissionDecision != "ask" {
+			t.Errorf("%s: want an ask, got %+v", command, o)
+		}
+	}
+	// stele's own files named in a message say PowerShell too.
+	if o, _ = hook(t, psTool("Set-Content stele.json x", root)); !strings.Contains(o.HookSpecificOutput.PermissionDecisionReason, "stele") {
+		t.Errorf("ask: %+v", o)
+	}
 	// An absolute one is placed, and denied by the rule that covers it.
 	abs := strings.ReplaceAll(filepath.Join(root, "internal", "secret.go"), `\`, `/`)
 	o, _ = hook(t, psTool("[IO.File]::WriteAllText('"+abs+"','y')", root))

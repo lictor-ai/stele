@@ -83,6 +83,9 @@ type Result struct {
 	// than 64 (maxTargets) or is too long to be read: something it writes
 	// was never seen, so the hook must not take what was seen as all (#229).
 	Over bool
+	// NetFolder is set when a relative .NET path was not placed because the
+	// process's folder is not known (D104).
+	NetFolder bool
 }
 
 // Read is Targets for bash with the cost of the read made known: see Result.
@@ -91,7 +94,7 @@ func Read(command, cwd string) Result {
 		return Result{Unknown: 1, Over: true} // not read at all
 	}
 	r := readCommand(command, cwd, false)
-	return Result{r.out, r.unknown, r.over}
+	return Result{Targets: r.out, Unknown: r.unknown, Over: r.over}
 }
 
 // readCommand reads command as bash from cwd. A command may set IFS after
@@ -129,6 +132,7 @@ type results struct {
 	// a budget of depth, nested scripts, expansion or copied directories. A
 	// word whose value is unknown does not set it (#229, D101).
 	over bool
+	netFolder bool
 	globbed int // files matched by globs
 	entries int // directory entries globs read
 	steps   int // directories globs opened and fixed path segments they walked

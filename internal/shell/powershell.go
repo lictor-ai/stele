@@ -66,11 +66,14 @@ func ReadPowerShell(command, cwd string) Result {
 }
 
 // ReadPowerShellIn is ReadPowerShell for a shell whose process may be older
-// than the command. netKnown is whether the process's .NET folder starts as
-// cwd: true for a command run in a new process, as Codex's is; false for one
+// than the command. netKnown is whether the process starts as the command's
+// own: true for a command run in a new process, as Codex's is; false for one
 // run in a session that lives between commands, as Claude Code's PowerShell
-// tool is, where an earlier call may have moved it (D104). A relative .NET
-// path is then not placed, and asks.
+// tool is (D104). An earlier call may then have moved the .NET folder, set
+// any $env: variable, or made a drive (New-PSDrive) on a folder or on the
+// environment: none is assumed. A path stele cannot place for that is not
+// read in full, so the hook asks; a drive letter that exists on this machine
+// is real, since PowerShell cannot make a drive of that name.
 func ReadPowerShellIn(command, cwd string, netKnown bool) Result {
 	if len(command) > maxCommand {
 		return Result{Unknown: 1, Over: true}
@@ -81,16 +84,18 @@ func ReadPowerShellIn(command, cwd string, netKnown bool) Result {
 	// one in the environment.
 	r.ifs = strings.Contains(command, "BASH_ENV")
 	from := r.ifs
-	p := &psReader{res: r, vars: map[string]string{}, set: map[string]bool{}, dir: clean(cwd), dirOK: cwd != "", net: clean(cwd), netOK: cwd != "" && netKnown, netUnsure: !netKnown}
+	p := &psReader{res: r, vars: map[string]string{}, set: map[string]bool{}, dir: clean(cwd), dirOK: cwd != "", net: clean(cwd), netOK: cwd != "" && netKnown, persist: !netKnown}
+	p.start()
 	p.run(command)
 	if r.ifs && !from {
 		// A bash script in it noted IFS as set: read it again with IFS
 		// set from the start, as Targets does (#224).
 		r = &results{seen: map[string]int{}, ifs: true}
-		p = &psReader{res: r, vars: map[string]string{}, set: map[string]bool{}, dir: clean(cwd), dirOK: cwd != "", net: clean(cwd), netOK: cwd != "" && netKnown, netUnsure: !netKnown}
+		p = &psReader{res: r, vars: map[string]string{}, set: map[string]bool{}, dir: clean(cwd), dirOK: cwd != "", net: clean(cwd), netOK: cwd != "" && netKnown, persist: !netKnown}
+		p.start()
 		p.run(command)
 	}
-	return Result{r.out, r.unknown, r.over}
+	return Result{Targets: r.out, Unknown: r.unknown, Over: r.over, NetFolder: r.netFolder}
 }
 
 // psKind is what a token is.
@@ -873,10 +878,35 @@ type psReader struct {
 	netOK       bool
 	useNet      bool
 	netDeferred bool
-	// netUnsure is set when the process may be older than the command: a .NET
-	// path then not placed is not read in full, as after code stele cannot
-	// read (D104).
-	netUnsure bool
+	// persist is set when the process may be older than the command (D104):
+	// see start.
+	persist bool
+}
+
+// start is the state of a process older than the command: code stele never
+// saw ran in it, so it is blind, every $env: variable and any drive may have
+// been set, and a name for a command may have been made.
+func (p *psReader) start() {
+	if !p.persist {
+		return
+	}
+	p.blind, p.drives, p.alias = true, true, true
+	if p.set == nil {
+		p.set = map[string]bool{}
+	}
+	p.set[allEnv] = true
+}
+
+// driveReal reports whether the letter names a drive of this machine. On
+// Windows PowerShell cannot make a drive of a letter a volume already has, so
+// only a letter that is not there may map to a folder an earlier call chose.
+// Elsewhere there are no drive letters, and a path with one is no file.
+func driveReal(c byte) bool { return windows && driveExists(c) }
+
+// driveExists is whether volume c: is present; a variable for tests.
+var driveExists = func(c byte) bool {
+	_, err := os.Stat(string(c) + `:\`)
+	return err == nil
 }
 
 // psWild is how a command takes a wildcard: force matches hidden entries too
@@ -1171,7 +1201,7 @@ func (p *psReader) markItem(t psTok, wide bool) {
 		p.setItem(drive, item)
 	} else if wide && p.loc != "" && !filepath.IsAbs(psPath(v)) {
 		p.setItem(p.loc, v) // after cd env:, Set-Item BASH_ENV x names an item there
-	} else if wide && p.drives && len(v) >= 2 && v[1] == ':' && letter(v[0]) {
+	} else if wide && p.drives && len(v) >= 2 && v[1] == ':' && letter(v[0]) && !(p.persist && driveReal(v[0])) {
 		p.unknownItem() // V:\n, a drive the command made on variables
 	}
 }
@@ -2604,6 +2634,9 @@ func (p *psReader) addTok(t psTok, k Kind, literal bool) {
 	// sets the variable: unknown from then on.
 	if _, drive, item, ok := psProvider(v); ok {
 		p.setItem(drive, item)
+		if p.persist && !psItemDrive[drive] {
+			p.unplaced() // src:a.go: a drive an earlier call may have mapped to a folder
+		}
 		return
 	}
 	if i := strings.Index(v, "::"); i >= 0 { // FileSystem::C:\x
@@ -3079,6 +3112,9 @@ func (p *psReader) abs(v string) (string, bool) {
 		}
 		return short(filepath.Join(home, v[1:]))
 	}
+	if p.persist && len(v) >= 2 && v[1] == ':' && letter(v[0]) && !driveReal(v[0]) {
+		return "", false // a drive an earlier call may have mapped into a folder
+	}
 	if filepath.IsAbs(v) {
 		return short(filepath.Clean(v))
 	}
@@ -3115,7 +3151,10 @@ func psRooted(v string) bool {
 // ran, the path may be one a rule covers: it is not read in full (D102).
 func (p *psReader) unplaced() {
 	p.res.unknown++
-	if p.blind || (p.useNet && p.netUnsure) {
+	if p.useNet && p.persist && !p.netOK {
+		p.res.netFolder = true
+	}
+	if p.blind {
 		p.res.over = true
 	}
 }
@@ -3135,3 +3174,8 @@ func (p *psReader) bodyWrites() {
 		p.writes = true
 	}
 }
+
+// psItemDrive are the drives that are no folder, whatever an earlier call
+// did: a path on one is an item, not a file.
+var psItemDrive = map[string]bool{"env": true, "variable": true, "function": true, "alias": true,
+	"hklm": true, "hkcu": true, "cert": true, "wsman": true}

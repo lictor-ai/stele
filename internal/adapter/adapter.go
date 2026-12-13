@@ -43,6 +43,9 @@ type Event struct {
 	// so its state at the start of Command, such as the .NET folder of a
 	// PowerShell, may be one an earlier command set (D104).
 	Persistent bool
+	// ShellName, when set, is what the agent calls this shell tool in
+	// messages, in place of Words.Shell.
+	ShellName string
 	// Native is the adapter's own reading of the call, read only by its
 	// methods.
 	Native any

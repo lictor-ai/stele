@@ -281,7 +281,7 @@ func TestParsePowerShellTool(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := adapter.Event{Kind: adapter.PreShell, SessionID: "s1", Cwd: "/p", Command: "Set-Content a.go x", Background: true,
-		Dialect: adapter.PowerShell, Persistent: true}
+		Dialect: adapter.PowerShell, Persistent: true, ShellName: "PowerShell"}
 	if diff := cmp.Diff(want, e); diff != "" {
 		t.Errorf("mismatch (-want +got):\n%s", diff)
 	}

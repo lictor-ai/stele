@@ -115,7 +115,8 @@ func kind(event, tool string) adapter.Kind {
 // Parse reads a hook payload into an Event: hook_event_name and tool_name
 // make its Kind, Writes and Whole; tool_input.file_path, relative to cwd
 // when it is not absolute, its File; a
-// Bash call's command and run_in_background its Command and Background; a
+// Bash or PowerShell call's command and run_in_background its Command and
+// Background, a PowerShell call's Dialect, Persistent and ShellName; a
 // Write's content, an Edit's new_string or each MultiEdit edit's new_string
 // its NewText, with their replace_all; the structuredPatch in Claude Code's
 // response to an Edit or MultiEdit its Added. A SessionStart's source and a
@@ -170,7 +171,7 @@ func Parse(stdin []byte) (adapter.Event, error) {
 	case "PowerShell":
 		// One session between calls: its .NET folder is not the cwd (D104).
 		e.Command, e.Background = p.ToolInput.Command, p.ToolInput.RunInBackground
-		e.Dialect, e.Persistent = adapter.PowerShell, true
+		e.Dialect, e.Persistent, e.ShellName = adapter.PowerShell, true, "PowerShell"
 	}
 	f := p.ToolInput.FilePath
 	if f == "" {
