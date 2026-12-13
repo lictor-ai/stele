@@ -93,7 +93,7 @@ func ReadPowerShellIn(command, cwd string, netKnown bool) Result {
 		p.start()
 		p.run(command)
 	}
-	return Result{Targets: r.out, Unknown: r.unknown, Over: r.over || r.sessOver != 0, NetFolder: !r.over && r.sessOver == sessNet, SessionSet: !r.over && r.sessOver&sessSet != 0}
+	return Result{Targets: r.out, Unknown: r.unknown, Over: r.over || r.sessOver != 0, NetFolder: !r.over && r.sessOver&sessNet != 0, SessionSet: !r.over && r.sessOver&sessSet != 0}
 }
 
 // psKind is what a token is.
@@ -877,11 +877,11 @@ type psReader struct {
 	useNet      bool
 	netDeferred bool
 	// persist is set when the process may be older than the command (D104):
-	// see start. sess is set when a lookup found a value an earlier call may
-	// have set. touched are the variables the command assigns, touchedAll
-	// once it cannot say which.
-	persist, sess, touchedAll bool
-	touched                   map[string]bool
+	// see start. touched are the variables the command assigns, tainted the
+	// ones it assigns a value taken from one an earlier call may have set. pend is set while the path being read
+	// depends on such a value, dirSess once a cd went to one.
+	persist, pend, dirSess bool
+	touched, tainted       map[string]bool
 }
 
 // start is the state of a process older than the command (D104). Code stele
@@ -899,6 +899,57 @@ func (p *psReader) start() {
 	p.res.fold("\x00") // a bash it runs reads no environment variable of the hook's
 }
 
+// sessVar reports whether the variable name, lower case, may hold a value an
+// earlier call set: one this command does not assign, or assigns from such a
+// value, and that PowerShell does not set itself (D104).
+func (p *psReader) sessVar(name string) bool {
+	if p.tainted[name] || p.tainted[unscoped(name)] {
+		return true
+	}
+	if psAutomatic[name] || name == "home" || name == "pwd" || p.touched[name] || p.touched[unscoped(name)] {
+		return false
+	}
+	_, known := p.vars[name]
+	return !known
+}
+
+// tokSess reports whether a token names a variable an earlier call may have
+// set, in a string, a member access, an index, a cast, a splat, or a group.
+func (p *psReader) tokSess(t psTok) bool {
+	if !p.persist {
+		return false
+	}
+	switch t.kind {
+	case psGroupK:
+		for _, st := range t.group {
+			for _, u := range st.toks {
+				if p.tokSess(u) {
+					return true
+				}
+			}
+		}
+		return false
+	case psWordK:
+		parts := strings.Split(t.text, "\x00")
+		for i := 1; i < len(parts); i += 2 {
+			if p.sessVar(strings.ToLower(parts[i])) {
+				return true
+			}
+		}
+		if n, ok := strings.CutPrefix(t.text, "@"); ok && !t.quoted && n != "" && !strings.ContainsAny(n, "(){}@") {
+			return p.sessVar(strings.ToLower(n)) // @p: a splat
+		}
+		for _, st := range t.subs {
+			for _, u := range st.toks {
+				if p.tokSess(u) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // Causes of a path stele cannot place that a persistent session adds.
 const (
 	sessNet = 1 << iota // a relative .NET path, the process folder unknown
@@ -910,7 +961,15 @@ const (
 var psAutomatic = map[string]bool{"_": true, "args": true, "input": true, "null": true, "true": true, "false": true,
 	"psitem": true, "psscriptroot": true, "pscommandpath": true, "pshome": true, "pid": true, "error": true,
 	"matches": true, "lastexitcode": true, "host": true, "myinvocation": true, "this": true, "foreach": true,
-	"switch": true, "psboundparameters": true, "profile": true, "psversiontable": true, "shellid": true}
+	"switch": true, "psboundparameters": true, "profile": true, "psversiontable": true, "shellid": true,
+	"iswindows": true, "islinux": true, "ismacos": true, "iscoreclr": true, "psedition": true, "psculture": true,
+	"psuiculture": true, "psstyle": true, "nestedpromptlevel": true, "stacktrace": true, "event": true,
+	"sender": true, "eventargs": true, "eventsubscriber": true, "^": true, "$": true, "pscmdlet": true,
+	"psdefaultparameterexpression": true, "executioncontext": true, "consolefilename": true,
+	"confirmpreference": true, "debugpreference": true, "erroractionpreference": true,
+	"errorview": true, "formatenumerationlimit": true, "informationpreference": true,
+	"progresspreference": true, "verbosepreference": true, "warningpreference": true,
+	"whatifpreference": true, "outputencoding": true, "maximumhistorycount": true}
 
 // psWild is how a command takes a wildcard: force matches hidden entries too
 // (-Force); one takes the single match, as Out-File and > do, and never a
@@ -954,10 +1013,6 @@ func (p *psReader) value(t psTok) (string, bool) {
 		}
 		v, ok := p.lookup(part)
 		if !ok {
-			if p.persist && p.sess {
-				p.res.sessOver |= sessSet // an earlier call may have set it (D104)
-			}
-			p.sess = false
 			return "", false
 		}
 		if grown <= maxExpand {
@@ -997,10 +1052,8 @@ func (p *psReader) lookup(name string) (string, bool) {
 	if v, ok := p.vars[lower]; ok {
 		return v, true
 	}
-	if p.persist && !psAutomatic[lower] && lower != "home" && lower != "pwd" && !p.touchedAll && !p.touched[lower] && !p.touched[unscoped(lower)] {
-		// Not set by this command: an earlier call may have (D104).
-		p.sess = true
-		return "", false
+	if p.persist && p.sessVar(lower) {
+		return "", false // not set by this command: an earlier call may have (D104)
 	}
 	if p.res.grown > maxExpand {
 		p.res.over = true
@@ -1092,7 +1145,6 @@ func (p *psReader) setItem(drive, item string) {
 
 // forgetAll forgets every variable but $env:, as when Remove-Variable * runs.
 func (p *psReader) forgetAll() {
-	p.touchedAll = true
 	if len(p.vars) > 0 { // clear costs the map's size, even when it is empty
 		clear(p.vars)
 	}
@@ -1629,9 +1681,26 @@ func (p *psReader) read(st psStmt) {
 	if len(words) >= 2 && words[1].kind == psWordK && psAssign[words[1].text] {
 		if name, ok := varName(words[0]); ok {
 			rhs := words[2:]
+			// A value taken from one an earlier call may have set, or added to it.
+			dep := false
+			if p.persist {
+				dep = p.sessVar(name) && words[1].text != "="
+				for _, u := range rhs {
+					dep = dep || p.tokSess(u)
+				}
+			}
 			// $env:X = …, or $HOME, which PowerShell refuses: unknown from
 			// then on, rather than read from outside. $script:n = … is n.
 			p.forgetVar(name)
+			if dep {
+				if p.tainted == nil {
+					p.tainted = map[string]bool{}
+				}
+				p.tainted[name], p.tainted[unscoped(name)] = true, true
+			} else {
+				delete(p.tainted, name)
+				delete(p.tainted, unscoped(name))
+			}
 			p.fileVar(words[0])
 			if len(rhs) == 0 && st.blk {
 				// $s = { … }: the block runs where it is called.
@@ -1687,6 +1756,15 @@ func (p *psReader) read(st psStmt) {
 			}
 		}
 		return
+	}
+	if l := strings.ToLower(name); p.persist && (l == "function" || l == "filter" || l == "param") && !head.quoted {
+		// function f($p) { … }, param($p): the variables are bound when it is
+		// called, not set by an earlier call.
+		for _, w := range words[1:] {
+			if w.kind == psGroupK {
+				p.touchGroup(w)
+			}
+		}
 	}
 	if strings.HasPrefix(name, "[") && strings.Contains(name, "]::") {
 		p.dotnet(name, words[1:])
@@ -1970,6 +2048,9 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 				for _, n := range name {
 					nv, nok := p.value(n)
 					if !ok || !nok {
+						if p.tokSess(d) || p.tokSess(n) {
+							p.res.sessOver |= sessSet
+						}
 						p.res.unknown++
 						continue
 					}
@@ -2061,6 +2142,9 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 			for _, n := range nn {
 				nv, ok := p.value(n)
 				if !ok || !sok {
+					if p.tokSess(src) || p.tokSess(n) {
+						p.res.sessOver |= sessSet
+					}
 					p.res.unknown++
 					if _, drive, _, prov := psProvider(sv); sok && prov {
 						p.setItem(drive, "") // Rename-Item env:A ('B'+$x): an item stele cannot name
@@ -2100,6 +2184,7 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 		v, ok := p.value(ps[0])
 		if !ok {
 			p.dirOK = false
+			p.dirSess = p.dirSess || p.tokSess(ps[0])
 			return
 		}
 		if _, drive, _, ok := psProvider(v); ok {
@@ -2209,6 +2294,9 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 				}
 				script := strings.Join(rest, " ")
 				if cmdExpands(script, '%') || (delayed && cmdExpands(script, '!')) {
+					if p.persist {
+						p.res.sessOver |= sessSet // %VAR% may be one an earlier call set
+					}
 					p.res.unknown++
 					return
 				}
@@ -2351,11 +2439,13 @@ func (p *psReader) nested(script []psTok, bash bool) {
 		p.res.unknown++
 		return
 	}
+	p.pend = p.tokSess(script[0])
 	v, ok := p.value(script[0])
 	if !ok {
 		p.unplaced()
 		return
 	}
+	p.pend = false
 	p.nestedText(v, bash)
 }
 
@@ -2616,6 +2706,7 @@ func (p *psReader) addAll(ts []psTok, k Kind, literal bool) {
 // addTok adds the file a token names: a word, or each element of an array
 // literal. Any other group is an expression: unknown.
 func (p *psReader) addTok(t psTok, k Kind, literal bool) {
+	p.pend = p.tokSess(t)
 	if t.kind == psGroupK {
 		if !t.array {
 			p.unplaced()
@@ -2648,7 +2739,7 @@ func (p *psReader) addTok(t psTok, k Kind, literal bool) {
 	if _, drive, item, ok := psProvider(v); ok {
 		p.setItem(drive, item)
 		if p.persist && !psItemDrive[drive] {
-			p.res.sessOver |= sessSet
+			p.pend = true
 			p.unplaced() // src:a.go: a drive an earlier call may have mapped to a folder
 		}
 		return
@@ -3137,6 +3228,9 @@ func (p *psReader) abs(v string) (string, bool) {
 		dir, known = p.net, p.netOK // .NET does not read ~, and its folder is the process's
 	}
 	if !known || p.async > 0 {
+		if !known && !p.useNet && p.dirSess {
+			p.pend = true // the folder is one an earlier call may have set
+		}
 		return "", false // (in an event's action, no folder is the one it runs in)
 	}
 	if p.later > 0 {
@@ -3168,6 +3262,10 @@ func (p *psReader) unplaced() {
 	if p.persist && p.useNet && !p.netOK {
 		p.res.sessOver |= sessNet // a .NET path, the process's folder not known (D104)
 	}
+	if p.persist && p.pend {
+		p.res.sessOver |= sessSet // a path written that an earlier call may have set
+	}
+	p.pend = false
 }
 
 // moved notes a change of the folder: a relative path a body wrote was
@@ -3190,3 +3288,19 @@ func (p *psReader) bodyWrites() {
 // did: a path on one is an item, not a file.
 var psItemDrive = map[string]bool{"env": true, "variable": true, "function": true, "alias": true,
 	"hklm": true, "hkcu": true, "cert": true, "wsman": true}
+
+// touchGroup notes the variables a group names as assigned by the command.
+func (p *psReader) touchGroup(g psTok) {
+	for _, st := range g.group {
+		for _, u := range st.toks {
+			if u.kind == psGroupK {
+				p.touchGroup(u)
+				continue
+			}
+			parts := strings.Split(u.text, "\x00")
+			for i := 1; i < len(parts); i += 2 {
+				p.forgetVar(strings.ToLower(parts[i]))
+			}
+		}
+	}
+}

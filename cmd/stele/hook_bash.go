@@ -86,6 +86,8 @@ func beforeBash(ev adapter.Event, sw adapter.Switches) adapter.Answer {
 	if !a.Deny && res.Over {
 		over := install.AskOverMessage(wordsFor(ev))
 		switch {
+		case res.NetFolder && res.SessionSet:
+			over = joinNotes(install.AskNetFolderMessage(wordsFor(ev)), install.AskSessionMessage(wordsFor(ev)))
 		case res.NetFolder:
 			over = install.AskNetFolderMessage(wordsFor(ev))
 		case res.SessionSet:

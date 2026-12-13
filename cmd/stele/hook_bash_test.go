@@ -681,6 +681,11 @@ func TestHookPowerShellTool(t *testing.T) {
 	if o, _ = hook(t, psTool(`Set-Content $out x`, root)); !strings.Contains(o.HookSpecificOutput.PermissionDecisionReason, "this PowerShell command writes a path that depends") {
 		t.Errorf("a variable no command assigns: %+v", o)
 	}
+	// Both causes: the two messages are one.
+	o, _ = hook(t, psTool(`[IO.File]::WriteAllText("$o\\a.go",'x')`, root))
+	if ask := o.HookSpecificOutput.PermissionDecisionReason; !strings.Contains(ask, "through .NET") || !strings.Contains(ask, "an earlier call may have set") || !strings.Contains(ask, "depends on") {
+		t.Errorf("both causes: %s", ask)
+	}
 	// What the session adds asks only for its own causes.
 	for _, command := range []string{`npm install; Set-Content x.txt y`, `go test 2>&1 | Out-File log.txt`, `$f = 'out.txt'; Set-Content $f x`} {
 		if o, out := hook(t, psTool(command, root)); out != "" {

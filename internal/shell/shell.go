@@ -83,9 +83,10 @@ type Result struct {
 	// than 64 (maxTargets) or is too long to be read: something it writes
 	// was never seen, so the hook must not take what was seen as all (#229).
 	Over bool
-	// NetFolder is set when the only reason Over is set is a .NET path not
-	// placed because the process's folder is not known; SessionSet, when the
-	// only reasons are that and a value an earlier call may have set (D104).
+	// NetFolder is set when Over is set for no reason but these two, and one
+	// is a .NET path not placed because the process's folder is not known;
+	// SessionSet, when the other is a value an earlier call may have set
+	// (D104). Both are set when both apply.
 	NetFolder, SessionSet bool
 }
 
