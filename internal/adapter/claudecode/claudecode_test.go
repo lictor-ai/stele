@@ -270,3 +270,19 @@ func TestParseByteOrderMark(t *testing.T) {
 		t.Errorf("Parse with a BOM = %+v, %v", got, err)
 	}
 }
+
+// Claude Code's PowerShell tool is a shell call, read as PowerShell, in a
+// session that outlives the call (#237, D104).
+func TestParsePowerShellTool(t *testing.T) {
+	data := []byte(`{"hook_event_name":"PreToolUse","session_id":"s1","cwd":"/p","tool_name":"PowerShell",
+		"tool_input":{"command":"Set-Content a.go x","description":"d","timeout":5000,"run_in_background":true,"dangerouslyDisableSandbox":false}}`)
+	e, err := Parse(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := adapter.Event{Kind: adapter.PreShell, SessionID: "s1", Cwd: "/p", Command: "Set-Content a.go x", Background: true,
+		Dialect: adapter.PowerShell, Persistent: true, ShellName: "PowerShell"}
+	if diff := cmp.Diff(want, e); diff != "" {
+		t.Errorf("mismatch (-want +got):\n%s", diff)
+	}
+}

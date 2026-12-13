@@ -132,6 +132,30 @@ func AskUncheckedMessage(w adapter.Words, path string) string {
 	return askMessageFor(w, path, false, true)
 }
 
+// AskNetFolderMessage is AskOverMessage for a PowerShell command in a session
+// that outlives its calls, which writes a relative path through .NET: the
+// folder .NET places it in is the process's, which stele does not know, as an
+// earlier call, or this command, may have set it (D104).
+func AskNetFolderMessage(w adapter.Words) string {
+	m := "stele: this " + w.Shell + " command writes a path through .NET (such as [IO.File]::WriteAllText) that is relative, and the folder .NET places it in is the process's, which stele does not know: an earlier call, or this command, may have set it, so stele cannot tell which file it is. A file a scoped rule covers, or one of stele's own files, may be the one. "
+	return m + sessionFix(w, "use an absolute path, or set [IO.Directory]::SetCurrentDirectory with a full path first in the same command, which stele then reads")
+}
+
+// AskSessionMessage is AskOverMessage for a PowerShell command in a session
+// that outlives its calls, which writes a path that depends on an environment
+// variable, a variable or a drive that an earlier call may have set (D104).
+func AskSessionMessage(w adapter.Words) string {
+	m := "stele: this " + w.Shell + " command writes a path that depends on an environment variable, a variable or a drive that an earlier call may have set, so stele cannot tell which file it is. A file a scoped rule covers, or one of stele's own files, may be the one. "
+	return m + sessionFix(w, "write the path out in full, or assign the variable in the same command")
+}
+
+func sessionFix(w adapter.Words, fix string) string {
+	if w.NoAsk {
+		return "stele cannot ask the user from " + w.Agent + ", so it does not let this command run. " + fix + "."
+	}
+	return "Allow it only if you accept that; the agent can " + fix + "."
+}
+
 func askMessageFor(w adapter.Words, path string, keyFolder, unchecked bool) string {
 	t := askTemplate
 	if w.NoAsk {

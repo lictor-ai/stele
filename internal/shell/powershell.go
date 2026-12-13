@@ -62,6 +62,17 @@ func PowerShellTargets(command, cwd string) (ts []Target, unknown int) {
 // ReadPowerShell is PowerShellTargets with the cost of the read made known:
 // see Result.
 func ReadPowerShell(command, cwd string) Result {
+	return ReadPowerShellIn(command, cwd, true)
+}
+
+// ReadPowerShellIn is ReadPowerShell for a shell whose process may be older
+// than the command. netKnown is whether the process starts as the command's
+// own: true for a command run in a new process, as Codex's is; false for one
+// run in a session that lives between commands, as Claude Code's PowerShell
+// tool is (D104). An earlier call may then have moved the .NET folder, set an
+// $env: variable or any other, or made a drive: a path that depends on one is
+// not placed and not read in full, so the hook asks (see start).
+func ReadPowerShellIn(command, cwd string, netKnown bool) Result {
 	if len(command) > maxCommand {
 		return Result{Unknown: 1, Over: true}
 	}
@@ -71,16 +82,18 @@ func ReadPowerShell(command, cwd string) Result {
 	// one in the environment.
 	r.ifs = strings.Contains(command, "BASH_ENV")
 	from := r.ifs
-	p := &psReader{res: r, vars: map[string]string{}, set: map[string]bool{}, dir: clean(cwd), dirOK: cwd != "", net: clean(cwd), netOK: cwd != ""}
+	p := &psReader{res: r, vars: map[string]string{}, set: map[string]bool{}, dir: clean(cwd), dirOK: cwd != "", net: clean(cwd), netOK: cwd != "" && netKnown, persist: !netKnown}
+	p.start()
 	p.run(command)
 	if r.ifs && !from {
 		// A bash script in it noted IFS as set: read it again with IFS
 		// set from the start, as Targets does (#224).
 		r = &results{seen: map[string]int{}, ifs: true}
-		p = &psReader{res: r, vars: map[string]string{}, set: map[string]bool{}, dir: clean(cwd), dirOK: cwd != "", net: clean(cwd), netOK: cwd != ""}
+		p = &psReader{res: r, vars: map[string]string{}, set: map[string]bool{}, dir: clean(cwd), dirOK: cwd != "", net: clean(cwd), netOK: cwd != "" && netKnown, persist: !netKnown}
+		p.start()
 		p.run(command)
 	}
-	return Result{r.out, r.unknown, r.over}
+	return Result{Targets: r.out, Unknown: r.unknown, Over: r.over || r.sessOver != 0, NetFolder: !r.over && r.sessOver&sessNet != 0, SessionSet: !r.over && r.sessOver&sessSet != 0}
 }
 
 // psKind is what a token is.
@@ -863,7 +876,106 @@ type psReader struct {
 	netOK       bool
 	useNet      bool
 	netDeferred bool
+	// persist is set when the process may be older than the command (D104):
+	// see start. touched are the variables the command assigns, tainted the
+	// ones it assigns a value taken from one an earlier call may have set. pend is set while the path being read
+	// depends on such a value, dirSess once a cd went to one.
+	persist, pend, dirSess bool
+	touched, tainted       map[string]bool
+	params                 []psFrame
 }
+
+// start is the state of a process older than the command (D104). Code stele
+// never saw ran in it, so it asks (the session causes) for four things only:
+// a relative .NET path while the process folder is unknown, an $env: value, a
+// variable the command never assigns, and a path on a named drive that is no
+// known non-folder one. Anything else is read as for a new process: a
+// function, an alias, a typed variable, a drive letter and subst an earlier
+// call made are a documented gap.
+func (p *psReader) start() {
+	if !p.persist {
+		return
+	}
+	p.res.sess = true
+	p.res.fold("\x00") // a bash it runs reads no environment variable of the hook's
+}
+
+// sessVar reports whether the variable name, lower case, may hold a value an
+// earlier call set: one this command does not assign, or assigns from such a
+// value, and that PowerShell does not set itself (D104).
+func (p *psReader) sessVar(name string) bool {
+	if p.tainted[name] || p.tainted[unscoped(name)] {
+		return true
+	}
+	for _, f := range p.params {
+		if f.names[name] {
+			return false
+		}
+	}
+	if psAutomatic[name] || name == "home" || name == "pwd" || p.touched[name] || p.touched[unscoped(name)] {
+		return false
+	}
+	_, known := p.vars[name]
+	return !known
+}
+
+// tokSess reports whether a token names a variable an earlier call may have
+// set, in a string, a member access, an index, a cast, a splat, or a group.
+func (p *psReader) tokSess(t psTok) bool {
+	if !p.persist {
+		return false
+	}
+	switch t.kind {
+	case psGroupK:
+		for _, st := range t.group {
+			for _, u := range st.toks {
+				if p.tokSess(u) {
+					return true
+				}
+			}
+		}
+		return false
+	case psWordK:
+		parts := strings.Split(t.text, "\x00")
+		for i := 1; i < len(parts); i += 2 {
+			if p.sessVar(strings.ToLower(parts[i])) {
+				return true
+			}
+		}
+		if n, ok := strings.CutPrefix(t.text, "@"); ok && !t.quoted && n != "" && !strings.ContainsAny(n, "(){}@") {
+			return p.sessVar(strings.ToLower(n)) // @p: a splat
+		}
+		for _, st := range t.subs {
+			for _, u := range st.toks {
+				if p.tokSess(u) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// Causes of a path stele cannot place that a persistent session adds.
+const (
+	sessNet = 1 << iota // a relative .NET path, the process folder unknown
+	sessSet             // a value an earlier call may have set
+)
+
+// psAutomatic are the variables PowerShell sets itself in every scope: no
+// earlier call set them.
+var psAutomatic = map[string]bool{"_": true, "args": true, "input": true, "null": true, "true": true, "false": true,
+	"psitem": true, "psscriptroot": true, "pscommandpath": true, "pshome": true, "pid": true, "error": true,
+	"matches": true, "lastexitcode": true, "host": true, "myinvocation": true, "this": true, "foreach": true,
+	"switch": true, "psboundparameters": true, "profile": true, "psversiontable": true, "shellid": true,
+	"iswindows": true, "islinux": true, "ismacos": true, "iscoreclr": true, "psedition": true, "psculture": true,
+	"psuiculture": true, "psstyle": true, "nestedpromptlevel": true, "stacktrace": true, "event": true,
+	"sender": true, "eventargs": true, "eventsubscriber": true, "^": true, "$": true, "pscmdlet": true,
+	"psdefaultparameterexpression": true, "executioncontext": true, "consolefilename": true,
+	"confirmpreference": true, "debugpreference": true, "erroractionpreference": true,
+	"errorview": true, "formatenumerationlimit": true, "informationpreference": true,
+	"progresspreference": true, "verbosepreference": true, "warningpreference": true,
+	"whatifpreference": true, "outputencoding": true, "maximumhistorycount": true}
 
 // psWild is how a command takes a wildcard: force matches hidden entries too
 // (-Force); one takes the single match, as Out-File and > do, and never a
@@ -946,6 +1058,9 @@ func (p *psReader) lookup(name string) (string, bool) {
 	if v, ok := p.vars[lower]; ok {
 		return v, true
 	}
+	if p.persist && p.sessVar(lower) {
+		return "", false // not set by this command: an earlier call may have (D104)
+	}
 	if p.res.grown > maxExpand {
 		p.res.over = true
 		return "", false
@@ -1022,6 +1137,10 @@ func (p *psReader) setItem(drive, item string) {
 			return
 		}
 		delete(p.vars, item)
+		if p.touched == nil {
+			p.touched = map[string]bool{}
+		}
+		p.touched[item] = true // Set-Item variable:f 'a' assigns it
 		if automatic(item) {
 			p.unset(item)
 		}
@@ -1484,6 +1603,9 @@ func psParam(word string, names []string) (name, inline string, hasInline, ok bo
 
 // read reads one statement's command: statement reads what its words do first.
 func (p *psReader) read(st psStmt) {
+	for n := len(p.params); n > 0 && st.depth < p.params[n-1].depth; n-- {
+		p.params = p.params[:n-1] // the body the parameters belong to is over
+	}
 	// Redirections first: they write whatever the command is.
 	var words []psTok
 	for i := 0; i < len(st.toks); i++ {
@@ -1572,9 +1694,26 @@ func (p *psReader) read(st psStmt) {
 	if len(words) >= 2 && words[1].kind == psWordK && psAssign[words[1].text] {
 		if name, ok := varName(words[0]); ok {
 			rhs := words[2:]
+			// A value taken from one an earlier call may have set, or added to it.
+			dep := false
+			if p.persist {
+				dep = p.sessVar(name) && words[1].text != "="
+				for _, u := range rhs {
+					dep = dep || p.tokSess(u)
+				}
+			}
 			// $env:X = …, or $HOME, which PowerShell refuses: unknown from
 			// then on, rather than read from outside. $script:n = … is n.
 			p.forgetVar(name)
+			if dep {
+				if p.tainted == nil {
+					p.tainted = map[string]bool{}
+				}
+				p.tainted[name], p.tainted[unscoped(name)] = true, true
+			} else {
+				delete(p.tainted, name)
+				delete(p.tainted, unscoped(name))
+			}
 			p.fileVar(words[0])
 			if len(rhs) == 0 && st.blk {
 				// $s = { … }: the block runs where it is called.
@@ -1630,6 +1769,24 @@ func (p *psReader) read(st psStmt) {
 			}
 		}
 		return
+	}
+	if l := strings.ToLower(name); p.persist && (l == "function" || l == "filter" || l == "param") && !head.quoted {
+		// function f($p) { … }, param($p): the variables are bound when it is
+		// called, not set by an earlier call.
+		// They are known inside that body only: the outer variable is not
+		// touched.
+		d := st.depth
+		if l != "param" {
+			d++
+		}
+		if n := len(p.params); n == 0 || p.params[n-1].depth != d {
+			p.params = append(p.params, psFrame{depth: d, names: map[string]bool{}})
+		}
+		for _, w := range words[1:] {
+			if w.kind == psGroupK {
+				p.paramNames(w, p.params[len(p.params)-1].names)
+			}
+		}
 	}
 	if strings.HasPrefix(name, "[") && strings.Contains(name, "]::") {
 		p.dotnet(name, words[1:])
@@ -1913,6 +2070,9 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 				for _, n := range name {
 					nv, nok := p.value(n)
 					if !ok || !nok {
+						if p.tokSess(d) || p.tokSess(n) {
+							p.res.sessOver |= sessSet
+						}
 						p.res.unknown++
 						continue
 					}
@@ -2004,6 +2164,9 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 			for _, n := range nn {
 				nv, ok := p.value(n)
 				if !ok || !sok {
+					if p.tokSess(src) || p.tokSess(n) {
+						p.res.sessOver |= sessSet
+					}
 					p.res.unknown++
 					if _, drive, _, prov := psProvider(sv); sok && prov {
 						p.setItem(drive, "") // Rename-Item env:A ('B'+$x): an item stele cannot name
@@ -2043,6 +2206,7 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 		v, ok := p.value(ps[0])
 		if !ok {
 			p.dirOK = false
+			p.dirSess = p.dirSess || p.tokSess(ps[0])
 			return
 		}
 		if _, drive, _, ok := psProvider(v); ok {
@@ -2145,6 +2309,9 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 						if v, ok := p.value(w); ok {
 							rest = append(rest, v)
 						} else {
+							if p.persist && p.tokSess(w) {
+								p.res.sessOver |= sessSet // "echo x > $o": an earlier call may have set it
+							}
 							p.res.unknown++
 							return
 						}
@@ -2152,6 +2319,9 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 				}
 				script := strings.Join(rest, " ")
 				if cmdExpands(script, '%') || (delayed && cmdExpands(script, '!')) {
+					if p.persist {
+						p.res.sessOver |= sessSet // %VAR% may be one an earlier call set
+					}
 					p.res.unknown++
 					return
 				}
@@ -2294,11 +2464,13 @@ func (p *psReader) nested(script []psTok, bash bool) {
 		p.res.unknown++
 		return
 	}
+	p.pend = p.tokSess(script[0])
 	v, ok := p.value(script[0])
 	if !ok {
 		p.unplaced()
 		return
 	}
+	p.pend = false
 	p.nestedText(v, bash)
 }
 
@@ -2559,6 +2731,7 @@ func (p *psReader) addAll(ts []psTok, k Kind, literal bool) {
 // addTok adds the file a token names: a word, or each element of an array
 // literal. Any other group is an expression: unknown.
 func (p *psReader) addTok(t psTok, k Kind, literal bool) {
+	p.pend = p.tokSess(t)
 	if t.kind == psGroupK {
 		if !t.array {
 			p.unplaced()
@@ -2590,6 +2763,10 @@ func (p *psReader) addTok(t psTok, k Kind, literal bool) {
 	// sets the variable: unknown from then on.
 	if _, drive, item, ok := psProvider(v); ok {
 		p.setItem(drive, item)
+		if p.persist && !psItemDrive[drive] {
+			p.pend = true
+			p.unplaced() // src:a.go: a drive an earlier call may have mapped to a folder
+		}
 		return
 	}
 	if i := strings.Index(v, "::"); i >= 0 { // FileSystem::C:\x
@@ -3076,6 +3253,9 @@ func (p *psReader) abs(v string) (string, bool) {
 		dir, known = p.net, p.netOK // .NET does not read ~, and its folder is the process's
 	}
 	if !known || p.async > 0 {
+		if !known && !p.useNet && p.dirSess {
+			p.pend = true // the folder is one an earlier call may have set
+		}
 		return "", false // (in an event's action, no folder is the one it runs in)
 	}
 	if p.later > 0 {
@@ -3104,6 +3284,13 @@ func (p *psReader) unplaced() {
 	if p.blind {
 		p.res.over = true
 	}
+	if p.persist && p.useNet && !p.netOK {
+		p.res.sessOver |= sessNet // a .NET path, the process's folder not known (D104)
+	}
+	if p.persist && p.pend {
+		p.res.sessOver |= sessSet // a path written that an earlier call may have set
+	}
+	p.pend = false
 }
 
 // moved notes a change of the folder: a relative path a body wrote was
@@ -3119,5 +3306,33 @@ func (p *psReader) moved() {
 func (p *psReader) bodyWrites() {
 	if p.later > 0 {
 		p.writes = true
+	}
+}
+
+// psItemDrive are the drives that are no folder, whatever an earlier call
+// did: a path on one is an item, not a file.
+var psItemDrive = map[string]bool{"env": true, "variable": true, "function": true, "alias": true,
+	"hklm": true, "hkcu": true, "cert": true, "wsman": true}
+
+// psFrame holds the parameters of a function or script block, known while the
+// statements at depth or deeper are read.
+type psFrame struct {
+	depth int
+	names map[string]bool
+}
+
+// paramNames adds the variables a parameter group names, lower case.
+func (p *psReader) paramNames(g psTok, names map[string]bool) {
+	for _, st := range g.group {
+		for _, u := range st.toks {
+			if u.kind == psGroupK {
+				p.paramNames(u, names)
+				continue
+			}
+			parts := strings.Split(u.text, "\x00")
+			for i := 1; i < len(parts); i += 2 {
+				names[strings.ToLower(parts[i])] = true
+			}
+		}
 	}
 }

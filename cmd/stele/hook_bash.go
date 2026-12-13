@@ -21,11 +21,14 @@ import (
 // write does (#52). stele reads the command; it never runs it, and a
 // command that writes nothing costs a parse.
 func beforeBash(ev adapter.Event, sw adapter.Switches) adapter.Answer {
-	read := shell.Read
+	var res shell.Result
 	if ev.Dialect == adapter.PowerShell {
-		read = shell.ReadPowerShell // Codex's shell on Windows (D77)
+		// Codex's shell on Windows (D77), and Claude Code's PowerShell tool,
+		// whose process folder is unknown (D104).
+		res = shell.ReadPowerShellIn(ev.Command, ev.Cwd, !ev.Persistent)
+	} else {
+		res = shell.Read(ev.Command, ev.Cwd)
 	}
-	res := read(ev.Command, ev.Cwd)
 	targets := res.Targets
 	var asks, unchecked, roots []string
 	folders := 0 // asks for a folder that holds stele's signing key
@@ -73,17 +76,36 @@ func beforeBash(ev adapter.Event, sw adapter.Switches) adapter.Answer {
 		if folders == len(asks) {
 			ask = install.AskKeyFolderMessage
 		}
-		a.Ask = ask(agent.Words(), showPath(shownPaths(asks)))
+		a.Ask = ask(wordsFor(ev), showPath(shownPaths(asks)))
 	}
 	if !a.Deny && len(unchecked) > 0 {
-		a.Ask = joinNotes(a.Ask, install.AskUncheckedMessage(agent.Words(), showPath(shownPaths(unchecked))))
+		a.Ask = joinNotes(a.Ask, install.AskUncheckedMessage(wordsFor(ev), showPath(shownPaths(unchecked))))
 	}
 	// A command stele did not read in full may hold a write it never saw: ask
 	// (D101). A deny above wins, and this follows when it runs again.
 	if !a.Deny && res.Over {
-		a.Ask = joinNotes(a.Ask, install.AskOverMessage(agent.Words()))
+		over := install.AskOverMessage(wordsFor(ev))
+		switch {
+		case res.NetFolder && res.SessionSet:
+			over = joinNotes(install.AskNetFolderMessage(wordsFor(ev)), install.AskSessionMessage(wordsFor(ev)))
+		case res.NetFolder:
+			over = install.AskNetFolderMessage(wordsFor(ev))
+		case res.SessionSet:
+			over = install.AskSessionMessage(wordsFor(ev))
+		}
+		a.Ask = joinNotes(a.Ask, over)
 	}
 	return a
+}
+
+// wordsFor is the agent's words for ev, naming its shell tool as the event
+// does: Claude Code's PowerShell tool is not its Bash.
+func wordsFor(ev adapter.Event) adapter.Words {
+	w := agent.Words()
+	if ev.ShellName != "" {
+		w.Shell = ev.ShellName
+	}
+	return w
 }
 
 // bashOutcome is what one target of a shell command needs: an ask naming
@@ -146,7 +168,7 @@ func bashRoot(ev adapter.Event, sw adapter.Switches, root string, rels []string,
 	// here comes before stele can tell go test > out.txt from a source
 	// file: it warns, never blocks, even with block_on_error.
 	fail := func(err error) adapter.Answer {
-		return adapter.Answer{Warning: "stele: rules not enforced for this " + agent.Words().Shell + " command: " + err.Error()}
+		return adapter.Answer{Warning: "stele: rules not enforced for this " + wordsFor(ev).Shell + " command: " + err.Error()}
 	}
 	key, err := loadKey()
 	if err != nil {
@@ -178,7 +200,7 @@ func bashRoot(ev adapter.Event, sw adapter.Switches, root string, rels []string,
 	}
 	// With --remind=off the hook never stops a command: the agent is told.
 	if sw.RemindOff {
-		return adapter.Answer{Context: joinNotes(note, throughBash(files))}
+		return adapter.Answer{Context: joinNotes(note, throughBash(ev, files))}
 	}
 
 	// Decide inside the update, so the deny is saved before it is answered.
@@ -190,7 +212,7 @@ func bashRoot(ev adapter.Event, sw adapter.Switches, root string, rels []string,
 	}
 	fit := func(rs []backstop.Rule) int {
 		k := install.FitRules(len(rs), budget, func(k int) string {
-			return install.BashMessageMore(agent.Words(), all, blockRules(rs[:k]), len(rs)-k, note)
+			return install.BashMessageMore(wordsFor(ev), all, blockRules(rs[:k]), len(rs)-k, note)
 		})
 		// The first message shows at least one rule, or a rule too long
 		// for any would never be shown; a later project's may show none,
@@ -211,7 +233,7 @@ func bashRoot(ev adapter.Event, sw adapter.Switches, root string, rels []string,
 		return fail(err)
 	}
 	if !d.Deny {
-		return adapter.Answer{Context: joinNotes(note, throughBash(files))}
+		return adapter.Answer{Context: joinNotes(note, throughBash(ev, files))}
 	}
 	record(root, key, &journal.DeniedRecord{Header: logHeader(idx.Project, ev, ev.AgentID), Prompt: ev.PromptID,
 		Via: "shell", Files: d.Files, Rules: ruleIDs(d.Rules), More: d.More})
@@ -219,7 +241,7 @@ func bashRoot(ev adapter.Event, sw adapter.Switches, root string, rels []string,
 	for i, f := range d.Files {
 		paths[i] = showPath(f)
 	}
-	return adapter.Answer{Deny: true, Reason: install.BashMessageMore(agent.Words(), paths, blockRules(d.Rules), d.More, note)}
+	return adapter.Answer{Deny: true, Reason: install.BashMessageMore(wordsFor(ev), paths, blockRules(d.Rules), d.More, note)}
 }
 
 // scoped reports whether patterns name files: a scope with an include, not
@@ -234,10 +256,10 @@ func scoped(patterns []string) bool {
 }
 
 // throughBash is the note for files a shell command writes unchecked.
-func throughBash(files []backstop.BashFile) string {
+func throughBash(ev adapter.Event, files []backstop.BashFile) string {
 	notes := make([]string, len(files))
 	for i, f := range files {
-		notes[i] = unchecked(showPath(f.File), "it was written through "+agent.Words().Shell+". Run stele check "+showPath(f.File))
+		notes[i] = unchecked(showPath(f.File), "it was written through "+wordsFor(ev).Shell+". Run stele check "+showPath(f.File))
 	}
 	return joinNotes(notes...)
 }

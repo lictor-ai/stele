@@ -1226,6 +1226,9 @@ func (p *parser) expand(b *strings.Builder, w *word, name string, quoted bool) {
 	stand := false
 	if !ok {
 		if p.dyn[allVars] || p.dyn[sourced] && name != "HOME" || p.folded(name) { // set by a source, or by the PowerShell command around this script
+			if p.res.sess && p.fold["\x00"] {
+				p.res.sessOver |= sessSet // an earlier call may have set it (D104)
+			}
 			w.dynamic = true
 			return
 		}

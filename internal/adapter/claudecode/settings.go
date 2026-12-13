@@ -35,9 +35,10 @@ var registrations = []registration{
 // writeTools is the tools the write hooks handle, an exact list.
 const writeTools = "Write|Edit|MultiEdit"
 
-// preTools adds Bash before a tool runs only: stele reads the command for
-// the files it writes (#57). Nothing runs after a Bash command.
-const preTools = writeTools + "|Bash"
+// preTools adds Bash and PowerShell before a tool runs only: stele reads the
+// command for the files it writes (#57). Nothing runs after a Bash or
+// PowerShell command.
+const preTools = writeTools + "|Bash|PowerShell"
 
 // events are the events of registrations, in order.
 var events = func() []string {
