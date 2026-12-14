@@ -149,6 +149,7 @@ type results struct {
 	conts    int // bytes of line continuations looked past, a cost tests bound
 	cleaned  int // bytes of paths cleaned, a cost tests bound
 	joined   int // bytes of directories copied into paths; maxJoined+1 once spent
+	rel      int // relative paths resolved against a directory, in all (D106)
 	named    int // bytes of words checked for names Git Bash remaps, a cost tests bound
 	// looked counts the paths the copy checks looked at on disk,
 	// maxDirLooks+1 once spent; dirs holds what each found: a directory or not.
@@ -374,6 +375,7 @@ func short(path string) (string, bool) {
 // which cleans both, on a short dir or once. A path it builds copies dir,
 // within maxJoined.
 func join(dir, word string, r *results) (string, bool) {
+	r.rel++
 	if len(dir) > maxPath {
 		return "", false
 	}
@@ -421,7 +423,16 @@ var maxDirLooks = 256
 
 // isDir reports whether path is a directory, for a cp, mv or Copy-Item into
 // it. known is false past maxDirLooks.
-func (r *results) isDir(path string) (dir, known bool) {
+func (r *results) isDir(path string) (dir, known bool) { return r.look(path, isDir) }
+
+// folderExists is how a change of folder looks at the disk; tests replace it.
+var folderExists = isDir
+
+// exists is isDir for a folder a command changes into (D106): the same looks,
+// the same budget.
+func (r *results) exists(path string) (dir, known bool) { return r.look(path, folderExists) }
+
+func (r *results) look(path string, is func(string) bool) (dir, known bool) {
 	if d, ok := r.dirs[path]; ok {
 		return d, true
 	}
@@ -433,9 +444,40 @@ func (r *results) isDir(path string) (dir, known bool) {
 	if r.dirs == nil {
 		r.dirs = map[string]bool{}
 	}
-	d := isDir(path)
+	d := is(path)
 	r.dirs[path] = d
 	return d, true
+}
+
+// couldMake reports whether a target the command has so far, a folder it makes
+// or a file it writes, is path, is in it, or is a folder above it: a folder
+// that is not there now may be by the time the command changes into it.
+func (r *results) couldMake(path string) bool {
+	for _, t := range r.out {
+		if sameOrUnder(t.Path, path) || sameOrUnder(path, t.Path) {
+			return true
+		}
+	}
+	return false
+}
+
+// sameOrUnder reports whether p is dir or is in it.
+func sameOrUnder(p, dir string) bool {
+	eq := func(a, b string) bool { return a == b || windows && strings.EqualFold(a, b) }
+	if len(p) < len(dir) {
+		return false
+	}
+	if !eq(p[:len(dir)], dir) {
+		return false
+	}
+	rest := p[len(dir):]
+	return rest == "" || strings.HasSuffix(dir, string(filepath.Separator)) || rest[0] == filepath.Separator
+}
+
+// networkPath reports whether a folder is a UNC or device path: stele does not
+// look at one, which may wait on the network, and takes it as there (D106).
+func networkPath(p string) bool {
+	return windows && strings.HasPrefix(p, `\\`)
 }
 
 // join counts n bytes of a directory about to be copied into a path and

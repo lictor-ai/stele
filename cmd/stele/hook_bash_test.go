@@ -639,6 +639,55 @@ func TestHookBashPowerShellDotNetFolder(t *testing.T) {
 	}
 }
 
+// A change of folder to a folder that is not there fails, and the folder stays:
+// the path after it is not the one under the folder it named, so the hook asks
+// rather than check that one (D106, #239). A folder that is there, or one the
+// command makes, is followed as before.
+func TestHookPowerShellMissingFolder(t *testing.T) {
+	root := project(t, hookRules)
+	clock(t, time.Now())
+	for _, d := range []string{"internal", "docs"} {
+		if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, c := range []struct {
+		name, command string
+		deny, ask     bool
+	}{
+		{"cd, a missing folder", `cd nonexist; Set-Content internal\x.go y`, false, true},
+		{"Set-Location, a missing folder", `Set-Location nonexist; Set-Content internal\x.go y`, false, true},
+		{"SetCurrentDirectory, a missing folder", `[IO.Directory]::SetCurrentDirectory('nonexist'); [IO.File]::WriteAllText('internal/x.go','y')`, false, true},
+		{"a missing folder, no write", `cd nonexist`, false, false},
+		{"a missing folder, then a full path", `cd nonexist; Set-Content '` + strings.ReplaceAll(filepath.Join(root, "internal", "x.go"), `\`, `/`) + `' y`, true, false},
+		{"cd, a folder that is there", `cd internal; Set-Content x.go y`, true, false},
+		{"cd, a folder that is there, outside the rule", `cd docs; Set-Content x.txt y`, false, false},
+		{"mkdir, then cd", `mkdir build; cd build; Set-Content a x`, false, false},
+		{"New-Item, then Set-Location", `New-Item -ItemType Directory d; Set-Location d; Set-Content a x`, false, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ev := adapter.Event{Kind: adapter.PreShell, SessionID: "s1", PromptID: fmt.Sprintf("p%d", i), Cwd: root, Dialect: adapter.PowerShell, Command: c.command}
+			a := beforeBash(ev, adapter.Switches{})
+			if a.Deny != c.deny {
+				t.Fatalf("deny = %v, want %v: %+v", a.Deny, c.deny, a)
+			}
+			if !c.deny && (a.Ask != "") != c.ask {
+				t.Fatalf("ask = %q, want an ask: %v", a.Ask, c.ask)
+			}
+		})
+		// Claude Code's PowerShell tool, a session (D104), reads it the same.
+		t.Run(c.name+", the PowerShell tool", func(t *testing.T) {
+			o, _ := hook(t, psTool(c.command, root))
+			if got := denied(o); got != c.deny {
+				t.Fatalf("deny = %v, want %v: %+v", got, c.deny, o)
+			}
+			if !c.deny && (o.HookSpecificOutput.PermissionDecision == "ask") != c.ask {
+				t.Fatalf("ask = %v, want %v: %+v", o.HookSpecificOutput.PermissionDecision == "ask", c.ask, o)
+			}
+		})
+	}
+}
+
 // psTool is a PreToolUse payload for Claude Code's PowerShell tool.
 func psTool(command, cwd string) map[string]any {
 	return map[string]any{
