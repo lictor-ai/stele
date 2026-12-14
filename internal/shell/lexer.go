@@ -489,7 +489,7 @@ func (p *parser) list(term string) {
 			c.add(t.w)
 		case tRedir:
 			if p.post.on {
-				p.redirTarget(t) // now, from the directory the group began in
+				p.redirEach(t) // now, from the directory the group began in
 				continue
 			}
 			c.redirs = append(c.redirs, t)

@@ -49,7 +49,22 @@ func TestBashAndOrCd(t *testing.T) {
 		{"bash -c after it", `true && cd exists; bash -c 'echo > f'`, false, []string{"exists/f", "f"}},
 		{"a substitution after it", `true && cd exists; echo $(touch g)`, false, []string{"exists/g", "g"}},
 		{"a heredoc after it", "true && cd exists; cat <<EOF > f\nx\nEOF", false, []string{"exists/f", "f"}},
-		{"a glob after it", `true && cd exists; rm *.txt`, false, []string{"exists/a.txt"}}, // the other folder has none
+		{"a glob after it", `true && cd exists; rm *.txt`, false, []string{"exists/a.txt", "a.txt"}}, // each folder has one
+
+		// A group's own redirection is read in each folder it began in (#256 review).
+		{"group redirection", "[ -d exists ] && cd exists\n{ echo; } > internal/x.go", false, []string{"exists/internal/x.go", "internal/x.go"}},
+		{"group redirection, append", "mkdir -p b && cd b\n{ echo x; } >> log", false, []string{"b", "b/log", "log"}},
+		{"group redirection and body", "true && cd exists\n{ echo > internal/a.go; } > internal/x.go", false,
+			[]string{"exists/internal/a.go", "internal/a.go", "exists/internal/x.go", "internal/x.go"}},
+		{"group redirection, not known", "true && cd \"$D\"\n{ echo; } > x.go", true, nil},
+
+		// A cd that failed in some folders and not others: after an exit only the
+		// others go on; after ; it asks (D109).
+		{"failed in one folder, or exit", "[ -d exists ] && cd exists\ncd docs || exit\necho > x.go", false, []string{"docs/x.go"}},
+		{"failed in one folder, and", "[ -d exists ] && cd exists\ncd docs && echo > x.go", false, []string{"exists/docs/x.go", "docs/x.go"}},
+		{"failed in one folder, ;", "[ -d exists ] && cd exists\ncd docs; echo > x.go", true, nil},
+		{"failed in all folders, or exit", "[ -d exists ] && cd exists\ncd nonexist || exit\necho > x.go", false, []string{"exists/nonexist/x.go", "nonexist/x.go"}},
+		{"went in all folders", "[ -d exists ] && cd exists\ncd internal || exit\necho > x.go", false, []string{"exists/internal/x.go", "internal/x.go"}},
 
 		// Placed correctly already: no change.
 		{"one line, and", `mkdir -p build && cd build && cmake .. > log`, false, []string{"build", "build/log"}},
@@ -91,8 +106,10 @@ func TestBashAndOrCd(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			dir := andOrRoot(t)
-			if err := os.WriteFile(filepath.Join(dir, "exists", "a.txt"), nil, 0o644); err != nil {
-				t.Fatal(err)
+			for _, f := range []string{filepath.Join("exists", "a.txt"), "a.txt"} {
+				if err := os.WriteFile(filepath.Join(dir, f), nil, 0o644); err != nil {
+					t.Fatal(err)
+				}
 			}
 			command := strings.ReplaceAll(tt.command, "{ROOT}", filepath.ToSlash(dir))
 			r := Read(command, dir)
@@ -131,5 +148,25 @@ func TestBashAndOrCdBounded(t *testing.T) {
 	}
 	if len(r.Targets) > maxCands {
 		t.Errorf("%d targets, the cap on folders is %d", len(r.Targets), maxCands)
+	}
+}
+
+// Each relative write is a target for each folder, so half as many fit in
+// maxTargets as without a conditional cd.
+func TestBashAndOrCdTargetsDouble(t *testing.T) {
+	realFolders(t)
+	dir := andOrRoot(t)
+	for _, tt := range []struct {
+		n    int
+		over bool
+	}{{31, false}, {40, true}} {
+		var b strings.Builder
+		b.WriteString("true && cd exists\n")
+		for i := range tt.n {
+			b.WriteString("echo > f" + strings.Repeat("x", i) + "\n")
+		}
+		if r := Read(b.String(), dir); r.Over != tt.over {
+			t.Errorf("%d writes: Over = %v, want %v (%d targets)", tt.n, r.Over, tt.over, len(r.Targets))
+		}
 	}
 }
