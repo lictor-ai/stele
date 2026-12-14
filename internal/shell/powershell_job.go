@@ -1,6 +1,7 @@
 package shell
 
 import (
+	"maps"
 	"path/filepath"
 	"strings"
 )
@@ -216,6 +217,10 @@ type jobFrame struct {
 	vars                          map[string]string
 	params                        []psFrame
 	ptaint                        map[string]bool
+	// What code stele cannot read in a job of its own process, or machine, did to
+	// the session's variables and environment stays in the job (D102, D107).
+	blind, typedAll, hidden, pathSet, alias, drives bool
+	set, typed                                      map[string]bool
 }
 
 // enterJob moves the reader to the state of the block the next statement is in:
@@ -247,7 +252,8 @@ func (p *psReader) pushJob(j *psJob) {
 	}
 	p.jobArgs(j)
 	p.frames = append(p.frames, jobFrame{p.dir, p.loc, p.net, p.dirOK, p.dirLost, p.dirMissing, p.dirSess, p.dirParam,
-		p.netOK, p.netMissing, p.netTouched, p.moves, p.deferred, p.netDeferred, p.stack, p.vars, p.params, p.ptaint})
+		p.netOK, p.netMissing, p.netTouched, p.moves, p.deferred, p.netDeferred, p.stack, p.vars, p.params, p.ptaint,
+		p.blind, p.typedAll, p.hidden, p.pathSet, p.alias, p.drives, maps.Clone(p.set), maps.Clone(p.typed)})
 	p.cur = j
 	p.vars, p.params, p.ptaint, p.stack = map[string]string{}, nil, nil, nil
 	p.loc, p.dirSess, p.dirParam = "", false, false
@@ -276,6 +282,11 @@ func (p *psReader) leaveJob() {
 	p.netOK, p.netMissing, p.netTouched, p.moves, p.deferred, p.netDeferred = f.netOK, f.netMissing, f.netTouched, f.moves, f.deferred, f.netDeferred
 	p.stack, p.vars, p.params, p.ptaint = f.stack, f.vars, f.params, f.ptaint
 	p.cur = j.outer()
+	if j.cmd != jobThread {
+		// A new process, or another machine: what ran there is not what the
+		// caller's variables, environment and folder hold.
+		p.blind, p.typedAll, p.hidden, p.pathSet, p.alias, p.drives, p.set, p.typed = f.blind, f.typedAll, f.hidden, f.pathSet, f.alias, f.drives, f.set, f.typed
+	}
 	if j.cmd == jobInvoke {
 		p.remote--
 	}

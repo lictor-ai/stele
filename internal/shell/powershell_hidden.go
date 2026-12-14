@@ -578,13 +578,29 @@ func (p *psReader) getItems(args []psTok) {
 // where it is; anything else, a block in a variable, a file or a session, runs
 // code stele cannot see.
 func (p *psReader) invokeCommand(args []psTok) {
+	// A command that runs on another machine, or as a job, runs code that cannot
+	// move this session's folder or set its variables (D107).
+	// A word that is no parameter's may be the script block ($sb) as well as a
+	// computer name: only a parameter says it is remote.
+	for _, a := range args {
+		if a.kind == psWordK && a.param {
+			if name, _, _, ok := psParam(a.text, psJobParams[jobInvoke]); ok && psRemote[name] {
+				return
+			}
+		}
+	}
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a.kind == psWordK && a.param {
-			name, _, has := strings.Cut(strings.ToLower(a.text[1:]), ":")
-			if !has && i+1 < len(args) && !args[i+1].param && name != "" &&
-				(strings.HasPrefix("argumentlist", name) || name == "args") {
-				i++ // its values are arguments, not code
+			name, _, has, ok := psParam(a.text, psJobParams[jobInvoke])
+			code := name == "scriptblock" || name == "filepath"
+			if ok && !has && !code && !psJobSwitches[name] && i+1 < len(args) && !args[i+1].param {
+				i++ // its value is an argument, not code
+				for args[i].comma && i+1 < len(args) {
+					i++
+				}
+			} else if !ok && !has && i+1 < len(args) && !args[i+1].param && (strings.EqualFold(a.text, "-args") || strings.HasPrefix("argumentlist", strings.ToLower(a.text[1:]))) {
+				i++
 				for args[i].comma && i+1 < len(args) {
 					i++
 				}

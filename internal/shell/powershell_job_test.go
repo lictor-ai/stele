@@ -332,8 +332,36 @@ func TestPowerShellJobRemote(t *testing.T) {
 		{"-ComputerName, absolute and relative", `Invoke-Command -ComputerName srv { Set-Content {A}/a.go x; Set-Content b.go x }`, jobWant{[]string{"{A}/a.go"}, true}, nil},
 		{"-ComputerName, writing nothing", `Invoke-Command -ComputerName srv { Get-Process }`, jobWant{none, false}, nil},
 		{"-ComputerName, ~", `Invoke-Command -ComputerName srv { Set-Content ~/a.go x }`, asks, nil},
-		// The computer name is a word stele cannot read as code (D102): what follows asks.
-		{"the caller's relative path after", `Invoke-Command -ComputerName srv { Get-Date }; Set-Content b.go x`, asks, nil},
+		// Code on another machine cannot move this one's folder: the caller's own paths stay placed.
+		{"the caller's relative path after", `Invoke-Command -ComputerName srv { Get-Process }; Set-Content b.go x`, jobWant{[]string{"{C}/b.go"}, false}, nil},
+		{"the caller's relative path after, -Session", `Invoke-Command -Session $s { Get-Process }; Set-Content b.go x`, jobWant{[]string{"{C}/b.go"}, false}, nil},
+		{"the caller's relative path after, -AsJob", `Invoke-Command -ComputerName srv -AsJob -ScriptBlock { Get-Process }; Set-Content b.go x`, jobWant{[]string{"{C}/b.go"}, false}, nil},
+		{"the caller's path after, a credential", `Invoke-Command -ComputerName srv -Credential $c -ScriptBlock { Get-Process }; Set-Content b.go x`, jobWant{[]string{"{C}/b.go"}, false}, nil},
+		{"the caller's variable after code it cannot read", `Invoke-Command -ComputerName srv { Import-Module X }; $o = 'a.go'; Set-Content $o x`, jobWant{[]string{"{C}/a.go"}, false}, nil},
+		{"a local block in a variable is code stele cannot read", `Invoke-Command -ScriptBlock $sb; Set-Content b.go x`, asks, nil},
+		{"a local script is code stele cannot read", `Invoke-Command -FilePath s.ps1; Set-Content b.go x`, asks, nil},
+		{"a local block, arguments", `Invoke-Command -ScriptBlock { Get-Date } -ArgumentList 1,2; Set-Content b.go x`, jobWant{[]string{"{C}/b.go"}, false}, nil},
+	})
+}
+
+// Code stele cannot read in a job of its own process does not blind the caller
+// (D102, D107): it cannot move the caller's folder or set its variables. A
+// thread job runs in the caller's process, and does.
+func TestPowerShellJobUnreadableCodeStaysInTheJob(t *testing.T) {
+	asks := jobWant{none, true}
+	runJobCases(t, []jobCase{
+		{"Import-Module", `Start-Job { Import-Module X }; $o = 'a.go'; Set-Content $o x`, jobWant{[]string{"{C}/a.go"}, false}, nil},
+		{"a script", `Start-Job { .\s.ps1 }; $o = 'a.go'; Set-Content $o x`, jobWant{[]string{"{C}/a.go"}, false}, nil},
+		{"a script, a relative path after", `Start-Job { .\s.ps1 }; Set-Content b.go x`, jobWant{[]string{"{C}/b.go"}, false}, nil},
+		{"Invoke-Expression of text", `Start-Job { iex $c }; Set-Content b.go x`, jobWant{[]string{"{C}/b.go"}, false}, nil},
+		{"an alias", `Start-Job { Set-Alias x y }; Set-Content b.go x`, jobWant{[]string{"{C}/b.go"}, false}, nil},
+		{"the environment", `Start-Job { $env:PATH = 'x'; Import-Module X }; $o = 'a.go'; Set-Content $o x`, jobWant{[]string{"{C}/a.go"}, false}, nil},
+		{"-FilePath", `Start-Job -FilePath s.ps1; $o = 'a.go'; Set-Content $o x`, jobWant{[]string{"{C}/a.go"}, true}, nil},
+		{"nested, in a job", `Start-Job { Start-Job { Import-Module X }; Set-Location {A}; Set-Content a.go x }`, jobWant{[]string{"{A}/a.go"}, false}, nil},
+		{"a thread job", `Start-ThreadJob { Import-Module X }; $o = 'a.go'; Set-Content $o x`, asks, nil},
+		// Its location is its own: the caller's relative cmdlet path is still placed.
+		{"a thread job, a relative path after", `Start-ThreadJob { .\s.ps1 }; Set-Content b.go x`, jobWant{[]string{"{C}/b.go"}, false}, nil},
+		{"a thread job, a relative .NET path after", `Start-ThreadJob { .\s.ps1 }; [IO.File]::WriteAllText('b.go','x')`, asks, nil},
 	})
 }
 
