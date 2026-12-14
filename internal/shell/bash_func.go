@@ -69,6 +69,7 @@ type fnScope struct {
 	stk    []stkEnt
 	undoAt int
 	retDir bool
+	loopBase int // the loops open where the call began (D116)
 	locals []localVar
 	seen   map[string]bool
 }
@@ -79,6 +80,8 @@ type localVar struct {
 	had         bool // was a known variable
 	dyn, dynHad bool
 	cond        bool // declared where it may not run: unknown afterwards
+	read        int  // results.readAt of the name before the declaration, put back with it (D116)
+	readHad     bool
 }
 
 // muteSnap is the state where a function body began, put back when it ends.
@@ -288,7 +291,7 @@ func (p *parser) callFn(fd *fnDef, inPipe bool, call []word) {
 		f.cond = p.frames[l-1].cond
 	}
 	p.bodies = append(p.bodies, body{braces: noBody})
-	p.fnScopes = append(p.fnScopes, fnScope{base: len(p.frames), dir: dir, dirOK: ok, alts: alts, old: old, stk: stk, undoAt: undoAt})
+	p.fnScopes = append(p.fnScopes, fnScope{base: len(p.frames), dir: dir, dirOK: ok, alts: alts, old: old, stk: stk, undoAt: undoAt, loopBase: len(r.loops)})
 	args := p.args
 	p.args = call
 	if fd.shifts && call != nil {
@@ -368,7 +371,9 @@ func (p *parser) noteLocal(n string) {
 	sc.seen[n] = true
 	v, had := p.vars[n]
 	d, dh := p.dyn[n]
-	sc.locals = append(sc.locals, localVar{name: n, val: v, had: had, dyn: d, dynHad: dh, cond: len(p.frames) > sc.base})
+	rd, rdh := p.res.readAt[n]
+	sc.locals = append(sc.locals, localVar{name: n, val: v, had: had, dyn: d, dynHad: dh, cond: len(p.frames) > sc.base, read: rd, readHad: rdh})
+	delete(p.res.readAt, n)
 }
 
 // putLocals puts back the variables a body declared local.
@@ -378,6 +383,11 @@ func (p *parser) putLocals(sc fnScope) {
 	for i := len(sc.locals) - 1; i >= 0; i-- {
 		v := sc.locals[i]
 		p.res.frames++
+		if v.readHad {
+			p.res.readAt[v.name] = v.read
+		} else {
+			delete(p.res.readAt, v.name)
+		}
 		switch {
 		case v.cond:
 			p.forget(v.name)

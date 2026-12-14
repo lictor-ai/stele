@@ -217,6 +217,7 @@ type results struct {
 	// tests bound.
 	clock, lastRead int
 	readAt          map[string]int
+	strongAt        map[string]int // readAt for the reads of a command name or option
 	loops           []loopRec
 	gen             int
 	quiet           int

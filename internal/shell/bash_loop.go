@@ -26,6 +26,8 @@ type loopRec struct {
 	start          int
 	wrote, unknown int
 	stale          bool
+	must           bool // a name that decides what a command is or does changed: ask though nothing was written
+	leaks          bool // marked by a name that is not a local: the loop around it reads it too
 }
 
 // openLoop notes that the frame just pushed is a loop.
@@ -49,13 +51,14 @@ func (p *parser) closeLoop() {
 	if !rec.stale {
 		return
 	}
-	if n > 1 {
-		r.loops[n-2].stale = true // what the next pass of this reads, the next pass of the one around reads too
+	if n > 1 && rec.leaks {
+		r.loops[n-2].stale, r.loops[n-2].leaks = true, true
+		r.loops[n-2].must = r.loops[n-2].must || rec.must // what the next pass of this reads, the next pass of the one around reads too
 	}
 	if r.muted > 0 {
 		return // a function body being read where it is defined: read again at each call
 	}
-	if r.wrote > rec.wrote || r.unknown > rec.unknown {
+	if rec.must || r.wrote > rec.wrote || r.unknown > rec.unknown {
 		r.over = true
 		if r.unknown == rec.unknown {
 			r.unknown++ // the pass not read: one target stele did not see, as a word it cannot resolve
@@ -71,30 +74,38 @@ func (p *parser) closeLoop() {
 
 // dep notes that the value of the known variable name went into w.
 func (p *parser) dep(w *word, name string) {
-	if len(p.res.loops) == 0 || p.res.muted > 0 || p.isLocal(name) {
+	if len(p.res.loops) == 0 || p.res.muted > 0 {
 		return
 	}
 	w.deps = append(w.deps, name)
 }
 
 // useDeps notes the reads of the variables w holds.
-func (p *parser) useDeps(w word) {
+func (p *parser) useDeps(w word) { p.useDepsAs(w, false) }
+
+// useDepsAs is useDeps; strong is set for a word that names the command or one of
+// its options: a change to it can make a command write that did not.
+func (p *parser) useDepsAs(w word, strong bool) {
 	for _, n := range w.deps {
-		p.noteRead(n)
+		p.noteRead(n, strong)
 	}
 }
 
-// isLocal reports whether name is a variable the function being read declared
-// local: a change to it is not one the loop around the call reads.
-func (p *parser) isLocal(name string) bool {
+// localFloor is the number of loops open where the function being read was called,
+// when name is a variable it declared local, else 0: a change to it is not one the
+// loops around the call read, so only the loops inside the function can be stale.
+func (p *parser) localFloor(name string) int {
 	l := len(p.fnScopes)
-	return l > 0 && p.fnScopes[l-1].seen[name]
+	if l > 0 && p.fnScopes[l-1].seen[name] {
+		return p.fnScopes[l-1].loopBase
+	}
+	return 0
 }
 
 // noteRead notes that the value of the known variable name was used, in a loop.
-func (p *parser) noteRead(name string) {
+func (p *parser) noteRead(name string, strong bool) {
 	r := p.res
-	if len(r.loops) == 0 || r.muted > 0 || p.isLocal(name) {
+	if len(r.loops) == 0 || r.muted > 0 {
 		return
 	}
 	r.clock++
@@ -103,6 +114,12 @@ func (p *parser) noteRead(name string) {
 		r.readAt = map[string]int{}
 	}
 	r.readAt[name] = r.clock
+	if strong {
+		if r.strongAt == nil {
+			r.strongAt = map[string]int{}
+		}
+		r.strongAt[name] = r.clock
+	}
 	r.lastRead = r.clock
 }
 
@@ -110,12 +127,16 @@ func (p *parser) noteRead(name string) {
 func (p *parser) noteChange(name string) {
 	r := p.res
 	r.gen++
-	if len(r.loops) == 0 || r.muted > 0 || r.quiet > 0 || p.isLocal(name) {
+	if len(r.loops) == 0 || r.muted > 0 || r.quiet > 0 {
 		return
 	}
 	r.loopWork++
 	if t, ok := r.readAt[name]; ok {
-		r.stale(t)
+		floor := p.localFloor(name)
+		r.stale(t, floor, floor > 0, false)
+		if s, ok := r.strongAt[name]; ok {
+			r.stale(s, floor, floor > 0, true)
+		}
 	}
 }
 
@@ -128,12 +149,12 @@ func (p *parser) noteChangeAll() {
 		return
 	}
 	r.loopWork++
-	r.stale(r.lastRead)
+	r.stale(r.lastRead, 0, false, false)
 }
 
 // stale marks the innermost loop that was open when the read numbered t was
 // made, which is the last one that began at or before it.
-func (r *results) stale(t int) {
+func (r *results) stale(t, floor int, local, must bool) {
 	lo, hi := 0, len(r.loops)
 	for lo < hi {
 		r.loopWork++
@@ -144,8 +165,10 @@ func (r *results) stale(t int) {
 			hi = mid
 		}
 	}
-	if lo > 0 {
+	if lo > floor {
 		r.loops[lo-1].stale = true
+		r.loops[lo-1].leaks = r.loops[lo-1].leaks || !local
+		r.loops[lo-1].must = r.loops[lo-1].must || must
 	}
 }
 

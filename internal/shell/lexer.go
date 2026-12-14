@@ -1160,6 +1160,7 @@ func (p *parser) readWord() word {
 				w.dynamic = true
 			}
 		} else if home := p.home(); home != "" && (w.raw == "~" || w.raw[1] == '/') && p.res.expand(len(home)) {
+			p.dep(&w, "HOME")
 			var h strings.Builder
 			h.WriteString(home)
 			rest := w.quoted
@@ -1578,6 +1579,20 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 		defer func() { p.dir, p.dirOK, p.alts = dir, ok, alts }()
 		p.chdirInner(chdirs)
 		inPipe = true
+	}
+	p.useDepsAs(words[0], true) // a command named by a variable, and the options that decide what a command writes (D116)
+	for _, a := range words[1:] {
+		if strings.HasPrefix(a.text, "-") {
+			p.useDeps(a)
+		}
+	}
+	// A command named by a variable, and the options that decide what a command
+	// writes, are read (D116).
+	p.useDeps(words[0])
+	for _, a := range words[1:] {
+		if strings.HasPrefix(a.text, "-") {
+			p.useDepsAs(a, true)
+		}
 	}
 	args := words[1:]
 	if p.res.fns[name(words[0])] || p.res.fns[words[0].text] {

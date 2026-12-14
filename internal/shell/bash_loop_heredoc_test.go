@@ -27,7 +27,7 @@ func loopRoot(t *testing.T) string {
 // targets read stay the first pass's.
 func TestBashLoopLaterAssign(t *testing.T) {
 	realFolders(t)
-	env(t, map[string]string{"ENVX": "e"})
+	env(t, map[string]string{"ENVX": "e", "HOME": filepath.Join(cwd, "home")})
 	for _, tt := range []struct {
 		name, command string
 		over          bool
@@ -76,7 +76,17 @@ func TestBashLoopLaterAssign(t *testing.T) {
 		{"in a group", `X=a; for i in 1 2; do echo > $X/f; { X=b; }; done`, true, []string{"a/f"}},
 		{"a counter in a name", `n=1; for f in a b; do mv $f $n.txt; n=$((n+1)); done`, true, nil},
 		{"a path that grows", `d=out; for i in 1 2; do echo > $d/f; d=$d/sub; done`, true, []string{"out/f"}},
-		{"after an and",`X=a; for i in 1 2; do echo > $X/f; c && X=b; done`, true, []string{"a/f"}},
+		// A loop in a function that changes its own local, and one that a function it calls changes.
+		{"a local, in a function", `f() { local X=a; for i in 1 2; do echo > $X/f; X=b; done; }; f`, true, []string{"a/f"}},
+		{"a local, a counter", `retry() { local n=0; while c; do make > log$n; n=$((n+1)); done; }; retry`, true, nil},
+		{"a declare, in a function", `f() { declare X=a; for i in 1 2; do echo > $X/f; X=b; done; }; f`, true, []string{"a/f"}},
+		{"a local array", `f() { local -a X=(a); local Y=a; for i in 1 2; do echo > $Y/f; Y=b; done; }; f`, true, []string{"a/f"}},
+		{"a local, set by a function it calls", `g() { local X=a; for i in 1 2; do echo > $X/f; h; done; }; h() { X=b; }; g`, true, []string{"a/f"}},
+		{"a local, in a loop around the call", `f() { local X=b; for i in 1 2; do echo > $X/g; X=c; done; }; for j in 1 2; do f; done`, true, []string{"b/g"}},
+		{"a command named by a variable", `X=echo; for i in 1 2; do $X a; X=touch; done`, true, nil},
+		{"an option named by a variable", `F=-n; for i in 1 2; do sed $F s/a/b/ f; F=-i; done`, true, nil},
+		{"the home", `for i in 1 2; do echo > ~/f; HOME=/tmp; done`, true, nil},
+		{"after an and", `X=a; for i in 1 2; do echo > $X/f; c && X=b; done`, true, []string{"a/f"}},
 
 		// Nested loops.
 		{"in the loop around", `X=a; for i in 1; do for j in 1 2; do echo > $X/f; done; X=b; done`, true, []string{"a/f"}},
