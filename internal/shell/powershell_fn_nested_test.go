@@ -192,6 +192,8 @@ func TestPowerShellMissingFolder(t *testing.T) {
 		// Scaffolding stele does not read asks: the folder is not there when it looks.
 		{"cargo new", `cargo new r; cd r; Set-Content a.go x`, none, nil},
 		{"tar", `tar -xf a.tar; cd d; Set-Content a.go x`, none, nil},
+		{"Expand-Archive, no destination", `Expand-Archive z.zip; cd z; Set-Content a x`, exp{[]string{filepath.Join(cwd, "z"), filepath.Join(cwd, "z", "a")}, false}, nil},
+		{"Expand-Archive, -Path only", `Expand-Archive -Path d\z.zip; cd z; Set-Content a x`, exp{[]string{filepath.Join(cwd, "z"), filepath.Join(cwd, "z", "a")}, false}, nil},
 		// A folder the command removed is not there when it changes into it.
 		{"Remove-Item, then cd", `Remove-Item rmme -Recurse; cd rmme; Set-Content a.go x`, exp{[]string{filepath.Join(cwd, "rmme")}, true}, nil},
 		{"Remove-Item above, then cd", `Remove-Item rmme -Recurse; cd rmme\sub; Set-Content a.go x`, exp{[]string{filepath.Join(cwd, "rmme")}, true}, nil},
@@ -327,4 +329,62 @@ func TestPowerShellMissingFolderCase(t *testing.T) {
 	if n != 2 {
 		t.Errorf("looked %d times, want 2", n)
 	}
+}
+
+// A look that gives up, by a stall, the total time or the budget, is not a
+// look that found the folder: a cd after a copy that gave up the same way asks
+// (D106).
+func TestPowerShellMissingFolderGaveUp(t *testing.T) {
+	realFolders(t)
+	env(t, map[string]string{})
+	cwd := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(cwd, "A"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("a stall, after a copy", func(t *testing.T) {
+		old := lookLimit
+		lookLimit = 0
+		t.Cleanup(func() { lookLimit = old })
+		cmd := `Copy-Item x.txt sub; cd nonexist; Set-Content a.go x`
+		for _, r := range []Result{ReadPowerShell(cmd, cwd), ReadPowerShellIn(cmd, cwd, false)} {
+			if !r.Over {
+				t.Errorf("want an ask, got %v", r.Targets)
+			}
+			for _, tg := range r.Targets {
+				if filepath.Base(filepath.Dir(tg.Path)) == "nonexist" {
+					t.Errorf("a target under nonexist: %v", r.Targets)
+				}
+			}
+		}
+	})
+	t.Run("the budget, after copies", func(t *testing.T) {
+		old := maxDirLooks
+		maxDirLooks = 1
+		t.Cleanup(func() { maxDirLooks = old })
+		cmd := `Copy-Item x.txt sub; Copy-Item y.txt A; cd nonexist; Set-Content a.go x`
+		for _, r := range []Result{ReadPowerShell(cmd, cwd), ReadPowerShellIn(cmd, cwd, false)} {
+			if !r.Over {
+				t.Errorf("want an ask, got %v", r.Targets)
+			}
+			for _, tg := range r.Targets {
+				if filepath.Base(filepath.Dir(tg.Path)) == "nonexist" {
+					t.Errorf("a target under nonexist: %v", r.Targets)
+				}
+			}
+		}
+	})
+	t.Run("the total time, by slow looks", func(t *testing.T) {
+		old, oldLimit, oldTotal := folderExists, lookLimit, lookTotal
+		folderExists = func(string) bool { time.Sleep(60 * time.Millisecond); return true }
+		lookLimit, lookTotal = time.Second, 100*time.Millisecond
+		t.Cleanup(func() { folderExists, lookLimit, lookTotal = old, oldLimit, oldTotal })
+		var n atomic.Int32
+		inner := folderExists
+		folderExists = func(p string) bool { n.Add(1); return inner(p) }
+		// Each look is under the limit; the third finds the time spent.
+		runBoth(t, `cd A; cd ..; cd A; cd ..; cd A; cd ..; Set-Content a.go y`, cwd, exp{nil, true}, exp{nil, true})
+		if got := n.Load(); got > 6 { // two reads, at most three looks each
+			t.Errorf("looked %d times, want at most 6", got)
+		}
+	})
 }

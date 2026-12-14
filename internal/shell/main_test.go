@@ -3,6 +3,7 @@ package shell
 import (
 	"os"
 	"testing"
+	"time"
 )
 
 // TestMain clears BASH_ENV, which makes every unquoted expansion unknown
@@ -20,7 +21,8 @@ func TestMain(m *testing.M) {
 // the tests (D106).
 func realFolders(t *testing.T) {
 	t.Helper()
-	old := folderExists
+	old, limit, total := folderExists, lookLimit, lookTotal
 	folderExists = isDir
-	t.Cleanup(func() { folderExists = old })
+	lookLimit, lookTotal = 5*time.Second, 30*time.Second // a slow runner is not a stall
+	t.Cleanup(func() { folderExists, lookLimit, lookTotal = old, limit, total })
 }

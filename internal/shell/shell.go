@@ -155,8 +155,9 @@ type results struct {
 	// of folder may rely on, made or removed (D106).
 	touches   []touch
 	touchFull bool
-	lookDead  bool // a look at the disk timed out: no more are made
-	named     int  // bytes of words checked for names Git Bash remaps, a cost tests bound
+	lookDead  bool // a look at the disk timed out, or the looks of the command took too long: no more are made
+	lookSpent time.Duration
+	named     int // bytes of words checked for names Git Bash remaps, a cost tests bound
 	// looked counts the paths the copy checks looked at on disk,
 	// maxDirLooks+1 once spent; dirs holds what each found: a directory or not.
 	looked int
@@ -451,7 +452,8 @@ func (r *results) look(path string, is func(string) bool) (dir, known bool) {
 	if d, ok := r.dirs[key]; ok {
 		return d, true
 	}
-	if r.lookDead {
+	if r.lookDead || r.lookSpent >= lookTotal {
+		r.lookDead = true
 		return false, false
 	}
 	if r.looked >= maxDirLooks {
@@ -462,13 +464,19 @@ func (r *results) look(path string, is func(string) bool) (dir, known bool) {
 	if r.dirs == nil {
 		r.dirs = map[string]bool{}
 	}
+	if lookLimit <= 0 || lookTotal <= 0 { // no time to look (tests)
+		r.lookDead = true
+		return false, false
+	}
 	// A stalled network or mapped drive must not hold the hook past its own
 	// time: a look that takes longer than lookLimit is not known, and is the
 	// last one (D106).
 	done := make(chan bool, 1)
 	go func() { done <- is(path) }()
-	timer := time.NewTimer(lookLimit)
+	start := time.Now()
+	timer := time.NewTimer(min(lookLimit, lookTotal-r.lookSpent))
 	defer timer.Stop()
+	defer func() { r.lookSpent += time.Since(start) }()
 	select {
 	case d := <-done:
 		r.dirs[key] = d
@@ -479,8 +487,17 @@ func (r *results) look(path string, is func(string) bool) (dir, known bool) {
 	}
 }
 
-// lookLimit is how long a look at the disk may take. Tests lower it.
-var lookLimit = 150 * time.Millisecond
+// lookLimit is how long a look at the disk may take, and lookTotal how long all
+// of a command's may: the hook has 10 s. Tests change them.
+var (
+	lookLimit = 150 * time.Millisecond
+	lookTotal = time.Second
+)
+
+// gaveUp reports whether a look was not made, or timed out: past the budget, a
+// stall or the total time. What was not looked at is not known, even after a
+// copy that took the same road and went on (D106).
+func (r *results) gaveUp() bool { return r.lookDead || r.looked > maxDirLooks }
 
 // maxTouches caps the targets kept in order for a change of folder to read.
 const maxTouches = 4096

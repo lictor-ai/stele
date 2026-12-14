@@ -2330,6 +2330,18 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 		// Expand-Archive makes the destination folder (D106).
 		if dest := p.second(named, "destinationpath", at); len(dest) > 0 {
 			p.addTok(dest[0], Create, true)
+		} else if src := append(append([]psTok{}, named["path"]...), named["literalpath"]...); len(src) > 0 || len(at(0)) > 0 {
+			// With no destination it is the archive's name, without its
+			// extension, in the location.
+			if len(src) == 0 {
+				src = at(0)
+			}
+			if v, ok := p.value(src[0]); ok && src[0].kind == psWordK {
+				b := filepath.Base(psPath(v))
+				if b = strings.TrimSuffix(b, filepath.Ext(b)); b != "" && b != "." && b != ".." {
+					p.addTok(psTok{text: b, quoted: true}, Create, true)
+				}
+			}
 		}
 	case "web":
 		if out := named["outfile"]; out != nil {
@@ -3432,6 +3444,9 @@ func (p *psReader) unplaced() {
 // stele cannot read ran, when a target was not placed, or for a network path,
 // which it does not look at: the change is taken to succeed, as before (D106).
 func (p *psReader) gone(d string) bool {
+	if p.res.gaveUp() {
+		return true
+	}
 	if p.blind || p.dirLost || p.res.unknown > 0 || networkPath(d) {
 		return false
 	}
