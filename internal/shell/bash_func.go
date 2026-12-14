@@ -38,12 +38,13 @@ const noBody = -1 << 30
 
 // fnDef is one definition of a function.
 type fnDef struct {
-	text   string // the body: between the braces, or the parentheses
-	sub    bool   // a ( … ) body, which runs in a subshell
-	lost   bool   // the body was not found: a call asks
-	gone   bool   // unset -f: not a function
-	called bool   // a call read it again
-	busy   bool   // being read again: a call inside it is not read
+	text       string // the body: between the braces, or the parentheses
+	sub        bool   // a ( … ) body, which runs in a subshell
+	lost       bool   // the body was not found: a call asks
+	gone       bool   // unset -f: not a function
+	called     bool   // a call read it again
+	busy       bool   // being read again: a call inside it is not read
+	positional bool   // the body reads its arguments ($@, $*, $1): what it runs on them is the call's words
 	// What the body added where it was defined, which was dropped: kept for a
 	// function that is never called where stele can see it (finishFns).
 	targets []Target
@@ -70,6 +71,7 @@ type localVar struct {
 // muteSnap is the state where a function body began, put back when it ends.
 type muteSnap struct {
 	out, wrote, unknown, touches int
+	defs                         int
 	touchFull                    bool
 	undoAt                       int
 	dir                          string
@@ -85,7 +87,7 @@ type muteSnap struct {
 func (p *parser) muteStart() muteSnap {
 	r := p.res
 	r.muted++
-	return muteSnap{out: len(r.out), wrote: r.wrote, unknown: r.unknown, touches: len(r.touches), touchFull: r.touchFull,
+	return muteSnap{defs: len(r.defs), out: len(r.out), wrote: r.wrote, unknown: r.unknown, touches: len(r.touches), touchFull: r.touchFull,
 		undoAt: len(r.undo), dir: p.dir, dirOK: p.dirOK, alts: p.alts, old: p.old, stk: p.stk, flow: p.flow}
 }
 
@@ -107,7 +109,12 @@ func (p *parser) muteEnd(s muteSnap, name, text string, sub, ok bool) {
 	r.touches = r.touches[:min(s.touches, len(r.touches))]
 	r.touchFull = s.touchFull
 	r.rollback(s.undoAt)
+	r.defs = r.defs[:min(s.defs, len(r.defs))] // a function defined in the body is defined by a call
 	p.dir, p.dirOK, p.alts, p.old, p.stk, p.flow = s.dir, s.dirOK, s.alts, s.old, s.stk, s.flow
+	fd.positional = readsArgs(text)
+	if l := len(p.frames); l > 0 && p.frames[l-1].cond > 0 {
+		fd.lost = true // defined where it may not run: a call asks
+	}
 	if name != "" {
 		r.setFn(name, fd)
 	}
@@ -255,6 +262,7 @@ func (p *parser) callFn(fd *fnDef, inPipe bool) {
 	p.src, p.i, p.heredocs, p.funcNext, p.forNext, p.ended, p.sawReturn = fd.text, 0, nil, false, false, nil, false
 	p.list("")
 	returned := p.sawReturn
+	changed := len(r.undo) > undoAt || p.dir != dir || p.dirOK != ok || !slices.Equal(p.alts, alts) || p.old != old || !slices.Equal(p.stk, stk)
 	failed := p.err
 	p.src, p.i, p.heredocs, p.funcNext, p.forNext, p.ended, p.sawReturn = src, i, hd, funcNext, forNext, ended, ret
 	p.err = false
@@ -278,7 +286,7 @@ func (p *parser) callFn(fd *fnDef, inPipe bool) {
 	case failed:
 		r.over = true // the body could not be read whole
 		p.fnLost()
-	case returned:
+	case returned && changed:
 		// A return ends the body where it is: what ran after the commands read
 		// before it is not known, so what they changed is not either.
 		p.lost()
@@ -350,4 +358,51 @@ func (p *parser) endBody(b body) {
 // absPath reports whether a path as written is absolute, in either dialect.
 func absPath(s string) bool {
 	return strings.HasPrefix(s, "/") || len(s) >= 3 && letter(s[0]) && s[1] == ':' && (s[2] == '\\' || s[2] == '/')
+}
+
+// readsArgs reports whether the text of a body names its arguments: $@, $*,
+// $1 or ${1}.
+func readsArgs(text string) bool {
+	for i := 0; i+1 < len(text); i++ {
+		if text[i] != '$' {
+			continue
+		}
+		c := text[i+1]
+		if c == '{' && i+2 < len(text) {
+			c = text[i+2]
+		}
+		if c == '@' || c == '*' || c >= '0' && c <= '9' {
+			return true
+		}
+	}
+	return false
+}
+
+// dupOrNull reports whether the redirection t writes no file: a duplication of
+// a descriptor (>&2, 2>&1, >&-) or /dev/null.
+func dupOrNull(t token) bool {
+	if !t.w.plain() {
+		return false
+	}
+	if t.op == ">&" {
+		w := t.w.text
+		if w == "-" {
+			return true
+		}
+		return w != "" && strings.Trim(w, "0123456789") == ""
+	}
+	return t.w.text == "/dev/null"
+}
+
+// unsetPlain is unset NAME, with no option: bash removes the variable, or the
+// function when there is no such variable, so a function of that name is not
+// known to be there unless the variable is known to be set.
+func (p *parser) unsetPlain(w word) {
+	if w.dynamic || !w.plain() || !p.res.fns[w.text] {
+		return
+	}
+	if _, set := p.vars[w.text]; set {
+		return
+	}
+	p.res.setFn(w.text, &fnDef{lost: true})
 }

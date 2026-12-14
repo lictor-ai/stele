@@ -75,7 +75,7 @@ func TestBashFunctionCall(t *testing.T) {
 		{"in the background", `f() { cd exists; }; f & echo > a`, false, 0, []string{"a"}},
 		{"in a background list", `f() { cd exists; }; true && f & echo > a`, false, 0, []string{"a"}},
 		{"assignment in a pipeline", `f() { X=exists; }; X=docs; f | cat; echo > $X/a`, false, 0, []string{"docs/a"}},
-		{"assignment in a subshell", `f() { X=exists; }; X=docs; (f); echo > $X/a`, false, 1, nil}, // what a subshell sets is unknown after it, as before
+		{"assignment in a subshell", `f() { X=exists; }; X=docs; (f); echo > $X/a`, false, 0, []string{"docs/a"}},
 		{"assignment in the background", `f() { X=exists; }; X=docs; f & echo > $X/a`, false, 0, []string{"docs/a"}},
 		{"a function defined in a pipeline is not defined after it", `f() { cd exists; } | cat; f; echo > a`, false, 0, []string{"a"}},
 
@@ -86,6 +86,32 @@ func TestBashFunctionCall(t *testing.T) {
 		{"a trap", `f() { echo > a; }; trap f EXIT`, false, 0, []string{"a"}},
 		{"a heredoc in the body", "f() { cat <<EOF > a\nhello\nEOF\n}; cd exists; f", false, 0, []string{"exists/a"}},
 		{"a body of lines", "f() {\n cd exists\n echo > b\n}\nf\necho > c", false, 0, []string{"exists/b", "exists/c"}},
+
+		// Review of the first version.
+		{"cp that hands on its arguments", `cp() { command cp -i "$@"; }; cp a exists/x.go`, false, 1, []string{"exists/x.go"}},
+		{"sed -i that hands on its arguments", `sed() { command sed "$@"; }; sed -i s/a/b/ exists/x.go`, false, 0, []string{"exists/x.go"}},
+		{"tee that hands on its arguments", `tee() { command tee "$@"; }; echo | tee exists/x.go`, false, 1, []string{"exists/x.go"}},
+		{"mv that hands on its arguments", `mv() { command mv "$@"; }; mv a exists/x.go`, false, 1, []string{"a", "exists/x.go"}},
+		{"touch that hands on $1", `touch() { command touch $1; }; touch exists/x.go`, false, 1, []string{"exists/x.go"}},
+		{"a call in a subshell keeps the variables", `f() { X=docs; }; X=exists; (f); echo > $X/a`, false, 0, []string{"exists/a"}},
+		{"a call in a substitution keeps the variables", `f() { X=docs; }; X=exists; y=$(f); echo > $X/a`, false, 0, []string{"exists/a"}},
+		{"a subshell's assignment", `X=exists; (X=docs); echo > $X/a`, false, 0, []string{"exists/a"}},
+		{"defined in a subshell", `(f() { cd exists; }); f; echo > a`, false, 0, []string{"a"}},
+		{"defined in a substitution", `x=$(f() { cd exists; }); f; echo > a`, false, 0, []string{"a"}},
+		{"defined in a branch", `if c; then f() { cd exists; }; fi; f; echo > a`, true, 0, nil},
+		{"defined in a loop", `for i in 1; do f() { cd exists; }; done; f; echo > a`, true, 0, nil},
+		{"redefined in a branch", `f() { cd exists; }; if c; then f() { cd docs; }; fi; f; echo > a`, true, 0, nil},
+		{"defined after &&", `c && f() { cd exists; }; f; echo > a`, true, 0, nil},
+		{"unset", `f() { cd exists; }; unset f; f; echo > a`, true, 0, nil},
+		{"unset of a variable of that name", `f() { cd exists; }; f=1; unset f; f; echo > a`, false, 0, []string{"exists/a"}},
+		{"eval return", `f() { eval return; cd exists; }; f; echo > a`, true, 0, nil},
+		{"a definition redirection to a descriptor", `f() { :; } >&2`, false, 0, nil},
+		{"a definition redirection, 2>&1", `f() { :; } > /dev/null 2>&1`, false, 0, nil},
+		{"a trap is the state at the end", `X=a; f() { echo > $X/f; }; X=exists; trap f EXIT`, false, 0, []string{"exists/f"}},
+		{"a trap, the folder at the end", `f() { echo > g; }; cd exists; trap f EXIT`, false, 0, []string{"exists/g"}},
+		{"a function defined in a body leaves no target", `f() { g() { echo > b; }; }; f; cd exists; g`, false, 0, []string{"exists/b"}},
+		{"a call after source asks", `f() { cd exists; }; source x; f; echo > a`, true, 0, nil},
+		{"a function named with a dot", `a.b() { cd exists; }; a.b; echo > a`, false, 0, []string{"exists/a"}},
 
 		// Recursion is read once, then asks.
 		{"recursion", `f() { cd exists; f; }; f; echo > a`, true, 0, nil},
@@ -110,8 +136,8 @@ func TestBashFunctionCall(t *testing.T) {
 		// return and exit.
 		{"return after a cd", `f() { cd exists; return; }; f; echo > a`, true, 0, nil},
 		{"return that may not run", `f() { if x; then return; fi; cd exists; }; f; echo > a`, true, 0, nil},
-		{"return before a write", `f() { return; echo > b; }; f; echo > a`, true, 0, nil},
-		{"return, and nothing changed", `f() { return 1; }; cd exists; f; echo > a`, true, 0, nil},
+		{"return before a write", `f() { return; echo > b; }; f; echo > a`, false, 0, []string{"b", "a"}},
+		{"return, and nothing changed", `f() { return 1; }; cd exists; f; echo > a`, false, 0, []string{"exists/a"}},
 		{"exit in the body", `f() { cd nonexist || exit; echo > b; }; f; echo > a`, false, 0, []string{"nonexist/b", "nonexist/a"}},
 		{"cd or return", `f() { cd nonexist || return; echo > b; }; f`, false, 0, []string{"nonexist/b"}},
 		{"break in the body is the body's", `f() { break; }; for i in 1 2; do cd exists; f; cd ..; done; echo > x`, false, 0, []string{"x"}},

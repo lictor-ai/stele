@@ -111,6 +111,11 @@ func readCommand(command, cwd string, ifs bool) *results {
 	from := r.ifs
 	p := &parser{src: command, res: r, vars: map[string]string{}, dyn: map[string]bool{}, dir: clean(cwd), dirOK: cwd != ""}
 	p.list("")
+	for _, n := range r.traps {
+		if fd := r.bodies[n]; fd != nil && r.fns[n] {
+			p.callFn(fd, false) // the trap runs at the end: in the state there
+		}
+	}
 	r.finishFns(0)
 	if r.ifs && !from {
 		return readCommand(command, cwd, true)
@@ -194,6 +199,7 @@ type results struct {
 	bodies   map[string]*fnDef
 	defs     []*fnDef
 	muted    int
+	traps    []string // functions named by trap, read again at the end
 	fnsAny   bool // unset -f of a name stele could not read: any function may be gone
 	replayed int
 	// undo logs the changes to variables and functions since the list that a
