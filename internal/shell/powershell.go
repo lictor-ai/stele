@@ -3513,9 +3513,10 @@ func (p *psReader) unplaced() {
 // gone reports whether a change of folder to d, which stele can place, fails
 // because d is not there. It looks at the disk, within the budget of looks: past
 // it, the folder is taken as missing, which asks. It does not when the command
-// could have made d (an earlier target is d, in it or above it), when code
-// stele cannot read ran, when a target was not placed, or for a network path,
-// which it does not look at: the change is taken to succeed, as before (D106).
+// could have made d (an earlier target is d, in it or above it), or for a
+// network path, which it does not look at: the change is taken to succeed, as
+// before. Code stele cannot read and a target not placed do not stop the look
+// (D106, D109).
 func (p *psReader) gone(d string) bool {
 	if p.res.gaveUp() {
 		return true

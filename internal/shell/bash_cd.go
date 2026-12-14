@@ -21,14 +21,21 @@ type cdFlow struct {
 	saved  bool // dir and ok are the folder had it succeeded, to go back to at an exit
 	dir    string
 	ok     bool
-	depth  int // frames open after the ||
+	depth  int      // frames open after the ||
+	alts   []string // the other folders at the ||, as dir (D110)
+	// went are the folders the cd went in, when it failed in some of the folders
+	// the commands were in and not others: only they go on after an exit.
+	went  []string
+	split bool
 }
 
 // missing reports whether the folder is not known because a cd failed.
-func (p *parser) missing() bool { return !p.dirOK && p.dir == missingDir }
+// It is also the state when a cd in a && or || list, or the folders it may
+// have left (D110), were not known, or too many.
+func (p *parser) missing() bool { return !p.dirOK && (p.dir == missingDir || len(p.alts) > 0) }
 
 // lost makes the folder not known, as after a failed cd.
-func (p *parser) lost() { p.dir, p.dirOK = missingDir, false }
+func (p *parser) lost() { p.dir, p.dirOK, p.alts = missingDir, false, nil }
 
 // chain is called at && or || read after l frames are open: a command that
 // is not the first after the first || may not be run when the cd failed, so an
@@ -53,7 +60,10 @@ func (p *parser) afterOp(op string) {
 	case "||":
 		if !f.armed {
 			f.armed, f.saved = true, true
-			f.dir, f.ok, f.depth = p.dir, p.dirOK, len(p.frames)
+			f.dir, f.ok, f.alts, f.depth = p.dir, p.dirOK, p.alts, len(p.frames)
+			if f.split {
+				f.dir, f.alts = f.went[0], f.went[1:]
+			}
 		}
 		p.lost()
 	case ";", "&", "\n", ";;", ";&", ";;&":
@@ -76,7 +86,10 @@ func (p *parser) exits() {
 	}
 	l := len(p.frames)
 	if l == f.depth || l == f.depth+1 && p.frames[l-1].kind == kGroup {
-		p.dir, p.dirOK = f.dir, f.ok
+		p.dir, p.dirOK, p.alts = f.dir, f.ok, f.alts
+		if i := f.depth - 1; i >= 0 && i < len(p.frames) && p.frames[i].kind == kAndOr {
+			p.frames[i].cd = false // what follows ran only after every cd in the list went (D110)
+		}
 		p.flow = cdFlow{}
 	}
 }

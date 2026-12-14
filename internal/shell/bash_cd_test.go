@@ -86,16 +86,16 @@ func TestBashFailedCd(t *testing.T) {
 		{"or an exit in a pipe", `cd nonexist || exit | cat; echo x > a.go`, true, nil},
 		{"and cmd or echo, the right side runs", `cd nonexist && make || echo x > a.go`, true, nil},
 		{"and cd", `cd nonexist && cd exists; echo x > a.go`, true, nil},
-		{"there, and cd, or exit", `cd exists && cd nonexist || exit; echo x > a.go`, false, []string{}}, // a cd after && leaves the folder not known, as before
+		{"there, and cd, or exit", `cd exists && cd nonexist || exit; echo x > a.go`, false, []string{"exists/nonexist/a.go"}}, // what follows ran only after the cd went, as after cd x || exit
 		{"and in a group", `{ cd nonexist && echo x > a.go; }`, false, []string{"nonexist/a.go"}},
 		{"in a group, semicolon", `{ cd nonexist; echo x > a.go; }`, true, nil},
 		{"in a group, then after", `{ cd nonexist; true; }; echo x > a.go`, true, nil},
 		{"cd after and, the list ends", `true && cd nonexist; echo x > a.go`, true, nil},
-		{"cd after and, there, the list ends", `true && cd exists; echo x > a.go`, false, []string{}},
+		{"cd after and, there, the list ends", `true && cd exists; echo x > a.go`, false, []string{"exists/a.go", "a.go"}},
 		// set -e is not followed: a failed cd that ends the command asks, as it does after ;.
 		{"errexit", `set -e; cd nonexist; echo x > a.go`, true, nil},
 		// A folder the command makes is there by the time the cd runs.
-		{"mkdir and cd", `mkdir -p nonexist && cd nonexist; echo x > a.go`, false, []string{"nonexist"}}, // a cd after && leaves the folder not known, as before
+		{"mkdir and cd", `mkdir -p nonexist && cd nonexist; echo x > a.go`, false, []string{"nonexist", "nonexist/a.go", "a.go"}}, // the cd may not have run (D110)
 		{"mkdir; cd", `mkdir nonexist; cd nonexist; echo x > a.go`, false, []string{"nonexist", "nonexist/a.go"}},
 		{"mkdir a deeper folder", `mkdir -p a/b/c; cd a/b/c; echo x > a.go`, false, []string{"a/b/c", "a/b/c/a.go"}},
 		{"mkdir above", `mkdir -p a/b; cd a/b/c; echo x > a.go`, false, []string{"a/b", "a/b/c/a.go"}}, // a folder above may make it

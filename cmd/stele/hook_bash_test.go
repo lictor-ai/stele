@@ -948,3 +948,53 @@ func TestHookBashFailedCd(t *testing.T) {
 		})
 	}
 }
+
+// A cd after && or || may not have run when the list ends: a write after ; or a
+// newline is placed under the old folder and the new one, and a rule on either
+// denies it. A folder that is not known asks (D110, #256).
+func TestHookBashAndOrCd(t *testing.T) {
+	root := project(t, "scope: [\"internal/**\"]\n\nNever build SQL by string concatenation.\n")
+	clock(t, time.Now())
+	for _, d := range []string{"internal", "docs"} {
+		if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, c := range []struct {
+		name, command string
+		deny, ask     bool
+	}{
+		{"mkdir and cd, a newline", "mkdir -p internal && cd internal\necho x > a.go", true, false},
+		{"mkdir and cd, ;", "mkdir -p internal && cd internal; echo x > a.go", true, false},
+		{"one line", "mkdir -p internal && cd internal && echo x > a.go", true, false},
+		{"the old folder is the rule's", "cd internal && cd ../docs; echo x > a.go", true, false},
+		{"outside the rule", "mkdir -p docs && cd docs\necho x > a.go", false, false},
+		{"one line, outside the rule", "mkdir -p docs && cd docs && echo x > a.go", false, false},
+		{"a folder not known", "true && cd \"$D\"\necho x > a.go", false, true},
+		{"a folder not known, no write", "true && cd \"$D\"\nls", false, false},
+		{"a folder that is missing", "true && cd nonexist\necho x > a.go", false, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ev := adapter.Event{Kind: adapter.PreShell, SessionID: "s1", PromptID: fmt.Sprintf("p%d", i), Cwd: root, Command: c.command}
+			a := beforeBash(ev, adapter.Switches{})
+			if a.Deny != c.deny {
+				t.Fatalf("deny = %v, want %v: %+v", a.Deny, c.deny, a)
+			}
+			if !c.deny && (a.Ask != "") != c.ask {
+				t.Fatalf("ask = %q, want an ask: %v", a.Ask, c.ask)
+			}
+		})
+		t.Run(c.name+", the Bash tool", func(t *testing.T) {
+			o, _ := hook(t, bash(c.command, root, fmt.Sprintf("q%d", i), ""))
+			if got := denied(o); got != c.deny {
+				t.Fatalf("deny = %v, want %v: %+v", got, c.deny, o)
+			}
+			if !c.deny && c.ask && o.HookSpecificOutput.PermissionDecision != "ask" {
+				t.Fatalf("no ask: %+v", o)
+			}
+			if !c.deny && !c.ask && o.HookSpecificOutput.PermissionDecision == "ask" {
+				t.Fatalf("asked: %+v", o)
+			}
+		})
+	}
+}

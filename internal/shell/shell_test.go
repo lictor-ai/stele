@@ -684,8 +684,8 @@ func TestTargetsVarsSetConditionally(t *testing.T) {
 		{command: "for i do X=b; echo > $X/f; done", want: []Target{at("b/f", R)}},
 		// A cd that may not run leaves the directory unknown after it; one in
 		// a subshell is undone.
-		{command: "c && cd b; echo > f", unknown: 1},
-		{command: "c || cd b\necho > f", unknown: 1},
+		{command: "c && cd b; echo > f", want: []Target{at("b/f", R), at("f", R)}}, // D110
+		{command: "c || cd b\necho > f", want: []Target{at("b/f", R), at("f", R)}},
 		{command: "if c; then cd b; fi; echo > f", unknown: 1},
 		{command: "if c; then cd b; else echo > f; fi", unknown: 1},
 		{command: "case $v in a) cd b;; esac; echo > f", unknown: 1},
