@@ -34,7 +34,26 @@ func TestPowerShellCallBlockPiped(t *testing.T) {
 		{"& block, in a block", `if ($c) { & { cd sub; 1; cd .. } | Select-Object -First 1 }; Set-Content x y`, stkAsks},
 		{"& block, a write in it", `& { cd sub; Set-Content a y; 1; cd .. } | Select-Object -First 1`, stkWant{[]string{"sub/a"}, false}},
 
+		// A redirection between the block and the | does not unpipe it.
+		{"& block, 2>&1", `& { cd sub; 1; cd .. } 2>&1 | Select-Object -First 1; Set-Content x y`, stkAsks},
+		{"& block, a redirection to a file", `& { cd sub; 1; cd .. } 2> err.txt | Select-Object -First 1; Set-Content x y`, stkAsks},
+		{"% block, 2>&1", `1..3 | % { cd sub; $_; cd .. } 2>&1 | Select-Object -First 1; Set-Content x y`, stkAsks},
+		// A local Invoke-Command runs once, in place, as & does.
+		{"Invoke-Command, Select -First", `Invoke-Command { cd sub; 1; cd .. } | Select-Object -First 1; Set-Content x y`, stkAsks},
+		{"Invoke-Command -ScriptBlock", `Invoke-Command -ScriptBlock { cd sub; 1; cd .. } | Select-Object -First 1; Set-Content x y`, stkAsks},
+		{"icm", `icm { cd sub; 1; cd .. } | Select-Object -First 1; Set-Content x y`, stkAsks},
+		{"Invoke-Command, assigned", `$r = Invoke-Command { cd sub; 1; cd .. } | Select-Object -First 1; Set-Content x y`, stkAsks},
+		{"Invoke-Command, not piped", `Invoke-Command { cd sub; 1; cd .. }; Set-Content x y`, stkAt("x")},
+		{"Invoke-Command, Out-Null", `Invoke-Command { cd sub; 1; cd .. } | Out-Null; Set-Content x y`, stkAt("x")},
+		// A remote one is another machine's, read as before, piped or not (D107).
+		{"Invoke-Command -ComputerName", `Invoke-Command -ComputerName s { cd sub; 1; cd .. } | Select-Object -First 1; Set-Content x y`, stkWant{[]string{"x"}, true}},
+		{"Invoke-Command, a computer name", `Invoke-Command srv { cd sub; 1; cd .. } | Select-Object -First 1; Set-Content x y`, stkAsks},
+		{"Invoke-Command -Session", `Invoke-Command -Session $s { cd sub; 1; cd .. } | Select-Object -First 1; Set-Content x y`, stkWant{[]string{"x"}, true}},
+
 		// Out-Null and Out-Default never stop their input, as the next element.
+		{"% block, Out-Null, a comment", `1..3 | % { cd sub; $_; cd .. } | Out-Null # done` + "\n" + `Set-Content z y`, stkAt("z")},
+		{"% block, a module's Out-Null", `1..3 | % { cd sub; $_; cd .. } | Microsoft.PowerShell.Core\Out-Null; Set-Content z y`, stkAt("z")},
+		{"% block, Out-Null with a redirection: asks", `1..3 | % { cd sub; $_; cd .. } | Out-Null 2>&1; Set-Content z y`, stkAsks},
 		{"& block, Out-Null", `& { cd sub; 1; cd .. } | Out-Null; Set-Content x y`, stkAt("x")},
 		{"& block, Out-Default", `& { cd sub; 1; cd .. } | Out-Default; Set-Content x y`, stkAt("x")},
 		{"% block, Out-Null", `Get-ChildItem -Directory | % { Push-Location $_; git pull; Pop-Location } | Out-Null; Set-Content z y`, stkAt("z")},

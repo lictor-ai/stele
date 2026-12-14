@@ -50,6 +50,17 @@ func TestPowerShellAbsCdRecovers(t *testing.T) {
 		{"a write before the abs cd", `cd $v; Set-Content x y; cd {ROOT}/sub; Set-Content z y`, stkAt("sub/z"), stkWant{[]string{"sub/z"}, true}},
 		{"a write before the abs cd, a relative cd", `cd $v; Set-Content x y; cd sub; Set-Content z y`, stkWant{}, stkAsks},
 
+		// A push keeps the cause the location was not known for, and a pop returns
+		// to it: it asks, as the location before the push did (D112).
+		{"a parameter, pushd abs, popd", `param($d) cd $d; pushd {ROOT}/sub; popd; Set-Content x y`, stkAsks, stkAsks},
+		{"a parameter, Push-Location abs, Pop-Location", `param($d) cd $d; Push-Location {ROOT}/sub; Pop-Location; Set-Content x y`, stkAsks, stkAsks},
+		{"a parameter, a named stack", `param($d) cd $d; Push-Location {ROOT}/sub -StackName s; Pop-Location -StackName s; Set-Content x y`, stkAsks, stkAsks},
+		{"cd $v, pushd abs, popd", `cd $v; pushd {ROOT}/sub; popd; Set-Content x y`, stkWant{}, stkAsks},
+		{"cd $v, Push-Location abs, Pop-Location", `cd $v; Push-Location {ROOT}/sub; Pop-Location; Set-Content x y`, stkWant{}, stkAsks},
+		{"cd $v, a named stack", `cd $v; Push-Location {ROOT}/sub -StackName s; Pop-Location -StackName s; Set-Content x y`, stkWant{}, stkAsks},
+		{"cd $v, pushd abs, no popd", `cd $v; pushd {ROOT}/sub; Set-Content x y`, stkAt("sub/x"), stkAt("sub/x")},
+		stkSame("cd abs, pushd, popd", `cd {ROOT}/sub; pushd {ROOT}/sub2; popd; Set-Content x y`, stkAt("sub/x")),
+
 		// A cd that did not run: a function's body is read where it is called.
 		{"in a function not called", `cd $v; function f { cd {ROOT}/sub }; Set-Content x y`, stkWant{}, stkAsks},
 	} {

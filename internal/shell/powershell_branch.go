@@ -57,7 +57,7 @@ type psClosed struct {
 
 // classify says whether the block opened after the words toks may not run, or
 // runs more than once.
-func (l *psLexer) classify(toks []psTok) (psCond, bool) {
+func (l *psLexer) classify(toks []psTok, job *psJob) (psCond, bool) {
 	h := 0
 	for i, t := range toks {
 		if t.kind == psWordK && !t.quoted && psAssign[t.text] {
@@ -81,6 +81,9 @@ func (l *psLexer) classify(toks []psTok) (psCond, bool) {
 	var c psCond
 	cont := false
 	switch w := strings.ToLower(t.text); {
+	case job != nil && job.cmd == jobInvoke && !job.remote():
+		// Invoke-Command { … } that runs here runs once, as & { … } does (#262).
+		c.touch, c.once = true, true
 	case w == "if":
 	case w == "elseif":
 		cont = true
@@ -227,6 +230,20 @@ type psBranches struct {
 	pipe    *psPipe
 }
 
+// onlyRedirs reports whether the words of a statement are redirections only:
+// `} 2>&1 | Select-Object -First 1` pipes the block all the same.
+func onlyRedirs(toks []psTok) bool {
+	for i, t := range toks {
+		switch {
+		case t.kind == psMergeK, t.kind == psRedirK:
+		case i > 0 && toks[i-1].kind == psRedirK: // its target
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 // canLeave reports whether the loop c may stop at any statement of its body.
 func (c *psBranches) canLeave() bool { return c.leaves || c.pipe != nil && c.pipe.out }
 
@@ -237,17 +254,24 @@ func (c *psBranches) canLeave() bool { return c.leaves || c.pipe != nil && c.pip
 func neverStops(rest string) bool {
 	rest = strings.TrimLeft(rest, " \t\r\n")
 	j := 0
-	for j < len(rest) && (letter(rest[j]) || rest[j] == '-') {
+	for j < len(rest) && (letter(rest[j]) || rest[j] == '-' || rest[j] == '.' || rest[j] == '\\') {
 		j++
 	}
-	if w := strings.ToLower(rest[:j]); w != "out-null" && w != "out-default" {
+	w := strings.ToLower(rest[:j])
+	if k := strings.LastIndexByte(w, '\\'); k >= 0 && strings.Contains(w[:k], ".") {
+		w = w[k+1:] // Microsoft.PowerShell.Core\Out-Null
+	}
+	if w != "out-null" && w != "out-default" {
 		return false
 	}
+	spaced := j < len(rest) && (rest[j] == ' ' || rest[j] == '\t')
 	rest = strings.TrimLeft(rest[j:], " \t")
 	if rest == "" {
 		return true
 	}
 	switch rest[0] {
+	case '#':
+		return spaced // a comment, to the end of the line
 	case ';', '\n', '\r', '}', ')':
 		return true
 	case '&':
