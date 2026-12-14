@@ -114,10 +114,14 @@ func TestBashFailedCd(t *testing.T) {
 		{"tar -C", `tar -xf a.tgz -C out; cd out; echo x > a.go`, true, nil},
 		{"unzip -d", `unzip a.zip -d out; cd out; echo x > a.go`, true, nil},
 		{"cargo new and", `cargo new r && cd r && echo x > a.go`, false, []string{"r/a.go"}},
-		// A target that was not placed, or code it cannot read: the cd is taken to succeed, as before.
-		{"an unplaced target before", `echo x > $UNSET/f; cd nonexist; echo y > a.go`, false, []string{"nonexist/a.go"}},
-		{"source before", `source ./env.sh; cd nonexist; echo y > a.go`, false, []string{"nonexist/a.go"}},
-		{"eval of an unknown", `eval "$CMD"; cd nonexist; echo y > a.go`, false, []string{"nonexist/a.go"}},
+		// A target that was not placed, or code it cannot read, does not stop the look: asks (#246).
+		{"an unplaced target before", `echo x > $UNSET/f; cd nonexist; echo y > internal/x.go`, true, nil},
+		{"an unplaced path before", `npm test > $LOG 2>&1; cd nonexist; echo y > internal/x.go`, true, nil},
+		{"source before", `source ./env.sh; cd nonexist; echo y > internal/x.go`, true, nil},
+		{"dot before", `. ./venv/bin/activate; cd nonexist; echo y > internal/x.go`, true, nil},
+		{"eval of an unknown", `eval "$CMD"; cd nonexist; echo y > internal/x.go`, true, nil},
+		{"an unplaced target before, and", `echo x > $UNSET/f; cd nonexist && echo y > a.go`, false, []string{"nonexist/a.go"}},
+		{"an unplaced target before, the folder is there", `echo x > $UNSET/f; cd exists; echo y > a.go`, false, []string{"exists/a.go"}},
 		// What it leaves as it was.
 		{"no argument", `cd; echo x > a.go`, false, nil},
 		{"home", `cd ~; echo x > a.go`, false, nil},
@@ -203,8 +207,8 @@ func TestBashFailedCdPlacesNothingWrong(t *testing.T) {
 	}
 }
 
-// CDPATH may find a relative folder somewhere else, so a cd that would fail
-// is taken to succeed, as before (D109).
+// CDPATH may find a relative folder somewhere else, so where a cd that fails
+// here goes is not known: it asks, and is not taken to succeed (D109, #246).
 func TestBashFailedCdCDPATH(t *testing.T) {
 	realFolders(t)
 	dir := cdRoot(t)
@@ -222,12 +226,13 @@ func TestBashFailedCdCDPATH(t *testing.T) {
 				return old(k)
 			}
 			t.Cleanup(func() { getenv = old })
-			r := Read(tt.command, dir)
-			if r.Over {
-				t.Errorf("Over is set: %+v", r)
+			r := Read(strings.Replace(tt.command, "a.go", "internal/x.go", 1), dir)
+			if !r.Over || len(r.Targets) > 0 {
+				t.Errorf("want an ask with no target placed: %+v", r)
 			}
-			if got := rels(t, r, dir); !slices.Equal(got, []string{"nonexist/a.go"}) {
-				t.Errorf("targets %v, want [nonexist/a.go]", got)
+			r = Read(strings.Replace(tt.command, "; echo", " && echo", 1), dir)
+			if r.Over || !slices.Equal(rels(t, r, dir), []string{"nonexist/a.go"}) {
+				t.Errorf("after &&: %+v", r)
 			}
 		})
 	}

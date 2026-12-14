@@ -185,8 +185,8 @@ func TestPowerShellMissingFolder(t *testing.T) {
 		// .NET path is the process's, and the location's cmdlets are not placed.
 		{"a missing folder, then .NET", `cd nonexist; [IO.File]::WriteAllText('a.go','x')`, exp{under(cwd, "a.go"), false}, &exp{nil, true}},
 		// A folder the command makes, by a call stele reads.
-		{"CreateDirectory", `[IO.Directory]::CreateDirectory('newd'); cd newd; Set-Content a x`, exp{[]string{filepath.Join(cwd, "newd"), filepath.Join(cwd, "newd", "a")}, false}, &exp{[]string{filepath.Join(cwd, "newd", "a")}, true}},
-		{"CreateDirectory, System.", `[System.IO.Directory]::CreateDirectory('newd'); Set-Location newd; Set-Content a x`, exp{[]string{filepath.Join(cwd, "newd"), filepath.Join(cwd, "newd", "a")}, false}, &exp{[]string{filepath.Join(cwd, "newd", "a")}, true}},
+		{"CreateDirectory", `[IO.Directory]::CreateDirectory('newd'); cd newd; Set-Content a x`, exp{[]string{filepath.Join(cwd, "newd"), filepath.Join(cwd, "newd", "a")}, false}, &exp{nil, true}}, // the folder it makes is not placed: asks, as for any missing one (#246)
+		{"CreateDirectory, System.", `[System.IO.Directory]::CreateDirectory('newd'); Set-Location newd; Set-Content a x`, exp{[]string{filepath.Join(cwd, "newd"), filepath.Join(cwd, "newd", "a")}, false}, &exp{nil, true}}, // the folder it makes is not placed: asks, as for any missing one (#246)
 		{"Expand-Archive", `Expand-Archive -Path a.zip -DestinationPath out; cd out; Set-Content a x`, exp{[]string{filepath.Join(cwd, "out"), filepath.Join(cwd, "out", "a")}, false}, nil},
 		{"Expand-Archive, positional", `Expand-Archive a.zip out; cd out; Set-Content a x`, exp{[]string{filepath.Join(cwd, "out"), filepath.Join(cwd, "out", "a")}, false}, nil},
 		// Scaffolding stele does not read asks: the folder is not there when it looks.
@@ -238,7 +238,7 @@ func TestPowerShellMissingFolder(t *testing.T) {
 		{"mkdir in a nested cmd", `cmd /c "mkdir build"; cd build; Set-Content a x`, exp{[]string{filepath.Join(cwd, "build"), filepath.Join(cwd, "build", "a")}, false}, nil},
 		{"mkdir in a function", `function f { mkdir build }; f; cd build; Set-Content a x`, exp{[]string{filepath.Join(cwd, "build"), filepath.Join(cwd, "build", "a")}, true}, nil}, // the body's path was placed before the move
 		// No ask: a target stele could not place, or code it cannot read, may have made it.
-		{"an unknown target before", `Set-Content (Get-Item x) y; cd nonexist; Set-Content a.go y`, exp{under(filepath.Join(cwd, "nonexist"), "a.go"), false}, nil},
+		{"an unknown target before", `Set-Content (Get-Item x) y; cd nonexist; Set-Content a.go y`, exp{nil, true}, nil},
 		{"a script before", `./setup.ps1; cd '` + gone + `'; Set-Content '` + filepath.Join(gone, "a.go") + `' y`, exp{under(gone, "a.go"), false}, nil},
 		// Elsewhere than the folder: another drive's is not a folder.
 		{"cd env:", `cd env:; Set-Content a x`, exp{nil, false}, nil},

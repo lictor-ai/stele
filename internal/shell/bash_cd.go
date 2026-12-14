@@ -85,15 +85,16 @@ func (p *parser) exits() {
 // it is not there. As for PowerShell (D106) it looks at the disk within the
 // budget of looks, past which the folder is taken as missing; it does not when
 // the command could have made it (an earlier target is it, in it or above it),
-// when a target before was not placed or a script was sourced, for a network
-// path, which it does not look at, or when CDPATH may name another folder: the
-// cd is taken to succeed, as before.
+// or for a network path, which it does not look at: the cd is taken to
+// succeed, as before. An unplaced target before it, a sourced script and CDPATH
+// do not stop the look: a folder that is not there and that no target stele
+// placed made is taken as missing, which asks.
 func (p *parser) cdFails(to string) bool {
 	r := p.res
 	if r.gaveUp() {
 		return true
 	}
-	if r.unknown > 0 || p.dyn[sourced] || networkPath(to) || p.cdpath() {
+	if networkPath(to) {
 		return false
 	}
 	if made, removed := r.madeOrRemoved(to); made {
@@ -103,13 +104,4 @@ func (p *parser) cdFails(to string) bool {
 	}
 	is, known := r.exists(to)
 	return !is || !known
-}
-
-// cdpath reports whether CDPATH is set, which makes bash look for a relative
-// folder in others.
-func (p *parser) cdpath() bool {
-	if _, ok := p.vars["CDPATH"]; ok || p.dyn["CDPATH"] {
-		return true
-	}
-	return p.res.env("CDPATH") != ""
 }

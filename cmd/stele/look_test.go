@@ -55,6 +55,10 @@ func TestHookDeepMissingPathLooksBounded(t *testing.T) {
 	if one.spent {
 		t.Fatalf("one file spent the looks: %d calls, %d steps", one.calls, one.steps)
 	}
+	// After ; the folder is not there and bash goes on in the one it was in: asks.
+	if o, out := hook(t, bash("cd "+deep+"; "+echoes(1), root, "p3", "")); o.HookSpecificOutput.PermissionDecision != "ask" {
+		t.Errorf("a missing deep folder, then ;, did not ask: %s", out)
+	}
 	o, out := hook(t, bash("cd "+deep+" && "+echoes(64), root, "p2", ""))
 	t.Logf("64 files below %d levels: %v, %d calls, %d steps", strings.Count(deep, "/")+1, time.Since(start), last().calls, last().steps)
 	if o.HookSpecificOutput.PermissionDecision != "" {
