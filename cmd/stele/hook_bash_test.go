@@ -798,3 +798,54 @@ func TestHookPowerShellParamBlock(t *testing.T) {
 		}
 	}
 }
+
+// A script block a job runs is not run where it is written (D107, #241): a
+// relative path in it is placed in no folder stele knows, so the hook asks; a
+// path written out in full is placed and denied by the rule that covers it; a
+// job that writes nothing asks nothing. Codex's shell and Claude Code's
+// PowerShell tool alike.
+func TestHookPowerShellJob(t *testing.T) {
+	root := project(t, hookRules)
+	clock(t, time.Now())
+	for _, d := range []string{"internal", "docs"} {
+		if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	slash := func(parts ...string) string { return strings.ReplaceAll(filepath.Join(parts...), `\`, `/`) }
+	for i, c := range []struct {
+		name, command string
+		deny, ask     bool
+	}{
+		{"a relative write", `Start-Job { Set-Content internal/secret.go x }`, false, true},
+		{"a relative write, Start-ThreadJob", `Start-ThreadJob -ScriptBlock { 'x' > internal/secret.go }`, false, true},
+		{"a relative write, after a cd", `cd internal; Start-Job { Set-Content secret.go x }`, false, true},
+		{"a relative .NET write", `Start-Job { [IO.File]::WriteAllText('internal/secret.go','x') }`, false, true},
+		{"an absolute write under a rule", `Start-Job { Set-Content ` + slash(root, "internal", "secret.go") + ` x }`, true, false},
+		{"an absolute write outside the rules", `Start-Job { Set-Content ` + slash(root, "docs", "notes.txt") + ` x }`, false, false},
+		{"its own folder, then a relative write", `Start-Job { Set-Location ` + slash(root, "internal") + `; Set-Content secret.go x }`, true, false},
+		{"a job that writes nothing", `Start-Job { Get-Process }`, false, false},
+		{"Receive-Job and Wait-Job", `$j = Start-Job { Get-Process }; Wait-Job $j; Receive-Job $j`, false, false},
+		{"the caller's own write, after a job", `Start-Job { Get-Process }; Set-Content internal/secret.go x`, true, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ev := adapter.Event{Kind: adapter.PreShell, SessionID: "s1", PromptID: fmt.Sprintf("p%d", i), Cwd: root, Dialect: adapter.PowerShell, Command: c.command}
+			a := beforeBash(ev, adapter.Switches{})
+			if a.Deny != c.deny {
+				t.Fatalf("deny = %v, want %v: %+v", a.Deny, c.deny, a)
+			}
+			if !c.deny && (a.Ask != "") != c.ask {
+				t.Fatalf("ask = %q, want an ask: %v", a.Ask, c.ask)
+			}
+		})
+		t.Run(c.name+", the PowerShell tool", func(t *testing.T) {
+			o, _ := hook(t, psTool(c.command, root))
+			if got := denied(o); got != c.deny {
+				t.Fatalf("deny = %v, want %v: %+v", got, c.deny, o)
+			}
+			if !c.deny && (o.HookSpecificOutput.PermissionDecision == "ask") != c.ask {
+				t.Fatalf("ask = %v, want %v: %+v", o.HookSpecificOutput.PermissionDecision == "ask", c.ask, o)
+			}
+		})
+	}
+}

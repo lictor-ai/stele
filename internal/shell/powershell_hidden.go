@@ -114,6 +114,24 @@ var psImplicit = map[string]bool{
 // statement reads one statement: what its words do that no command in it
 // names, then the statement.
 func (p *psReader) statement(st psStmt) {
+	if !st.inh {
+		p.enterJob(st.job)
+	} else if st.job != nil {
+		// A job's block written in a word or a string, "$(Start-Job { … })": it
+		// is read in the block the word is in, and ends with the statement.
+		base := p.cur
+		root := st.job
+		for !root.sub {
+			root = root.parent
+		}
+		root.parent = base
+		p.enterJob(st.job)
+		defer func() {
+			for p.cur != base {
+				p.leaveJob()
+			}
+		}()
+	}
 	if st.later {
 		p.later++
 		defer func() { p.later-- }()
@@ -153,6 +171,7 @@ func (p *psReader) lose() {
 	p.dirOK = false
 	p.dirLost = true
 	p.netOK = false // it may set the .NET folder too (#234)
+	p.netTouched = true
 	if p.netDeferred {
 		p.res.over = true
 	}
@@ -559,13 +578,38 @@ func (p *psReader) getItems(args []psTok) {
 // where it is; anything else, a block in a variable, a file or a session, runs
 // code stele cannot see.
 func (p *psReader) invokeCommand(args []psTok) {
+	// A command that runs on another machine, or as a job, runs code that cannot
+	// move this session's folder or set its variables (D107).
+	// A word that is no parameter's may be the script block ($sb) as well as a
+	// computer name: only a parameter says it is remote.
+	for _, a := range args {
+		if a.kind == psWordK && a.param {
+			if name, _, _, ok := psParam(a.text, psJobParams[jobInvoke]); ok && psRemote[name] {
+				// A block kept in a variable was read where it was written, which is
+				// not where it runs, as for Start-Job $sb (D107).
+				if p.deferred || p.netDeferred {
+					for _, w := range args {
+						if p.holdsBlock(w) {
+							p.res.over = true
+						}
+					}
+				}
+				return
+			}
+		}
+	}
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a.kind == psWordK && a.param {
-			name, _, has := strings.Cut(strings.ToLower(a.text[1:]), ":")
-			if !has && i+1 < len(args) && !args[i+1].param && name != "" &&
-				(strings.HasPrefix("argumentlist", name) || name == "args") {
-				i++ // its values are arguments, not code
+			name, _, has, ok := psParam(a.text, psJobParams[jobInvoke])
+			code := name == "scriptblock" || name == "filepath"
+			if ok && !has && !code && !psJobSwitches[name] && i+1 < len(args) && !args[i+1].param {
+				i++ // its value is an argument, not code
+				for args[i].comma && i+1 < len(args) {
+					i++
+				}
+			} else if !ok && !has && i+1 < len(args) && !args[i+1].param && (strings.EqualFold(a.text, "-args") || strings.HasPrefix("argumentlist", strings.ToLower(a.text[1:]))) {
+				i++
 				for args[i].comma && i+1 < len(args) {
 					i++
 				}

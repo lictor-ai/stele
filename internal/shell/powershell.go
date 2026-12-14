@@ -51,6 +51,9 @@ import (
 // by -OutVariable and its kin, a scope, a drive, an assignment in an
 // argument or a group, or the object Get-Variable gives, is unknown (#228).
 // A cmd /c script with %VAR% is unknown.
+// A script block a job runs (Start-Job, Start-ThreadJob, Invoke-Command -AsJob or
+// on another machine) is read in a state of its own: a relative path in it asks
+// unless the block sets its own folder (D107).
 // Expressions as paths ($x.Name too), splatting, $(...), other automatic variables such as
 // $PSHOME, unknown variables, paths bound from the pipeline, any other
 // Invoke-Expression, Start-Process and scripts are unknown or not seen.
@@ -170,6 +173,11 @@ type psStmt struct {
 	// top is set for the first statement of a command: a param(…) there is the
 	// command's own parameter block (D105).
 	top bool
+	// job is the script block of a job the statement is in, nil for none (D107).
+	// inh is set for a statement read out of a word or a string, $(…) or a
+	// method's argument: it is read in the block of the statement it is in.
+	job *psJob
+	inh bool
 }
 
 // psLexer splits a command into statements.
@@ -179,6 +187,21 @@ type psLexer struct {
 	depth int
 	nest  int    // how deep this reads inside $(...) and method arguments
 	kept  []int8 // for each block open: 0 runs here, 1 when called, 2 when something fires
+	// jobs is, for each block open, the job it is in, opens the job it opens, if
+	// it is a job's; cont is the job whose block was closed just before the
+	// statement being read, which may go on with more of its parameters (D107).
+	jobs, opens []*psJob
+	cont        *psJob
+	contOpen    bool
+	inherit     bool // it reads what a word holds: its statements are in the job the word is in
+}
+
+// job is the job the block being read is in.
+func (l *psLexer) job() *psJob {
+	if len(l.jobs) == 0 {
+		return nil
+	}
+	return l.jobs[len(l.jobs)-1]
 }
 
 // top is how the block being read runs: 0 here, 1 when it is called, 2 when an
@@ -221,12 +244,17 @@ func defers(toks []psTok) int8 {
 // group when inGroup.
 func (l *psLexer) statements(inGroup bool) []psStmt {
 	var out []psStmt
-	cur := psStmt{depth: l.depth, later: l.top() != 0, async: l.top() == 2}
+	cur := psStmt{depth: l.depth, later: l.top() != 0, async: l.top() == 2, job: l.job()}
 	end := func(piped bool) {
 		if len(cur.toks) > 0 {
+			cur.inh = l.inherit
 			out = append(out, cur)
+			if l.contOpen && cur.toks[0].kind == psWordK && cur.toks[0].param {
+				l.cont.tail = append(l.cont.tail, cur.toks...) // -ArgumentList x, after the block
+			}
 		}
-		cur = psStmt{depth: l.depth, piped: piped, later: l.top() != 0, async: l.top() == 2}
+		l.contOpen = false
+		cur = psStmt{depth: l.depth, piped: piped, later: l.top() != 0, async: l.top() == 2, job: l.job()}
 	}
 	for l.i < len(l.s) {
 		s, i := l.s, l.i
@@ -243,19 +271,28 @@ func (l *psLexer) statements(inGroup bool) []psStmt {
 			l.i++
 		case c == '{':
 			k := max(l.top(), defers(cur.toks))
+			job, opened := l.job(), l.jobBlock(cur.toks, l.job())
+			if opened != nil {
+				k, job = 0, opened // run in the job, in a state of its own (D107)
+			}
 			cur.blk = true
 			end(false)
 			l.depth++
 			l.kept = append(l.kept, k)
-			cur.depth, cur.later, cur.async = l.depth, k != 0, k == 2
+			l.jobs, l.opens = append(l.jobs, job), append(l.opens, opened)
+			cur.depth, cur.later, cur.async, cur.job = l.depth, k != 0, k == 2, job
 			l.i++
 		case c == '}':
 			end(false)
 			if l.depth > 0 {
 				l.depth--
 				l.kept = l.kept[:max(0, len(l.kept)-1)]
+				if n := len(l.jobs); n > 0 {
+					l.cont, l.jobs, l.opens = l.opens[n-1], l.jobs[:n-1], l.opens[:n-1]
+					l.contOpen = l.cont != nil
+				}
 			}
-			cur.depth, cur.later, cur.async = l.depth, l.top() != 0, l.top() == 2
+			cur.depth, cur.later, cur.async, cur.job = l.depth, l.top() != 0, l.top() == 2, l.job()
 			l.i++
 		case c == '|' && i+1 < len(s) && s[i+1] == '|', c == '&' && i+1 < len(s) && s[i+1] == '&':
 			end(false)
@@ -303,6 +340,7 @@ func (l *psLexer) statements(inGroup bool) []psStmt {
 			end(false)
 			l.depth++
 			l.kept = append(l.kept, l.top())
+			l.jobs, l.opens = append(l.jobs, l.job()), append(l.opens, nil)
 			cur.depth = l.depth
 			l.i += 2
 		case c == '@' && i+1 < len(s) && psQuoteClass(s, i+1) != 0 && hereOpens(s[i+1+psQuoteLen(s, i+1):]):
@@ -629,7 +667,7 @@ func psSubExpr(s string, i, nest int, t *psTok) int {
 		t.deep = true
 		return psSkipParen(s, i)
 	}
-	l := &psLexer{s: s[i+1:], nest: nest + 1}
+	l := &psLexer{s: s[i+1:], nest: nest + 1, inherit: true}
 	t.subs = append(t.subs, l.statements(true)...)
 	return i + 1 + l.i
 }
@@ -644,7 +682,7 @@ func psMemberSubs(members string, nest int, t *psTok) {
 		t.deep = true
 		return
 	}
-	l := &psLexer{s: members, nest: nest + 1}
+	l := &psLexer{s: members, nest: nest + 1, inherit: true}
 	t.subs = append(t.subs, l.statements(false)...)
 }
 
@@ -897,6 +935,13 @@ type psReader struct {
 	params              []psFrame
 	pendParam, dirParam bool
 	ptaint              map[string]bool // variables assigned a value taken from a parameter
+	// cur is the job whose script block is being read, nil for none, frames the
+	// states of the blocks it is written in, remote above 0 in a block that runs
+	// on another machine, netTouched set once the block set the .NET folder (D107).
+	cur        *psJob
+	frames     []jobFrame
+	remote     int
+	netTouched bool
 }
 
 // start is the state of a process older than the command (D104). Code stele
@@ -1783,7 +1828,7 @@ func (p *psReader) read(st psStmt) {
 					return
 				}
 			}
-			p.read(psStmt{toks: rhs, depth: st.depth, piped: st.piped})
+			p.read(psStmt{toks: rhs, depth: st.depth, piped: st.piped, blk: st.blk})
 			// A group on the right may have assigned it: $n = ($n = 'q') + 'r'.
 			p.forgetVar(name)
 			return
@@ -1796,6 +1841,7 @@ func (p *psReader) read(st psStmt) {
 		viaOp = true
 	}
 	head := words[0]
+	p.startJob(st, words)
 	p.callee(head, words, viaOp)
 	if head.kind == psGroupK && len(words) > 1 {
 		// & (Get-Command Set-Item) env:X v: a command stele cannot name.
@@ -2454,7 +2500,7 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 			return
 		}
 		p.depth++
-		l := &psLexer{s: v}
+		l := &psLexer{s: v, inherit: true}
 		for _, inner := range l.statements(false) {
 			if p.res.nested > maxNested {
 				p.res.unknown++ // past the budget: the rest is not read
@@ -2588,12 +2634,13 @@ func (p *psReader) nestedText(script string, bash bool) {
 		p.res.unknown++
 		return
 	}
+	dirOK := p.dirOK && p.remote == 0 // a folder on another machine is not one stele looks at
 	if p.later > 0 {
 		// A script a body starts runs when the body is called, in the folder it
 		// is called from: its relative targets are placed as the body's own are,
 		// and moving the folder after it asks. One a body that moves the folder
 		// made is placed in neither (D106).
-		if p.moves || !p.dirOK {
+		if p.moves || !dirOK {
 			p.unplaced()
 			p.res.over = true
 			return
@@ -2605,7 +2652,7 @@ func (p *psReader) nestedText(script string, bash bool) {
 			}
 		}()
 	}
-	if !p.dirOK && (bash || !p.dirLost) {
+	if !dirOK && (bash || !p.dirLost) {
 		// A script run where the folder is not known places no relative path.
 		// After code that may have moved it, that is not read in full (D102).
 		p.unplaced()
@@ -2640,7 +2687,7 @@ func (p *psReader) nestedText(script string, bash bool) {
 	}
 	// The environment variables set so far, and any the script sets, stay
 	// unknown on both sides.
-	q := &psReader{res: p.res, vars: map[string]string{}, set: p.set, dir: p.dir, dirOK: p.dirOK, net: p.dir, netOK: p.dirOK, depth: p.depth + 1,
+	q := &psReader{res: p.res, vars: map[string]string{}, set: p.set, dir: p.dir, dirOK: dirOK, net: p.dir, netOK: dirOK, depth: p.depth + 1,
 		blind: p.blind, dirLost: p.dirLost}
 	q.run(script)
 }
@@ -2826,6 +2873,7 @@ func (p *psReader) setNet(v string, known bool) {
 		p.moves = true
 		return
 	}
+	p.netTouched = true
 	if p.netDeferred {
 		p.res.over = true // a body wrote a path placed in the folder it was written in
 	}
@@ -2854,6 +2902,7 @@ func (p *psReader) netLost() {
 		p.moves = true
 		return
 	}
+	p.netTouched = true
 	p.netOK = false
 }
 
@@ -3373,6 +3422,10 @@ func psPath(v string) string { return filepath.FromSlash(strings.ReplaceAll(v, `
 // unknown, as is one with no directory to resolve against.
 func (p *psReader) abs(v string) (string, bool) {
 	v = psPath(v)
+	if p.remote > 0 && !filepath.IsAbs(v) {
+		p.res.over = true // on another machine: a relative path, or ~, is not a folder of this one's (D107)
+		return "", false
+	}
 	if !p.useNet && (v == "~" || strings.HasPrefix(v, "~"+string(filepath.Separator))) {
 		home := p.home()
 		if home == "" || !p.res.expand(len(home)) {
@@ -3422,6 +3475,9 @@ func psRooted(v string) bool {
 // ran, the path may be one a rule covers: it is not read in full (D102).
 func (p *psReader) unplaced() {
 	p.res.unknown++
+	if p.cur != nil {
+		p.res.over = true // in a job's block: where it runs is not here (D107)
+	}
 	if p.blind || (p.useNet && p.netMissing) || (!p.useNet && p.dirMissing) {
 		p.res.over = true
 	}
@@ -3622,7 +3678,7 @@ func paramDefaults(g psTok) map[string]string {
 // the function or script block being read, or one of the command's own with no
 // default string: its value is not one stele knows. $args is a function's.
 func (p *psReader) isParam(name string) bool {
-	if (name == "args" && p.later > 0) || p.ptaint[name] || p.ptaint[unscoped(name)] {
+	if (name == "args" && (p.later > 0 || p.cur != nil)) || p.ptaint[name] || p.ptaint[unscoped(name)] {
 		return true
 	}
 	for _, f := range p.params {
