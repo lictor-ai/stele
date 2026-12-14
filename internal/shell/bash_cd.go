@@ -1,5 +1,7 @@
 package shell
 
+import "slices"
+
 // A cd to a folder that is not there fails and the folder stays (D109, #246).
 // The reader looks at the disk as it does for PowerShell (D106). What runs
 // after a failed cd depends on how it is joined to it: after && it does not,
@@ -35,7 +37,9 @@ type cdFlow struct {
 func (p *parser) missing() bool { return !p.dirOK && (p.dir == missingDir || len(p.alts) > 0) }
 
 // lost makes the folder not known, as after a failed cd.
-func (p *parser) lost() { p.dir, p.dirOK, p.alts, p.old = missingDir, false, nil, oldDir{} }
+func (p *parser) lost() {
+	p.dir, p.dirOK, p.alts, p.old, p.stk = missingDir, false, nil, oldDir{}, nil
+}
 
 // chain is called at && or || read after l frames are open: a command that
 // is not the first after the first || may not be run when the cd failed, so an
@@ -141,8 +145,57 @@ func (p *parser) back() (string, bool) {
 	o := p.old
 	l := len(p.frames)
 	if o.frames != l+1 || o.to != p.dir || !p.dirOK || p.missing() || len(p.alts) > 0 || p.flow.failed ||
-		l > 0 && p.frames[l-1].kind == kAndOr || p.setHere("OLDPWD") {
+		l > 0 && p.frames[l-1].kind == kAndOr || p.setHere("OLDPWD") || p.dyn[sourced] {
 		return "", false
 	}
 	return o.from, true
+}
+
+// stkEnt is a folder pushd pushed, with the frame depth it was read at (plus
+// one, so the zero value is none). The stack is followed within the command
+// (D113): a popd returns to the folder of the pushd it pairs with, in the
+// same frame or in the && or || list the pushd began; one whose pushd was in
+// another frame (a subshell, a branch, a function) or is not known is lost.
+type stkEnt struct {
+	dir    string
+	frames int
+}
+
+// pushed notes the folder a pushd left, once it went somewhere: from, when it
+// was known. An unknown stack, which a later popd reads as such, is none.
+func (p *parser) pushed(from string, ok bool) {
+	if ok && !p.flow.failed {
+		p.stk = append(slices.Clone(p.stk), stkEnt{from, len(p.frames) + 1})
+		return
+	}
+	p.stk = nil
+}
+
+// popd goes back to the folder the last pushd left, or loses the folder: a
+// pop of an empty or unknown stack, or one with an option or a +N or -N, which
+// bash reads from the stack's other end.
+func (p *parser) popd(args []word) {
+	n := len(p.stk)
+	if len(args) != 0 || n == 0 || len(p.alts) > 0 || p.flow.failed {
+		p.lost()
+		return
+	}
+	e, l := p.stk[n-1], len(p.frames)
+	ok := e.frames == l+1
+	if e.frames < l+1 {
+		ok = true
+		for _, f := range p.frames[e.frames-1 : l] {
+			ok = ok && f.kind == kAndOr
+		}
+	}
+	if !ok {
+		p.lost()
+		return
+	}
+	stk := p.stk[:n-1]
+	p.dir, p.dirOK, p.alts, p.old = e.dir, true, nil, oldDir{}
+	p.stk = stk
+	if p.cdFails(e.dir) {
+		p.flow = cdFlow{failed: true, at: len(p.frames)}
+	}
 }

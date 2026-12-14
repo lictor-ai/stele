@@ -32,6 +32,7 @@ type parser struct {
 	dir   string // the directory relative paths resolve against
 	dirOK bool   // false once a cd went somewhere unknown, or to a folder that is not there: a relative path then asks (D109, D113)
 	old   oldDir // what cd - goes back to (D113)
+	stk   []stkEnt // the folders pushd pushed, that popd goes back to (D113)
 	quiet bool   // a cd is resolving its folder: a relative one is no target
 	// flow is a cd to a folder that is not there, read and not yet followed
 	// to where the commands after it run (D109).
@@ -559,12 +560,12 @@ func (p *parser) list(term string) {
 					}
 					p.funcNext = false
 				}
-				dir, ok, alts, flow := p.dir, p.dirOK, p.alts, p.flow
+				dir, ok, alts, flow, stk := p.dir, p.dirOK, p.alts, p.flow, p.stk
 				p.flow = cdFlow{}
 				p.push(kSub)
 				p.list(")")
 				p.pop()
-				p.dir, p.dirOK, p.alts, p.flow = dir, ok, alts, flow // a subshell's cd stays in it
+				p.dir, p.dirOK, p.alts, p.flow, p.stk = dir, ok, alts, flow, stk // a subshell's cd stays in it
 			case "((":
 				p.funcNext = false
 				p.skipArith(false)
@@ -1383,12 +1384,12 @@ func (p *parser) hex(n int) int {
 // sub reads the commands of $(…), <(…) or >(…), after the opening paren.
 // They run in a subshell, so their cd does not change this directory.
 func (p *parser) sub() {
-	dir, ok, alts, flow := p.dir, p.dirOK, p.alts, p.flow
+	dir, ok, alts, flow, stk := p.dir, p.dirOK, p.alts, p.flow, p.stk
 	p.flow = cdFlow{}
 	p.push(kSub)
 	p.list(")")
 	p.pop()
-	p.dir, p.dirOK, p.alts, p.flow = dir, ok, alts, flow
+	p.dir, p.dirOK, p.alts, p.flow, p.stk = dir, ok, alts, flow, stk
 }
 
 // backtick reads `…`: its inside is a command of its own. bash leaves its
@@ -1459,7 +1460,12 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 		}
 	case "popd":
 		if !inPipe {
-			p.dirOK = false
+			p.popd(args)
+			p.moved()
+		}
+	case "dirs":
+		if !inPipe && len(args) > 0 {
+			p.lost() // dirs -c clears the stack, and the others rotate or print it
 		}
 	case "exit", "return":
 		// A failed cd ends here: what follows runs only if it succeeded (D109).
@@ -2179,6 +2185,12 @@ func assignOp(s string) bool {
 // cd of the same list, are the exceptions stele can name.
 func (p *parser) cd(pushd bool, args []word) {
 	args = operands(args, nil)
+	if len(args) == 0 && !pushd {
+		// A cd with no word is cd ~ (D113).
+		if h := p.home(); h != "" {
+			args = []word{{raw: h, text: h}}
+		}
+	}
 	if len(args) != 1 || pushd && rotates(args[0].text) {
 		p.lost()
 		return
@@ -2186,7 +2198,7 @@ func (p *parser) cd(pushd bool, args []word) {
 	w := args[0]
 	from, fromOK := p.dir, p.dirOK && !p.missing() && len(p.alts) == 0
 	var to string
-	var ok bool
+	var ok, repo bool
 	switch {
 	case w.dynamic:
 		// The one form of an unknown word that is a folder stele can name: the
@@ -2195,6 +2207,7 @@ func (p *parser) cd(pushd bool, args []word) {
 			p.lost()
 			return
 		}
+		repo = true
 	case w.text == "-" && !pushd:
 		// Back to where the last cd in this command came from, if it is known.
 		if to, ok = p.back(); !ok {
@@ -2220,6 +2233,9 @@ func (p *parser) cd(pushd bool, args []word) {
 		}
 		p.dir = ms[0]
 		p.setOld(from, fromOK, p.dir)
+		if pushd {
+			p.pushed(from, fromOK)
+		}
 		return
 	default:
 		p.quiet = true
@@ -2235,6 +2251,14 @@ func (p *parser) cd(pushd bool, args []word) {
 		if !p.flow.failed && p.cdFails(to) {
 			p.flow = cdFlow{failed: true, at: len(p.frames)}
 			p.old = oldDir{}
+		}
+		if pushd {
+			p.pushed(from, fromOK)
+		}
+		if repo && to != from && !p.flow.failed {
+			// git may fail (a repository it does not trust, a config stele does not
+			// read), and then cd "" stays: the commands are in either (D113).
+			p.setCands([]string{to, from})
 		}
 	} else {
 		if dropsDir(from, w.text) {
@@ -2735,6 +2759,9 @@ func (p *parser) resolve(w word) (string, bool) {
 // abs is w's absolute path as written, which may be a glob's pattern.
 func (p *parser) abs(w word) (string, bool) {
 	if w.dynamic {
+		if p.missing() && !p.quiet && (strings.HasPrefix(w.raw, "~+") || strings.HasPrefix(w.raw, "~-")) {
+			p.res.over = true // ~+ is $PWD, and ~- is $OLDPWD, in a folder not known (D113)
+		}
 		return "", false
 	}
 	dir := ""
@@ -2742,7 +2769,7 @@ func (p *parser) abs(w word) (string, bool) {
 		dir = p.dir
 	}
 	path, ok := abs(dir, w.text, p.res)
-	if !ok && !p.quiet && p.missing() {
+	if !ok && !p.quiet && p.missing() && relative(w.text) {
 		p.res.over = true // a relative path after a cd that failed (D109)
 	}
 	return path, ok

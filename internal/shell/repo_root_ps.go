@@ -36,7 +36,7 @@ func (p *psReader) repoTarget(t psTok) (string, bool) {
 		return "", false
 	}
 	if !p.dirOK || p.dirLost || p.dirMissing || p.dirSess || p.dirParam || p.remote > 0 || p.cur != nil || p.async > 0 ||
-		p.blind || p.alias || p.pathSet || p.fns["git"] || p.fns["git.exe"] || p.set[allEnv] {
+		p.blind || p.persist || p.alias || p.pathSet || p.fns["git"] || p.fns["git.exe"] || p.set[allEnv] {
 		return "", false
 	}
 	for _, n := range append([]string{"PATH"}, gitEnv...) {
@@ -45,7 +45,14 @@ func (p *psReader) repoTarget(t psTok) (string, bool) {
 			return "", false
 		}
 	}
-	root, ok := p.res.repoRoot(filepath.Clean(p.dir))
+	start := filepath.Clean(p.dir)
+	root, ok := p.res.repoRoot(start)
+	// git may fail, and then the location stays: the commands are in the root or
+	// in the folder they started in. PowerShell does not follow two folders at
+	// once, so it is placed only when they are the same (D113).
+	if ok && !(root == start || windows && strings.EqualFold(root, start)) {
+		return "", false
+	}
 	return root, ok
 }
 

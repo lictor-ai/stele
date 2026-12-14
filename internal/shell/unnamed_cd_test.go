@@ -73,7 +73,6 @@ func TestUnnamedCdAsks(t *testing.T) {
 		{"the folder of the script", `cd "$(dirname "$0")"; echo x > f`, `cd (Split-Path $PSCommandPath); Set-Content f y`, true, nil},
 		{"a new temporary folder", `cd "$(mktemp -d)"; echo x > f`, ``, true, nil},
 		{"cd -, first", `cd -; echo x > f`, `cd -; Set-Content f y`, true, nil},
-		{"cd with no argument", `cd; echo x > f`, ``, true, nil},
 		{"cd with two words", `cd a b; echo x > f`, ``, true, nil},
 		{"a variable that is not set", `cd "$NOT_SET_ANYWHERE"; echo x > f`, `cd $env:NOT_SET_ANYWHERE; Set-Content f y`, true, nil},
 		// Every way of writing a relative path.
@@ -139,6 +138,7 @@ func TestUnnamedCdResolved(t *testing.T) {
 		want           []string // relative to dir
 	}{
 		{"home", `cd ~; echo x > f`, `cd ~; Set-Content f y`, at("home/f")},
+		{"no word", `cd; echo x > f`, ``, at("home/f")},
 		{"under home", `cd ~/sub; echo x > f`, `cd ~/sub; Set-Content f y`, at("home/sub/f")},
 		{"$HOME", `cd $HOME; echo x > f`, `cd $HOME; Set-Content f y`, at("home/f")},
 		{"$HOME quoted", `cd "$HOME"; echo x > f`, `cd "$HOME"; Set-Content f y`, at("home/f")},
@@ -159,6 +159,7 @@ func TestUnnamedCdHomeSetHere(t *testing.T) {
 	home := filepath.Join(dir, "home")
 	withEnv(t, map[string]string{"HOME": home, "USERPROFILE": home, "TMPDIR": filepath.Join(dir, "docs")})
 	for _, c := range []ucase{
+		{"HOME set, no word", `HOME=$X; cd; echo x > f`, ``, true, nil},
 		{"HOME set, ~", `HOME=$X; cd ~; echo x > f`, `$env:USERPROFILE = $x; cd ~; Set-Content f y`, true, nil},
 		{"HOME exported, ~", `export HOME=$X; cd ~; echo x > f`, `$env:HOME = $x; cd ~; Set-Content f y`, true, nil},
 		{"HOME set, $HOME", `HOME=$X; cd $HOME; echo x > f`, `$env:USERPROFILE = $x; cd $env:USERPROFILE; Set-Content f y`, true, nil},
@@ -221,6 +222,98 @@ func TestBashCdDash(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			realFolders(t)
+			c.run(t, dir)
+		})
+	}
+}
+
+// After a cd to a folder stele cannot name, a path written through $PWD or
+// Get-Location asks, in a session and for a parameter too, with the cause that
+// it already had (D104, D105, D113).
+func TestUnnamedCdPWDPowerShell(t *testing.T) {
+	dir := realDir(t)
+	withEnv(t, map[string]string{"TEMP": filepath.Join(dir, "docs")})
+	for _, c := range []struct {
+		name, cmd string
+		codex     bool // asks in Codex's shell
+		session   bool // asks in a session
+	}{
+		{"$PWD", `cd $v; Set-Content $PWD\f y`, true, true},
+		{"$PWD in a string", `cd $v; Set-Content "$PWD/f" y`, true, true},
+		{"Join-Path", `cd $v; Set-Content (Join-Path (Get-Location) f) y`, true, true},
+		{"$env:TEMP, then $PWD", `cd $env:TEMP; Set-Content $PWD\f y`, false, true},
+		{"a parameter, $PWD", `param($d) cd $d; Set-Content $PWD\f y`, true, true},
+		{"New-Item -Path $PWD -Name", `cd $v; New-Item -Path $PWD -Name f`, true, true},
+		{"a parameter, New-Item -Path $PWD -Name", `param($d) cd $d; New-Item -Path $PWD -Name f`, true, true},
+		{"cmd /c", `cd $v; cmd /c "echo x > f"`, true, true},
+		{"after an absolute cd", `cd $v; cd {ROOT}/sub; Set-Content $PWD\f y`, false, false},
+	} {
+		cmd := strings.ReplaceAll(c.cmd, "{ROOT}", filepath.ToSlash(dir))
+		if r := ReadPowerShell(cmd, dir); r.Over != c.codex {
+			t.Errorf("Codex %s: over %v, want %v (targets %v)", c.name, r.Over, c.codex, rels(t, r, dir))
+		}
+		if r := ReadPowerShellIn(cmd, dir, false); r.Over != c.session {
+			t.Errorf("session %s: over %v, want %v (targets %v)", c.name, r.Over, c.session, rels(t, r, dir))
+		}
+	}
+}
+
+// pushd and popd are followed within the command: a popd returns to the folder
+// its pushd left, and one that cannot be paired loses the folder, which asks.
+func TestBashPopd(t *testing.T) {
+	dir := realDir(t)
+	for _, c := range []ucase{
+		{"a pair", `pushd {ROOT}/docs; popd; echo x > a`, ``, false, []string{"a"}},
+		{"a pair, in the folder", `pushd {ROOT}/docs; echo x > a; popd`, ``, false, []string{"docs/a"}},
+		{"two pairs", `pushd {ROOT}/docs; pushd {ROOT}/sub; popd; echo x > a`, ``, false, []string{"docs/a"}},
+		{"nested, both", `pushd {ROOT}/docs; pushd {ROOT}/sub; popd; popd; echo x > a`, ``, false, []string{"a"}},
+		{"relative", `cd sub; pushd ../docs; popd; echo x > a`, ``, false, []string{"sub/a"}},
+		{"after an unknown cd, back", `pushd {ROOT}/docs; cd $D; popd; echo x > a`, ``, true, nil},
+		{"in a list", `pushd sub && make && popd; echo x > a`, ``, false, []string{"a", "sub/a"}},
+		{"a subshell's popd", `pushd {ROOT}/docs; (popd); echo x > a`, ``, false, []string{"docs/a"}},
+		{"a subshell's pair", `(pushd {ROOT}/docs; popd; echo x > a); echo y > b`, ``, false, []string{"a", "b"}},
+		// Not known.
+		{"no pushd", `popd; echo x > a`, ``, true, nil},
+		{"too many", `pushd {ROOT}/docs; popd; popd; echo x > a`, ``, true, nil},
+		{"+N", `pushd {ROOT}/docs; popd +1; echo x > a`, ``, true, nil},
+		{"-n", `pushd {ROOT}/docs; popd -n; echo x > a`, ``, true, nil},
+		{"dirs -c", `pushd {ROOT}/docs; dirs -c; popd; echo x > a`, ``, true, nil},
+		{"a pushd in a branch", `if true; then pushd {ROOT}/docs; fi; popd; echo x > a`, ``, true, nil},
+		{"a pushd after &&", `true && pushd {ROOT}/docs; popd; echo x > a`, ``, true, nil},
+		{"a pushd to an unknown folder", `pushd $D; popd; echo x > a`, ``, true, nil},
+		{"a pushd in a subshell", `(pushd {ROOT}/docs); popd; echo x > a`, ``, true, nil},
+		{"a pushd that fails", `pushd {ROOT}/nonexist; popd; echo x > a`, ``, true, nil},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			realFolders(t)
+			c.run(t, dir)
+		})
+	}
+}
+
+// Smaller forms of the same rule (D113).
+func TestUnnamedCdSmall(t *testing.T) {
+	dir := realDir(t)
+	withEnv(t, map[string]string{"HOME": filepath.Join(dir, "home")})
+	for _, c := range []ucase{
+		// cd - after a script that may have set OLDPWD.
+		{"cd - after source", `cd {ROOT}/sub; cd {ROOT}/docs; . ./x.sh; cd -; echo x > f`, ``, true, nil},
+		{"cd - after source, eval of an unknown", `cd {ROOT}/sub; cd {ROOT}/docs; eval "$X"; cd -; echo x > f`, ``, true, nil},
+		// ~+ is $PWD and ~- is $OLDPWD.
+		{"~+", `cd $D; echo x > ~+/f`, ``, true, nil},
+		{"~-", `cd $D; echo x > ~-/f`, ``, true, nil},
+		// A path that starts with a slash does not depend on the folder.
+		{"a full path, after an unknown cd", `cd $D && go test ./... > {ROOT}/out.txt 2>&1`, ``, false, []string{"out.txt"}},
+		{"a full path with a unix root, after an unknown cd", `cd $D && go test ./... > /tmp/out.txt 2>&1`, ``, false, nil},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if c.want == nil && !c.over {
+				// The path is a place stele may not know on this system: it is not Over.
+				if r := Read(strings.ReplaceAll(c.bash, "{ROOT}", filepath.ToSlash(dir)), dir); r.Over {
+					t.Errorf("over, want none (unknown %d)", r.Unknown)
+				}
+				return
+			}
 			c.run(t, dir)
 		})
 	}

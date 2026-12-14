@@ -2244,7 +2244,7 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 						if p.tokParam(d) || p.tokParam(n) {
 							p.res.over = true
 						}
-						p.res.unknown++
+						p.unplaced()
 						continue
 					}
 					p.addTok(psTok{text: filepath.Join(psPath(dv), psPath(nv)), quoted: true}, k, true)
@@ -2747,6 +2747,12 @@ func (p *psReader) nestedText(script string, bash bool) {
 		}()
 	}
 	if !dirOK && (bash || !p.dirLost) {
+		if p.dirSess {
+			p.pend = true
+		}
+		if p.dirParam {
+			p.pendParam = true
+		}
 		// A script run where the folder is not known places no relative path.
 		// After code that may have moved it, that is not read in full (D102).
 		p.unplaced()
@@ -3569,6 +3575,12 @@ func psRooted(v string) bool {
 // ran, the path may be one a rule covers: it is not read in full (D102).
 func (p *psReader) unplaced() {
 	p.res.unknown++
+	if !p.useNet && !p.dirOK {
+		// A path that may be relative to a folder an earlier call set, or a
+		// parameter gives, as $PWD is, asks for that cause (D104, D105, D113).
+		p.pend = p.pend || p.dirSess
+		p.pendParam = p.pendParam || p.dirParam
+	}
 	if p.cur != nil {
 		p.res.over = true // in a job's block: where it runs is not here (D107)
 	}

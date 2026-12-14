@@ -1,6 +1,7 @@
 package shell
 
 import (
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -34,10 +35,76 @@ func hasGit(dir string) bool {
 		return false
 	}
 	if fi.IsDir() {
-		_, err := os.Stat(filepath.Join(dir, ".git", "HEAD"))
-		return err == nil
+		return validGitDir(filepath.Join(dir, ".git"))
 	}
-	return fi.Mode().IsRegular()
+	if !fi.Mode().IsRegular() || fi.Size() > maxGitFile {
+		return false
+	}
+	// A gitfile: gitdir: PATH, relative to the folder it is in. git reads the
+	// folder it names, and fails when that is not a repository.
+	b, err := os.ReadFile(filepath.Join(dir, ".git"))
+	if err != nil {
+		return false
+	}
+	rest, ok := strings.CutPrefix(strings.TrimRight(string(b), "\r\n"), "gitdir: ")
+	if !ok || rest == "" || strings.ContainsAny(rest, "\r\n\x00") {
+		return false
+	}
+	if !filepath.IsAbs(rest) {
+		rest = filepath.Join(dir, rest)
+	}
+	return validGitDir(filepath.Clean(rest))
+}
+
+// maxGitFile bounds a gitfile, and maxGitConfig a config file, that is read.
+const (
+	maxGitFile   = 4 << 10
+	maxGitConfig = 64 << 10
+)
+
+// bareConfig matches a config that makes the repository bare.
+var bareConfig = regexp.MustCompile(`(?im)^\s*bare\s*=\s*(true|yes|on|1)\b`)
+
+// validGitDir is git's is_git_directory: a HEAD, and the objects and refs of
+// the folder, or of the common one a linked worktree names. The config is read
+// too, up to a bound: one that sets a worktree, includes another file or makes
+// the repository bare is a repository git finds another way, or not at all
+// (D113), so the walk does not place the root.
+func validGitDir(gd string) bool {
+	if _, err := os.Stat(filepath.Join(gd, "HEAD")); err != nil {
+		return false
+	}
+	common := gd
+	if b, err := os.ReadFile(filepath.Join(gd, "commondir")); err == nil {
+		if len(b) > maxGitFile {
+			return false
+		}
+		c := strings.TrimRight(string(b), "\r\n")
+		if c == "" {
+			return false
+		}
+		if !filepath.IsAbs(c) {
+			c = filepath.Join(gd, c)
+		}
+		common = filepath.Clean(c)
+	}
+	for _, n := range []string{"objects", "refs"} {
+		if fi, err := os.Stat(filepath.Join(common, n)); err != nil || !fi.IsDir() {
+			return false
+		}
+	}
+	f, err := os.Open(filepath.Join(common, "config"))
+	if err != nil {
+		return os.IsNotExist(err)
+	}
+	defer f.Close()
+	buf := make([]byte, maxGitConfig+1)
+	n, _ := io.ReadFull(f, buf)
+	if n > maxGitConfig {
+		return false
+	}
+	s := strings.ToLower(string(buf[:n]))
+	return !strings.Contains(s, "worktree") && !strings.Contains(s, "include") && !bareConfig.MatchString(s)
 }
 
 func noLinks(dir string) bool {
@@ -96,11 +163,11 @@ func inGitDir(dir string) bool {
 }
 
 // gitEnv are the variables that change where git finds its repository.
-var gitEnv = []string{"GIT_DIR", "GIT_WORK_TREE", "GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM", "GIT_COMMON_DIR", "GIT_NAMESPACE"}
+var gitEnv = []string{"GIT_DIR", "GIT_WORK_TREE", "GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM", "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_CONFIG", "GIT_CONFIG_COUNT", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_NOSYSTEM"}
 
 // gitShadow matches a command text that defines something called git, or
 // names an alias: what runs is then not the program.
-var gitShadow = regexp.MustCompile(`(?i)\bgit\s*\(|\bfunction\s+git\b|\balias\b|\bexpand_aliases\b`)
+var gitShadow = regexp.MustCompile(`(?i)\bgit\s*\(|\bfunction\s+git\b|\balias\b|\bexpand_aliases\b|\b(hash|enable)\b[^;&|\n]*\bgit\b`)
 
 // topCmd and upCmd are the words, as written, of the two forms: quoted, so
 // that what git prints is one word, whatever it holds.
