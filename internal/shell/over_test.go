@@ -99,7 +99,7 @@ func TestReadNotOver(t *testing.T) {
 }
 
 // A cd to a directory too long to follow, whose value is known, is Over; one
-// to a variable stele cannot know is plain unknown (D101).
+// to a variable stele cannot know is Over too, since the folder is not known (D101, D113).
 func TestReadOverLongCd(t *testing.T) {
 	cwd := t.TempDir()
 	long := strings.Repeat("a/", maxPath)
@@ -109,7 +109,7 @@ func TestReadOverLongCd(t *testing.T) {
 	}{
 		{"long", "cd " + long + " || true; echo x > secret.go", "cd " + long + "; 'x' > secret.go", true},
 		{"pushd", "pushd " + long + "; echo x > secret.go", "Push-Location " + long + "; 'x' > secret.go", true},
-		{"unknown", "cd $RANDOM; echo x > secret.go", "cd $env:NOPE_X; 'x' > secret.go", false},
+		{"unknown", "cd $RANDOM; echo x > secret.go", "cd $env:NOPE_X; 'x' > secret.go", true},
 		{"short", "cd sub; echo x > secret.go", "cd sub; 'x' > secret.go", false},
 	} {
 		if got := Read(c.bash, cwd); got.Over != c.over {

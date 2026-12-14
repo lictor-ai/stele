@@ -30,7 +30,9 @@ type parser struct {
 	fold map[string]bool
 
 	dir   string // the directory relative paths resolve against
-	dirOK bool   // false once a cd went somewhere unknown
+	dirOK bool   // false once a cd went somewhere unknown, or to a folder that is not there: a relative path then asks (D109, D113)
+	old   oldDir // what cd - goes back to (D113)
+	stk   []stkEnt // the folders pushd pushed, that popd goes back to (D113)
 	quiet bool   // a cd is resolving its folder: a relative one is no target
 	// flow is a cd to a folder that is not there, read and not yet followed
 	// to where the commands after it run (D109).
@@ -412,6 +414,7 @@ func (p *parser) list(term string) {
 			}
 			if fnName {
 				fnName = false // function NAME
+				p.res.defines(t.w.text)
 				continue
 			}
 			if len(c.words) == 0 && t.w.plain() {
@@ -542,6 +545,7 @@ func (p *parser) list(term string) {
 					continue
 				case len(c.words) > 0:
 					// NAME(): a function definition.
+					p.res.defines(c.words[len(c.words)-1].text)
 					if q := p.next(); q.kind != tOp || q.op != ")" {
 						p.err = true
 						return
@@ -558,12 +562,12 @@ func (p *parser) list(term string) {
 					}
 					p.funcNext = false
 				}
-				dir, ok, alts, flow := p.dir, p.dirOK, p.alts, p.flow
+				dir, ok, alts, flow, stk := p.dir, p.dirOK, p.alts, p.flow, p.stk
 				p.flow = cdFlow{}
 				p.push(kSub)
 				p.list(")")
 				p.pop()
-				p.dir, p.dirOK, p.alts, p.flow = dir, ok, alts, flow // a subshell's cd stays in it
+				p.dir, p.dirOK, p.alts, p.flow, p.stk = dir, ok, alts, flow, stk // a subshell's cd stays in it
 			case "((":
 				p.funcNext = false
 				p.skipArith(false)
@@ -1044,7 +1048,28 @@ func (p *parser) readWord() word {
 	// ~ or ~/… is the home directory; ~user/… is not known. bash globs
 	// none of the home's characters.
 	if strings.HasPrefix(w.raw, "~") {
-		if home := p.home(); home != "" && (w.raw == "~" || w.raw[1] == '/') && p.res.expand(len(home)) {
+		if dirTilde(w.raw) {
+			// ~+ is $PWD, and ~- is $OLDPWD: where the command is, or where the last cd
+			// came from, when stele knows (D113).
+			v, ok := p.dirOK && !p.missing() && len(p.alts) == 0 && !p.setHere("PWD"), true
+			folder := p.dir
+			if w.raw[1] == '-' {
+				folder, v = p.back()
+			}
+			if v && ok && p.res.expand(len(folder)) {
+				var h strings.Builder
+				h.WriteString(folder)
+				rest := w.quoted
+				w.quoted = nil
+				w.quote(&h, 0, windows)
+				for _, i := range rest {
+					w.quoted = append(w.quoted, i+len(folder)-2)
+				}
+				w.text = folder + w.text[2:]
+			} else {
+				w.dynamic = true
+			}
+		} else if home := p.home(); home != "" && (w.raw == "~" || w.raw[1] == '/') && p.res.expand(len(home)) {
 			var h strings.Builder
 			h.WriteString(home)
 			rest := w.quoted
@@ -1382,12 +1407,12 @@ func (p *parser) hex(n int) int {
 // sub reads the commands of $(…), <(…) or >(…), after the opening paren.
 // They run in a subshell, so their cd does not change this directory.
 func (p *parser) sub() {
-	dir, ok, alts, flow := p.dir, p.dirOK, p.alts, p.flow
+	dir, ok, alts, flow, stk := p.dir, p.dirOK, p.alts, p.flow, p.stk
 	p.flow = cdFlow{}
 	p.push(kSub)
 	p.list(")")
 	p.pop()
-	p.dir, p.dirOK, p.alts, p.flow = dir, ok, alts, flow
+	p.dir, p.dirOK, p.alts, p.flow, p.stk = dir, ok, alts, flow, stk
 }
 
 // backtick reads `…`: its inside is a command of its own. bash leaves its
@@ -1450,6 +1475,9 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 		return
 	}
 	args := words[1:]
+	if p.res.fns[name(words[0])] {
+		p.stk, p.old = nil, oldDir{} // a function may pop, push or cd: the stack and OLDPWD are not known (D113)
+	}
 	switch name(words[0]) {
 	case "cd", "pushd":
 		if !inPipe {
@@ -1458,7 +1486,12 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 		}
 	case "popd":
 		if !inPipe {
-			p.dirOK = false
+			p.popd(args)
+			p.moved()
+		}
+	case "dirs":
+		if !inPipe && len(args) > 0 {
+			p.lost() // dirs -c clears the stack, and the others rotate or print it
 		}
 	case "exit", "return":
 		// A failed cd ends here: what follows runs only if it succeeded (D109).
@@ -2172,46 +2205,105 @@ func assignOp(s string) bool {
 // name bash would read as an option, a .. after the glob, or a shell whose
 // matching stele does not follow (see globOpts) leave the directory unknown:
 // bash's cd then fails or is given more than a folder, and the commands after
-// it run elsewhere (#225). So does a cd given more than one word.
+// it run elsewhere (#225). So does a cd given more than one word. A cd that
+// leaves the directory unknown makes a relative path after it ask (D113): the
+// root of the repository, "$(git rev-parse --show-toplevel)", and cd - after a
+// cd of the same list, are the exceptions stele can name.
 func (p *parser) cd(pushd bool, args []word) {
+	if pushd {
+		for _, a := range args {
+			if a.text == "--" {
+				break
+			}
+			if a.text == "-n" && !a.dynamic {
+				// pushd -n adds to the stack and does not change the folder.
+				p.stk = nil
+				return
+			}
+		}
+	}
 	args = operands(args, nil)
-	if len(args) != 1 || args[0].dynamic || args[0].text == "-" || pushd && rotates(args[0].text) {
-		p.dirOK = false
+	if len(args) == 0 && !pushd {
+		// A cd with no word is cd ~ (D113).
+		if h := p.home(); h != "" {
+			args = []word{{raw: h, text: h}}
+		}
+	}
+	if len(args) != 1 || pushd && rotates(args[0].text) {
+		p.lost()
 		return
 	}
 	w := args[0]
-	if w.glob {
-		if p.res.globOpts() || dotdotAfterGlob(w.text) {
-			p.dirOK = false
+	from, fromOK := p.dir, p.dirOK && !p.missing() && len(p.alts) == 0
+	var to string
+	var ok, repo bool
+	switch {
+	case w.dynamic:
+		// The one form of an unknown word that is a folder stele can name: the
+		// root of the repository the command is in (D113).
+		if to, ok = p.repoTarget(w); !ok {
+			p.lost()
 			return
 		}
-		ms, ok := p.glob(w)
-		if !ok || len(ms) != 1 || p.optionLike(w, ms[0], pushd) {
-			p.dirOK = false
+		repo = true
+	case w.text == "-" && !pushd:
+		// Back to where the last cd in this command came from, if it is known.
+		if to, ok = p.back(); !ok {
+			p.lost()
+			return
+		}
+	case w.text == "-":
+		p.lost()
+		return
+	case w.glob:
+		if p.res.globOpts() || dotdotAfterGlob(w.text) {
+			p.lost()
+			return
+		}
+		ms, gok := p.glob(w)
+		if !gok || len(ms) != 1 || p.optionLike(w, ms[0], pushd) {
+			p.lost()
 			return
 		}
 		if dir, known := p.res.isDir(ms[0]); !dir || !known {
-			p.dirOK = false
+			p.lost()
 			return
 		}
 		p.dir = ms[0]
+		p.setOld(from, fromOK, p.dir)
+		if pushd {
+			p.pushed(from, fromOK)
+		}
 		return
+	default:
+		p.quiet = true
+		to, ok = p.resolve(w)
+		p.quiet = false
 	}
-	p.quiet = true
-	to, ok := p.resolve(w)
-	p.quiet = false
 	if ok {
 		if p.missing() {
 			p.dirOK = true // a folder named in full: where it is, as it is
 		}
 		p.dir = to
+		p.setOld(from, fromOK, to)
 		if !p.flow.failed && p.cdFails(to) {
 			p.flow = cdFlow{failed: true, at: len(p.frames)}
+			p.old = oldDir{}
+		}
+		if pushd {
+			p.pushed(from, fromOK)
+		}
+		if repo && to != from && !p.flow.failed {
+			// git may fail (a repository it does not trust, a config stele does not
+			// read), and then cd "" stays: the commands are in either (D113).
+			p.setCands([]string{to, from})
 		}
 	} else {
-		p.dirOK = false
-		if dropsDir(p.dir, w.text) {
+		if dropsDir(from, w.text) {
+			p.dirOK = false
 			p.res.over = true // a directory too long to follow
+		} else {
+			p.lost()
 		}
 	}
 }
@@ -2705,6 +2797,9 @@ func (p *parser) resolve(w word) (string, bool) {
 // abs is w's absolute path as written, which may be a glob's pattern.
 func (p *parser) abs(w word) (string, bool) {
 	if w.dynamic {
+		if !p.quiet && stackTilde(w.raw) {
+			p.res.over = true // ~+, ~-, ~N: $PWD, $OLDPWD, the stack, not placed (D113)
+		}
 		return "", false
 	}
 	dir := ""
@@ -2712,7 +2807,7 @@ func (p *parser) abs(w word) (string, bool) {
 		dir = p.dir
 	}
 	path, ok := abs(dir, w.text, p.res)
-	if !ok && !p.quiet && p.missing() {
+	if !ok && !p.quiet && p.missing() && relative(w.text) {
 		p.res.over = true // a relative path after a cd that failed (D109)
 	}
 	return path, ok

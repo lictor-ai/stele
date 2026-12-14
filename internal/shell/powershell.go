@@ -2244,7 +2244,7 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 						if p.tokParam(d) || p.tokParam(n) {
 							p.res.over = true
 						}
-						p.res.unknown++
+						p.unplaced()
 						continue
 					}
 					p.addTok(psTok{text: filepath.Join(psPath(dv), psPath(nv)), quoted: true}, k, true)
@@ -2388,9 +2388,19 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 		}
 		v, ok := p.value(ps[0])
 		if !ok {
+			v, ok = p.repoTarget(ps[0]) // the root of the repository the command is in (D113)
+		}
+		if ok && (v == "-" || v == "+") {
+			ok = false // the location before, or after, in a history stele does not follow (D113)
+		}
+		if !ok {
+			sess, param := p.tokSess(ps[0]), p.tokParam(ps[0])
 			p.dirOK = false
-			p.dirSess = p.dirSess || p.tokSess(ps[0])
-			p.dirParam = p.tokParam(ps[0])
+			p.dirSess = p.dirSess || sess
+			p.dirParam = param
+			if !sess && !param {
+				p.dirMissing = true // a folder stele cannot name: a relative path after it asks (D113)
+			}
 			return
 		}
 		if _, drive, _, ok := psProvider(v); ok {
@@ -2425,6 +2435,8 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 			p.dirOK = false
 			if dropsDir(p.dir, v) {
 				p.res.over = true // a directory too long to follow
+			} else {
+				p.dirMissing = true // a folder stele cannot place: a relative path after it asks (D113)
 			}
 		}
 	case "popd":
@@ -2735,6 +2747,12 @@ func (p *psReader) nestedText(script string, bash bool) {
 		}()
 	}
 	if !dirOK && (bash || !p.dirLost) {
+		if p.dirSess {
+			p.pend = true
+		}
+		if p.dirParam {
+			p.pendParam = true
+		}
 		// A script run where the folder is not known places no relative path.
 		// After code that may have moved it, that is not read in full (D102).
 		p.unplaced()
@@ -3510,7 +3528,7 @@ func (p *psReader) abs(v string) (string, bool) {
 	}
 	if !p.useNet && (v == "~" || strings.HasPrefix(v, "~"+string(filepath.Separator))) {
 		home := p.home()
-		if home == "" || !p.res.expand(len(home)) {
+		if home == "" || p.homeSet() || !p.res.expand(len(home)) {
 			return "", false
 		}
 		return short(filepath.Join(home, v[1:]))
@@ -3557,6 +3575,12 @@ func psRooted(v string) bool {
 // ran, the path may be one a rule covers: it is not read in full (D102).
 func (p *psReader) unplaced() {
 	p.res.unknown++
+	if !p.useNet && !p.dirOK {
+		// A path that may be relative to a folder an earlier call set, or a
+		// parameter gives, as $PWD is, asks for that cause (D104, D105, D113).
+		p.pend = p.pend || p.dirSess
+		p.pendParam = p.pendParam || p.dirParam
+	}
 	if p.cur != nil {
 		p.res.over = true // in a job's block: where it runs is not here (D107)
 	}

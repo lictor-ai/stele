@@ -105,7 +105,7 @@ func Read(command, cwd string) Result {
 // IFS as set midway, it is read again with IFS set from the start, with
 // budgets of its own, so a command costs at most twice its reading (#224).
 func readCommand(command, cwd string, ifs bool) *results {
-	r := &results{seen: map[string]int{}, ifs: ifs}
+	r := &results{seen: map[string]int{}, ifs: ifs, src: command}
 	r.bashEnv()
 	r.readIFS(command)
 	from := r.ifs
@@ -180,6 +180,12 @@ type results struct {
 	// globOpt is set when the command names shopt or GLOBIGNORE, or the
 	// environment sets one: they change what a glob matches.
 	globOpt bool
+	// src is the text of the command being read, for what a text scan can tell:
+	// a function or alias called git (D113). Empty for a script a PowerShell
+	// command runs.
+	src string
+	// fns are the functions the command defines (D113).
+	fns map[string]bool
 }
 
 // fold notes an environment variable a PowerShell command set, once.
@@ -435,19 +441,18 @@ var maxDirLooks = 256
 
 // isDir reports whether path is a directory, for a cp, mv or Copy-Item into
 // it. known is false past maxDirLooks.
-func (r *results) isDir(path string) (dir, known bool) { return r.look(path, isDir) }
+func (r *results) isDir(path string) (dir, known bool) { return r.look(path, path, isDir) }
 
 // folderExists is how a change of folder looks at the disk; tests replace it.
 var folderExists = isDir
 
 // exists is isDir for a folder a command changes into (D106): the same looks,
 // the same budget.
-func (r *results) exists(path string) (dir, known bool) { return r.look(path, folderExists) }
+func (r *results) exists(path string) (dir, known bool) { return r.look(path, path, folderExists) }
 
-func (r *results) look(path string, is func(string) bool) (dir, known bool) {
-	key := path
+func (r *results) look(key, path string, is func(string) bool) (dir, known bool) {
 	if windows {
-		key = strings.ToLower(path) // the file system ignores case
+		key = strings.ToLower(key) // the file system ignores case
 	}
 	if d, ok := r.dirs[key]; ok {
 		return d, true

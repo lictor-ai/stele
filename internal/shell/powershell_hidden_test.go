@@ -829,6 +829,7 @@ func TestPowerShellFolderAfterOpaqueCode(t *testing.T) {
 		{"a function that sets a variable, a known one", `$f='a.go'; function g { $f = 'b' }; g; Set-Content $f x`, false, true},
 		// Code that was lost to, then the folder.
 		{"Pop-Location after a script", `. ./env.ps1; Push-Location ` + cwd + `; Pop-Location; Set-Content a.go x`, false, true},
+		{"a cd to a variable, then a relative path", `cd $u; Set-Content a.go x`, false, true}, // D113
 		{"a nested bash after a script", `. ./env.ps1; bash -c 'echo x > a.go'`, false, true},
 		{"a nested cmd after a script", `. ./env.ps1; cmd /c "echo x > a.go"`, false, true},
 		{"a nested powershell after a script", `. ./env.ps1; powershell -c "Set-Content a.go x"`, false, true},
@@ -856,7 +857,6 @@ func TestPowerShellFolderAfterOpaqueCode(t *testing.T) {
 		{"PATH, an unknown name, nothing written", `$env:PATH += ';x'; build`, 0},
 		{"a script, then a read", `./build.ps1; Get-Content a.go`, 0},
 		{"Import-Module, then an absolute path", `Import-Module m; Remove-Item ` + abs, 1},
-		{"a cd to a variable, then a relative path", `cd $u; Set-Content a.go x`, 0},
 	} {
 		res := ReadPowerShell(c.cmd, cwd)
 		if res.Over || len(res.Targets) != c.targets {
