@@ -207,6 +207,7 @@ func (r *results) defines(name string) {
 	}
 	if !r.fns[name] {
 		r.undo = append(r.undo, undo{kind: uFn, name: name})
+		r.gen++
 	}
 	r.fns[name] = true
 }

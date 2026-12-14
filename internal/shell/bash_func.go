@@ -142,6 +142,7 @@ func (r *results) setFn(name string, fd *fnDef) {
 		r.bodies = map[string]*fnDef{}
 	}
 	r.undo = append(r.undo, undo{kind: uBody, name: name, fn: r.bodies[name]})
+	r.gen++
 	r.bodies[name] = fd
 	r.defs = append(r.defs, fd)
 }
@@ -335,6 +336,7 @@ func (p *parser) callFn(fd *fnDef, inPipe bool, call []word) {
 			p.lost()
 		}
 		end := len(r.undo)
+		r.quiet++ // the changes were noted as they were made
 		for _, u := range r.undo[min(undoAt, end):end] {
 			switch u.kind {
 			case uVar, uDyn:
@@ -345,6 +347,7 @@ func (p *parser) callFn(fd *fnDef, inPipe bool, call []word) {
 				p.forgetAll()
 			}
 		}
+		r.quiet--
 	}
 }
 
@@ -370,6 +373,8 @@ func (p *parser) noteLocal(n string) {
 
 // putLocals puts back the variables a body declared local.
 func (p *parser) putLocals(sc fnScope) {
+	p.res.quiet++ // the shell has the value it had before the call: nothing a loop reads changed
+	defer func() { p.res.quiet-- }()
 	for i := len(sc.locals) - 1; i >= 0; i-- {
 		v := sc.locals[i]
 		p.res.frames++
@@ -624,6 +629,7 @@ func (p *parser) shiftArgs(args []word, inPipe bool) {
 	if p.args == nil || len(p.fnScopes) == 0 || p.res.muted > 0 || inPipe {
 		return
 	}
+	p.res.gen++
 	n := 1
 	if len(args) > 0 {
 		v, err := strconv.Atoi(args[0].text)
@@ -649,6 +655,7 @@ func (p *parser) setArgs(args []word, inPipe bool) {
 	if p.args == nil || len(p.fnScopes) == 0 || p.res.muted > 0 || inPipe {
 		return
 	}
+	p.res.gen++
 	ops, found := []word(nil), false
 	for i := 0; i < len(args) && !found; i++ {
 		a := args[i]

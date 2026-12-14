@@ -136,6 +136,7 @@ type frame struct {
 	armOpen bool   // a case arm is being read
 	dflt    bool   // a case with a * arm
 	iter    bool   // a loop: a break, continue or return read after the folder changed
+	loop    bool   // a loop, with a record in results.loops (D116)
 	begin   dstate // where it began, as it was read: a redirection of the whole is placed there
 	cond    int
 	prev    int // the frame of this kind it hides, as in last
@@ -186,6 +187,7 @@ type heredoc struct {
 	// pre: a { … } group's own, whose body is read in the state from before
 	// the group, kept here (#198).
 	pre   bool
+	gen   int // results.gen when its command began (D116)
 	dir   string
 	dirOK bool
 	alts  []string
@@ -216,6 +218,9 @@ type word struct {
 	assign  string // NAME, when the word is NAME=value, NAME+=value or NAME[i]=value
 	value   string // the value, when assign is set and partial is not
 	partial bool   // NAME+= or NAME[i]=: NAME keeps part of what it held
+	// deps are the known variables, in a loop, whose value the word holds: read
+	// when the word is used as a path or a value (D116).
+	deps []string
 }
 
 // plain reports whether the word is written as its text: no quote, no
@@ -486,6 +491,7 @@ func (p *parser) list(term string) {
 					case p.forNext:
 						p.forNext = false
 						p.push(kBody)
+						p.openLoop()
 					default:
 						p.push(kGroup)
 						g := &p.frames[len(p.frames)-1]
@@ -929,7 +935,7 @@ func (p *parser) redirect(fd string) token {
 			}
 		}
 		p.heredocs = append(p.heredocs, heredoc{delim: delim, strip: t.op == "<<-", expand: !quoted,
-			pre: p.post.on, dir: p.dir, dirOK: p.dirOK, alts: p.alts, since: p.since})
+			pre: p.post.on, gen: p.res.gen, dir: p.dir, dirOK: p.dirOK, alts: p.alts, since: p.since})
 	}
 	return t
 }
@@ -943,16 +949,18 @@ func (p *parser) readHeredocs() {
 	p.heredocs = nil
 	dir, ok, alts, since := p.dir, p.dirOK, p.alts, p.since
 	defer func() { p.dir, p.dirOK, p.alts, p.since = dir, ok, alts, since }()
+	gen := p.res.gen
 	for _, h := range pending {
 		// A heredoc of a group's own is read in the state from before the
-		// group; one of a command in it, after it (#198).
-		switch {
-		case h.pre:
-			p.dir, p.dirOK, p.alts, p.since = h.dir, h.dirOK, h.alts, h.since
-		case p.post.on:
-			p.dir, p.dirOK, p.alts, p.since = p.post.dir, p.post.dirOK, p.post.alts, p.post.since
-		default:
-			p.dir, p.dirOK, p.alts, p.since = dir, ok, alts, since
+		// group (#198). One of a command is read in the folder where the command
+		// began, not where the line ends: bash expands it when the command runs
+		// (D116, #204). The variables are those of the end of the line, so when
+		// one changed since, its targets are not known and it asks.
+		p.dir, p.dirOK, p.alts, p.since = h.dir, h.dirOK, h.alts, h.since
+		var snap dropSnap
+		drop := !h.pre && h.expand && h.gen != gen
+		if drop {
+			snap = p.dropStart()
 		}
 		for p.i < len(p.src) && !p.err {
 			end := bodyLineEnd(p.src, p.i, h.expand)
@@ -975,6 +983,9 @@ func (p *parser) readHeredocs() {
 				end = bodyLineEnd(p.src, max(p.i, end), true)
 			}
 			p.i = min(end+1, len(p.src))
+		}
+		if drop {
+			p.dropEnd(snap)
 		}
 	}
 }
@@ -1398,6 +1409,7 @@ func (p *parser) expand(b *strings.Builder, w *word, name string, quoted bool) {
 		w.dynamic = true
 		return
 	}
+	p.dep(w, name)
 	w.expanded(b, v, quoted, stand, p.res.ifs)
 }
 
@@ -1753,6 +1765,7 @@ func shellScript(args []word) (i int, found bool) {
 // it cannot read whole counts as unknown. Its depth adds to this one's, so
 // shells in shells stop at maxDepth.
 func (p *parser) nestedShell(s word) {
+	p.useDeps(s)
 	if s.dynamic || s.glob {
 		p.res.unknown++
 		return
@@ -1810,6 +1823,9 @@ func readBash(res *results, script, dir string, dirOK bool, depth int, dyn, fold
 // and assignments carry on, unless eval is in a pipeline. An argument stele
 // cannot know is unknown, as is a string it cannot read whole.
 func (p *parser) eval(args []word, inPipe bool) {
+	for _, a := range args {
+		p.useDeps(a)
+	}
 	if p.res.nested > maxNested {
 		p.res.unknown++ // past the budget of nested scripts: not read
 		p.res.over = true
@@ -1969,6 +1985,7 @@ func name(w word) string {
 // assign records NAME=value for the expansions after it. In a pipeline or
 // the background it is made in a subshell: unknown here.
 func (p *parser) assign(w word) {
+	p.useDeps(w)
 	if w.assign == "IFS" {
 		p.res.ifs = true
 	}
@@ -2006,6 +2023,9 @@ func (p *parser) push(k int) {
 	}
 	p.frames = append(p.frames, f)
 	p.last[k] = l + 1
+	if k == kLoop {
+		p.openLoop()
+	}
 }
 
 // pop closes the innermost frame: what it assigned is unknown from here on.
@@ -2018,10 +2038,15 @@ func (p *parser) pop() {
 	if f.hasOuter {
 		p.mk = f.outer
 	}
+	if f.loop {
+		p.closeLoop()
+	}
 	p.res.frames += len(f.names)
+	p.res.quiet++ // the changes were noted as they were made
 	for _, n := range f.names {
 		p.forget(n)
 	}
+	p.res.quiet--
 	if f.cd && f.kind == kAndOr {
 		p.maybeMoved(&f)
 		p.moved()
@@ -2060,9 +2085,11 @@ func (p *parser) subshell(g *frame) {
 	}
 	start := min(g.start, len(p.log))
 	p.res.frames += len(p.log) - start
+	p.res.quiet++
 	for _, n := range p.log[start:] {
 		p.forget(n)
 	}
+	p.res.quiet--
 	p.log = p.log[:start]
 	p.dir, p.dirOK, p.alts = g.dir, g.dirOK, g.alts
 }
@@ -2106,10 +2133,12 @@ func (p *parser) branch(at, base int, last bool) {
 		p.pop()
 	}
 	f := &p.frames[at-1]
+	p.res.quiet++
 	for _, n := range f.names {
 		p.res.frames++
 		p.forget(n)
 	}
+	p.res.quiet--
 	f.names = f.names[:0]
 	p.endBranch(f, last)
 }
@@ -2666,6 +2695,9 @@ loop:
 // source's name in it when it is a directory or given with -t. mv also
 // removes its sources.
 func (p *parser) copyTo(cmd string, args []word) {
+	for _, a := range args {
+		p.useDeps(a)
+	}
 	var dirWord *word
 	var ops []word
 	optForm := false // dirWord came as --target-directory=…
@@ -2920,6 +2952,7 @@ func isDir(path string) bool {
 // add adds w as a target, unless it is a device or a process substitution;
 // unresolved, it is counted as unknown.
 func (p *parser) add(w word, k Kind) {
+	p.useDeps(w)
 	if w.procsub || device(w.text) {
 		return
 	}
@@ -2958,6 +2991,7 @@ func (p *parser) resolve(w word) (string, bool) {
 
 // abs is w's absolute path as written, which may be a glob's pattern.
 func (p *parser) abs(w word) (string, bool) {
+	p.useDeps(w)
 	if w.dynamic {
 		if !p.quiet && stackTilde(w.raw) {
 			p.res.over = true // ~+, ~-, ~N: $PWD, $OLDPWD, the stack, not placed (D113)

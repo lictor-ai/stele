@@ -69,6 +69,9 @@ type undo struct {
 // rollback undoes the changes made since the log was n long.
 func (r *results) rollback(n int) {
 	n = min(n, len(r.undo))
+	if n < len(r.undo) {
+		r.gen++ // variables or functions are not as they were
+	}
 	for i := len(r.undo) - 1; i >= n; i-- {
 		u := r.undo[i]
 		switch u.kind {
@@ -112,6 +115,9 @@ func (p *parser) setVar(name, value string) {
 	old, had := p.vars[name]
 	p.res.undo = append(p.res.undo, undo{kind: uVar, name: name, val: old, had: had, vars: p.vars})
 	p.vars[name] = value
+	if !had || old != value {
+		p.noteChange(name)
+	}
 }
 
 // delVar removes name from the known variables.
@@ -119,6 +125,7 @@ func (p *parser) delVar(name string) {
 	if old, had := p.vars[name]; had {
 		p.res.undo = append(p.res.undo, undo{kind: uVar, name: name, val: old, had: true, vars: p.vars})
 		delete(p.vars, name)
+		p.noteChange(name)
 	}
 }
 
@@ -134,6 +141,11 @@ func (p *parser) setDyn(name string, on bool) {
 	} else {
 		delete(p.dyn, name)
 	}
+	if name == allVars || name == sourced {
+		p.noteChangeAll()
+	} else {
+		p.noteChange(name)
+	}
 }
 
 // clearVars removes every known variable, but keep when it is a name.
@@ -141,6 +153,7 @@ func (p *parser) clearVars(keep string) {
 	if len(p.vars) == 0 {
 		return
 	}
+	p.noteChangeAll()
 	home, ok := p.vars[keep]
 	// Saving the variables costs one for each, and so does putting them back at
 	// a &, which may then be followed by another clear: the work of all of them is
