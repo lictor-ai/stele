@@ -18,6 +18,7 @@ type wcase struct {
 	want    []string
 	over    bool
 	loose   bool // the targets are not compared: only Over
+	env     map[string]string
 }
 
 func (c wcase) run(t *testing.T) {
@@ -28,7 +29,12 @@ func (c wcase) run(t *testing.T) {
 	}
 	dir := t.TempDir()
 	home := filepath.Join(dir, "home")
-	env(t, map[string]string{"HOME": home})
+	temp := filepath.Join(dir, "tmp")
+	vars := map[string]string{"HOME": home, "TEMP": temp}
+	for k, v := range c.env {
+		vars[k] = v
+	}
+	env(t, vars)
 	for _, f := range c.files {
 		path := filepath.Join(dir, filepath.FromSlash(f))
 		if strings.HasSuffix(f, "/") {
@@ -45,7 +51,7 @@ func (c wcase) run(t *testing.T) {
 		}
 	}
 	sub := func(s string) string {
-		return strings.NewReplacer("{D}", filepath.ToSlash(dir), "{H}", filepath.ToSlash(home)).Replace(s)
+		return strings.NewReplacer("{D}", filepath.ToSlash(dir), "{H}", filepath.ToSlash(home), "{T}", filepath.ToSlash(temp)).Replace(s)
 	}
 	r := Read(sub(c.command), dir)
 	var got []string
@@ -221,6 +227,7 @@ func TestBraceWork(t *testing.T) {
 		{"opens and commas", "touch " + strings.Repeat("{,", 100000), false, 1 << 21},
 		{"opens, commas and dots", "touch " + strings.Repeat("{,..", 50000) + "}", true, 1 << 21},
 		{"many small lists", "touch " + strings.Repeat("{a,b}x ", 2000), false, 1 << 21},
+		{"many sequences of the largest size", "touch " + strings.Repeat("{1..1023} ", 26000), true, 1 << 21},
 		{"a list within the budget", "touch {1..1000}", true, 1 << 21}, // 1,000 targets: past maxTargets
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -431,7 +438,14 @@ func TestUnmatchedGlob(t *testing.T) {
 		{os: "windows", command: "echo y >> *.go", over: true},
 		{os: "windows", command: "echo y > d/*.go", over: true},
 		{os: "windows", command: "touch *.go", over: true},
-		{os: "windows", command: "rm *.go", over: true},
+		// Nothing matched is nothing removed or edited in place: no ask.
+		{os: "windows", command: "rm *.go"},
+		{os: "windows", command: "rm -rf dist/*"},
+		{os: "windows", command: "sed -i s/a/b/ *.go"},
+		{os: "windows", command: "perl -pi -e s/a/b/ *.go"},
+		{os: "windows", command: "cp a *.go", over: true},
+		{os: "windows", command: "mkdir *.d", over: true},
+		{os: "windows", command: "shopt -s nullglob; rm *.go", over: true},
 		{os: "windows", command: "echo y > a?.go", over: true},
 		{os: "windows", files: []string{"b.txt"}, command: "echo y > *.go", over: true},
 		// A glob that matches is its matches, whatever the system.
@@ -446,15 +460,24 @@ func TestUnmatchedGlob(t *testing.T) {
 		{os: "unix", files: []string{"a.go"}, command: `echo y > \*.go`, want: []string{"{D}/*.go"}},
 		// A shell that may match otherwise: nullglob and failglob write nothing, dotglob
 		// matches dotfiles, nocaseglob other cases, noglob nothing, GLOBIGNORE some.
-		{command: "shopt -s nullglob; echo y > *.go", over: true},
-		{command: "shopt -s failglob; echo y > *.go", over: true},
-		{command: "shopt -s nullglob\necho y > *.go", over: true},
-		{command: "shopt -s dotglob; echo y > *", over: true},
-		{command: "shopt -s nocaseglob; echo y > *.go", over: true},
-		{command: "set -f; echo y > *.go", over: true},
-		{command: "GLOBIGNORE='*.go'; echo y > *", over: true},
-		{command: "bash -O failglob -c 'echo y > *.go'", over: true},
-		{command: "shopt -s nullglob; touch *.go", over: true},
+		{os: "unix", command: "shopt -s nullglob; echo y > *.go", want: []string{"{D}/*.go"}, over: true},
+		{os: "windows", command: "shopt -s nullglob; echo y > *.go", over: true},
+		{os: "unix", command: "shopt -s failglob; echo y > *.go", want: []string{"{D}/*.go"}, over: true},
+		{os: "windows", command: "shopt -s failglob; echo y > *.go", over: true},
+		{os: "unix", command: "shopt -s nullglob\necho y > *.go", want: []string{"{D}/*.go"}, over: true},
+		{os: "windows", command: "shopt -s nullglob\necho y > *.go", over: true},
+		{os: "unix", command: "shopt -s dotglob; echo y > *", want: []string{"{D}/*"}, over: true},
+		{os: "windows", command: "shopt -s dotglob; echo y > *", over: true},
+		{os: "unix", command: "shopt -s nocaseglob; echo y > *.go", want: []string{"{D}/*.go"}, over: true},
+		{os: "windows", command: "shopt -s nocaseglob; echo y > *.go", over: true},
+		{os: "unix", command: "set -f; echo y > *.go", want: []string{"{D}/*.go"}, over: true},
+		{os: "windows", command: "set -f; echo y > *.go", over: true},
+		{os: "unix", command: "GLOBIGNORE='*.go'; echo y > *", want: []string{"{D}/*"}, over: true},
+		{os: "windows", command: "GLOBIGNORE='*.go'; echo y > *", over: true},
+		{os: "unix", command: "bash -O failglob -c 'echo y > *.go'", want: []string{"{D}/*.go"}, over: true},
+		{os: "windows", command: "bash -O failglob -c 'echo y > *.go'", over: true},
+		{os: "unix", command: "shopt -s nullglob; touch *.go", want: []string{"{D}/*.go"}, over: true},
+		{os: "windows", command: "shopt -s nullglob; touch *.go", over: true},
 		{files: []string{"a.go"}, command: "shopt -s nullglob; echo y > *.go", want: []string{"{D}/a.go"}, over: true},
 		{files: []string{"a.go"}, command: "shopt -s dotglob; rm *", want: []string{"{D}/a.go"}, over: true},
 		{command: "shopt -s nullglob; echo y > a.go", want: []string{"{D}/a.go"}},
@@ -480,21 +503,28 @@ func TestMountPaths(t *testing.T) {
 		{os: "unix", command: "cp a /tmp/zz-no-such/b", want: []string{"/tmp/zz-no-such/b"}},
 		{os: "unix", command: "rm /tmp/x", want: []string{"/tmp/x"}},
 		{os: "unix", command: "cd $D && go test ./... > /tmp/out.txt 2>&1", want: []string{"/tmp/out.txt"}},
-		{os: "windows", command: "echo y > /tmp/x", over: true},
-		{os: "windows", command: "echo y >> /tmp/x", over: true},
+		{os: "windows", command: "echo y > /tmp/x", want: []string{"{T}/x"}},
+		{os: "windows", command: "echo y >> /tmp/x", want: []string{"{T}/x"}},
+		{os: "windows", command: "echo y > /bin/x", over: true},
+		{os: "windows", command: "echo y > /cygdrive/c/x", over: true},
+		{os: "windows", command: "echo y > /tmp/../x", over: true},
+		{os: "windows", command: "echo y > /tmpx/y", over: true},
+		{os: "windows", command: "echo y > /tmp/x", env: map[string]string{"TEMP": ""}, over: true},
+		{os: "windows", command: "echo y > /tmp/x", env: map[string]string{"TEMP": "rel"}, over: true},
+		{os: "windows", command: "cat /tmp/x > a", env: map[string]string{"TEMP": ""}, want: []string{"{D}/a"}},
 		{os: "windows", command: "echo y > /usr/local/x", over: true},
 		{os: "windows", command: "echo y > /etc/x", over: true},
 		{os: "windows", command: "echo y > //server/share/x", over: true},
-		{os: "windows", command: "touch /tmp/a", over: true},
-		{os: "windows", command: "mkdir -p /tmp/a/b", over: true},
-		{os: "windows", command: "rm /tmp/x", over: true},
-		{os: "windows", command: "tee /tmp/x", over: true},
-		{os: "windows", command: "cp a /tmp/zz-no-such/b", over: true},
-		{os: "windows", command: "mv a /tmp/b", want: []string{"{D}/a"}, over: true},
-		{os: "windows", command: "sed -i s/a/b/ /tmp/x", over: true},
-		{os: "windows", command: "cd $D && go test ./... > /tmp/out.txt 2>&1", over: true},
+		{os: "windows", command: "touch /tmp/a", want: []string{"{T}/a"}},
+		{os: "windows", command: "mkdir -p /tmp/a/b", want: []string{"{T}/a/b"}},
+		{os: "windows", command: "rm /tmp/x", want: []string{"{T}/x"}},
+		{os: "windows", command: "tee /tmp/x", want: []string{"{T}/x"}},
+		{os: "windows", command: "cp a /tmp/zz-no-such/b", want: []string{"{T}/zz-no-such/b"}},
+		{os: "windows", command: "mv a /tmp/b", want: []string{"{D}/a", "{T}/b"}},
+		{os: "windows", command: "sed -i s/a/b/ /tmp/x", want: []string{"{T}/x"}},
+		{os: "windows", command: "cd $D && go test ./... > /tmp/out.txt 2>&1", want: []string{"{T}/out.txt"}},
 
-		{os: "windows", command: "echo y > /tmp/x; echo z > a", want: []string{"{D}/a"}, over: true},
+		{os: "windows", command: "echo y > /tmp/x; echo z > a", want: []string{"{T}/x", "{D}/a"}},
 		{os: "windows", command: `echo y > \\server\share\x`, over: true},
 		{os: "windows", command: `echo y > C:x`, over: true},
 		// A read of a path in a mount does not ask.
@@ -502,7 +532,20 @@ func TestMountPaths(t *testing.T) {
 		{command: "cp /tmp/x a", want: []string{"{D}/a"}},
 		{command: "ls /usr/bin; echo y > a", want: []string{"{D}/a"}},
 		{os: "unix", command: "cd /tmp; echo y > a", want: []string{"/tmp/a"}},
-		{os: "windows", command: "cd /tmp; echo y > a", over: true},
+		{os: "windows", command: "cd /tmp; echo y > a", want: []string{"{T}/a"}},
+		{os: "windows", command: "cd /tmp && echo y > x", want: []string{"{T}/x"}},
+		// A path that climbs out of a device is the path it names.
+		{os: "unix", command: "echo y > /dev/../c/x", want: []string{"/c/x"}},
+		{os: "unix", command: "echo y > /dev/null/../../tmp/x", want: []string{"/tmp/x"}},
+		{os: "unix", command: "echo y > /proc/self/fd/../../../tmp/x", want: []string{"/tmp/x"}},
+		{os: "unix", command: "rm -rf /dev/../c/x", want: []string{"/c/x"}},
+		{os: "windows", command: "echo y > /dev/../c/x", over: true},
+		{os: "windows", command: "echo y > /dev/null/../../tmp/x", want: []string{"{T}/x"}},
+		{os: "windows", command: "echo y > /proc/self/fd/../../../tmp/x", want: []string{"{T}/x"}},
+		{os: "windows", command: "rm -rf /dev/../c/x", over: true},
+		{command: "echo y > /dev//null"},
+		{command: "echo y > /dev/./null"},
+		{command: "echo y > /dev/null/../null"},
 		// Devices never ask.
 		{command: "echo y > /dev/null"},
 		{command: "echo y > /dev/stdout"},
@@ -521,4 +564,51 @@ func TestMountPaths(t *testing.T) {
 		{os: "windows", command: "echo y > a/b", want: []string{"{D}/a/b"}},
 		{os: "windows", command: "echo y > ./a", want: []string{"{D}/a"}},
 	})
+}
+
+// An unreadable expansion inside a brace group makes names stele cannot list:
+// it asks. One outside every group is as it was (D117, review of #276).
+func TestBraceDynamic(t *testing.T) {
+	runCases(t, []wcase{
+		{command: "touch {$X,y.go}", loose: true, over: true},
+		{command: "touch {a,$(cmd)}", loose: true, over: true},
+		{command: "touch {a,`cmd`}", loose: true, over: true},
+		{command: "touch x{a,${H:-q}}", loose: true, over: true},
+		{command: `touch {a,"$X"}`, loose: true, over: true},
+		{command: `touch {1..3}$X`, want: []string{}, loose: true},
+		{command: "touch $D/{a,b}"},
+		{command: `mkdir -p "$OUT"/{bin,lib}`},
+		// A literal group still lists its names.
+		{command: "touch {a,b}", want: []string{"{D}/a", "{D}/b"}},
+		// Brace expansion switched off: the braces are the name, which stele
+		// does not follow.
+		{command: "set +B; touch {a,b}", loose: true, over: true},
+		{command: "set +o braceexpand; touch {a,b}", loose: true, over: true},
+		{command: "bash +B -c 'touch {a,b}'", loose: true, over: true},
+		{command: "set +B\ntouch a", want: []string{"{D}/a"}},
+	})
+}
+
+// A drive colon in the middle of a word is not a path Git Bash reads as one.
+func TestDriveColonMidWord(t *testing.T) {
+	runCases(t, []wcase{
+		{os: "windows", command: "touch a=~/b", loose: true, over: true},
+		{os: "windows", command: "touch a=x:~/b", loose: true, over: true},
+		{os: "windows", command: "echo y > ~/b", want: []string{"{H}/b"}},
+	})
+}
+
+// device reads the path as it is cleaned: climbing out of /dev is no device.
+// PowerShell calls it too.
+func TestDevice(t *testing.T) {
+	for p, want := range map[string]bool{
+		"/dev/null": true, "/dev//null": true, "/dev/./null": true, "/dev/null/../null": true,
+		"/dev/fd/2": true, "/proc/self/fd/1": true, "/dev/tcp/h/80": true,
+		"/dev/../c/x": false, "/dev/null/../../tmp/x": false, "/proc/self/fd/../../../tmp/x": false,
+		"/dev": false, "/devx": false, "dev/null": false, "": false,
+	} {
+		if got := device(p); got != want {
+			t.Errorf("device(%q) = %v, want %v", p, got, want)
+		}
+	}
 }

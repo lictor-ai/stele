@@ -119,6 +119,8 @@ type brace struct {
 	dots []int8 // for the gap before each token (len(toks) is the end): 0 not looked at, 1 holds a .., 2 not, 3 cannot be told
 	work int    // bytes copied, a cost tests bound
 	scan int    // steps spent finding where a group closes, up to maxBraceScan
+	room int    // the words the command may still write
+	dynIn bool  // an expansion stele cannot read is inside a group that expands
 	bad  bool
 }
 
@@ -144,7 +146,11 @@ func (p *parser) expandBraces(w *word) {
 		return
 	}
 	r := p.res
-	b := &brace{w: w, toks: toks, dots: make([]int8, len(toks)+1)}
+	if r.braced > maxBraced {
+		p.braceOver(w) // the budget of the command is spent: nothing more is generated
+		return
+	}
+	b := &brace{w: w, toks: toks, dots: make([]int8, len(toks)+1), room: maxBraced - r.braced}
 	root := b.parse(0, len(toks), 0, 0, len(w.text), len(w.raw), 0)
 	r.braceWork += len(toks) + b.work + b.scan
 	if b.bad {
@@ -159,6 +165,13 @@ func (p *parser) expandBraces(w *word) {
 	}
 	if !expanded {
 		return // nothing to expand: bash leaves the word as it is
+	}
+	// set +B and set +o braceexpand turn it off: the word is as written, and stele
+	// does not follow which commands they reach. An expansion it cannot read inside
+	// a group is not one word: the words it stands for are not known.
+	if r.noBrace || b.dynIn {
+		p.braceOver(w)
+		return
 	}
 	// $x{a,b} is $xa and $xb: bash expands the braces before it reads the
 	// name. A { right after a name is not read.
@@ -190,7 +203,7 @@ func (p *parser) expandBraces(w *word) {
 		v := *w
 		v.text, v.raw, v.quoted, v.lit = f.text, f.raw, slices.Clone(f.quoted), f.lit
 		v.deps = slices.Clone(w.deps)
-		v.alts, v.braced, v.nameAt = nil, false, nil
+		v.alts, v.braced, v.nameAt, v.dyn = nil, false, nil, nil
 		v.glob = w.glob && strings.ContainsAny(f.text, "*?[")
 		p.tail(&v)
 		w.alts = append(w.alts, v)
@@ -413,7 +426,10 @@ func (b *brace) parse(lo, hi, tpos, rpos, tend, rend, depth int) []bnode {
 		if len(commas) == 0 && !hasComma(raw[t.raw+1:end.raw]) {
 			// Only a .. makes it a group: a sequence, or the text as it is. (A comma
 			// in a group inside it, or quoted, makes it one alternative instead.)
-			if seq, ok := sequence(b.w.text[t.at+1:end.at], raw[t.raw+1:end.raw]); ok {
+			if seq, ok := sequence(b.w.text[t.at+1:end.at], raw[t.raw+1:end.raw], min(maxBraceWords, b.room)); ok {
+				for _, s := range seq {
+					b.work += len(s)
+				}
 				n := bnode{seq: seq, n: len(seq)}
 				if len(seq) == 0 {
 					b.bad = true // past the budget
@@ -425,6 +441,11 @@ func (b *brace) parse(lo, hi, tpos, rpos, tend, rend, depth int) []bnode {
 			base = end.raw + 1
 			k = c + 1
 			continue
+		}
+		for _, d := range b.w.dyn {
+			if d[0] > t.raw && d[1] <= end.raw {
+				b.dynIn = true
+			}
 		}
 		flush(t.at, t.raw)
 		n := bnode{}
@@ -491,7 +512,7 @@ func (p *parser) gen(items []bnode) ([]bfrag, bool) {
 // raw as it was written: they must be the same, as {1..$n} is read before $n
 // is, so it is no sequence. ok is false for what bash leaves as written; a
 // sequence of more than maxBraceWords terms is returned empty, ok set.
-func sequence(text, raw string) (seq []string, ok bool) {
+func sequence(text, raw string, limit int) (seq []string, ok bool) {
 	if text != raw {
 		return nil, false
 	}
@@ -526,7 +547,7 @@ func sequence(text, raw string) (seq []string, ok bool) {
 		if len(rhs) > 1 && rhs[0] == '0' && width < len(rhs) || len(rhs) > 2 && rhs[0] == '-' && rhs[1] == '0' && width < len(rhs) {
 			width = len(rhs)
 		}
-		return span(uint64(a), uint64(z), a <= z, step, func(v uint64) string {
+		return span(uint64(a), uint64(z), a <= z, step, limit, func(v uint64) string {
 			s := strconv.FormatInt(int64(v), 10)
 			if width > len(s) {
 				neg := strings.HasPrefix(s, "-")
@@ -541,7 +562,7 @@ func sequence(text, raw string) (seq []string, ok bool) {
 			return s
 		}), true
 	case !aok && !zok && len(lhs) == 1 && len(rhs) == 1 && letter(lhs[0]) && letter(rhs[0]):
-		return span(uint64(lhs[0]), uint64(rhs[0]), lhs[0] <= rhs[0], step, func(v uint64) string { return string(rune(v)) }), true
+		return span(uint64(lhs[0]), uint64(rhs[0]), lhs[0] <= rhs[0], step, limit, func(v uint64) string { return string(rune(v)) }), true
 	}
 	return nil, false
 }
@@ -562,14 +583,14 @@ func parseInt(s string) (int64, bool) {
 
 // span is the terms from a to z, step apart, each written by format: none when
 // there are more than maxBraceWords.
-func span(a, z uint64, up bool, step uint64, format func(uint64) string) []string {
+func span(a, z uint64, up bool, step uint64, limit int, format func(uint64) string) []string {
 	var diff uint64
 	if up {
 		diff = z - a
 	} else {
 		diff = a - z
 	}
-	if diff/step >= maxBraceWords {
+	if diff/step >= uint64(limit) {
 		return []string{}
 	}
 	seq := []string{}

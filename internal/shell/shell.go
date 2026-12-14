@@ -21,6 +21,7 @@ package shell
 
 import (
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -227,6 +228,7 @@ type results struct {
 	// Brace expansion (D117): the words and bytes brace expansion wrote, in all, and
 	// the work it did, a cost tests bound.
 	braced, braceBytes, braceWork int
+	noBrace                       bool // the command may turn brace expansion off: set +B, set +o braceexpand (D117)
 }
 
 // fold notes an environment variable a PowerShell command set, once.
@@ -257,6 +259,9 @@ func (r *results) globOpts() bool { return r.globOpt || r.ifs }
 // sources first, which may set IFS. bash takes no IFS from the environment.
 // A name an expansion builds is noted where the parser assigns or forgets it.
 func (r *results) readIFS(script string) {
+	if s := joinLines(script); strings.Contains(s, "+B") || strings.Contains(s, "braceexpand") {
+		r.noBrace = true
+	}
 	if r.ifs && r.globOpt {
 		return
 	}
@@ -280,6 +285,9 @@ func (r *results) bashEnv() {
 	}
 	if r.env("BASH_ENV") != "" {
 		r.ifs = true
+	}
+	if v := r.env("SHELLOPTS"); v != "" && !strings.Contains(v, "braceexpand") {
+		r.noBrace = true
 	}
 }
 
@@ -386,6 +394,13 @@ func abs(dir, word string, r *results) (string, bool) {
 			return short(filepath.Clean(strings.ToUpper(word[1:2]) + `:\` + word[min(len(word), 3):]))
 		case len(word) >= 3 && letter(word[0]) && word[1] == ':' && (word[2] == '\\' || word[2] == '/'):
 			return short(filepath.Clean(word))
+		case word[0] == '/' && isTmp(path.Clean(word)):
+			// /tmp is Git for Windows' usertemp mount: the user's temp folder (D117).
+			t := r.env("TEMP")
+			if len(t) < 3 || !letter(t[0]) || t[1] != ':' || !filepath.IsAbs(t) {
+				return "", false
+			}
+			return short(filepath.Clean(t + path.Clean(word)[4:]))
 		case word[0] == '/' || word[0] == '\\', len(word) >= 2 && word[1] == ':':
 			return "", false
 		}
@@ -397,6 +412,9 @@ func abs(dir, word string, r *results) (string, bool) {
 	}
 	return join(dir, word, r)
 }
+
+// isTmp reports whether the clean slash path is /tmp or in it.
+func isTmp(p string) bool { return p == "/tmp" || strings.HasPrefix(p, "/tmp/") }
 
 // maxPath caps the bytes of a path stele resolves, the directory cd moves
 // to included: past it the path is unknown, never cut short. It is Linux's
@@ -607,8 +625,12 @@ func letter(c byte) bool { return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' }
 
 // device reports whether word names a device, not a file.
 func device(word string) bool {
-	if strings.HasPrefix(word, "/dev/") || strings.HasPrefix(word, "/proc/self/fd/") {
-		return true
+	// The path is cleaned first: /dev/../etc/x is not a device (D117).
+	if strings.HasPrefix(word, "/") {
+		c := path.Clean(word)
+		if strings.HasPrefix(c, "/dev/") || strings.HasPrefix(c, "/proc/self/fd/") {
+			return true
+		}
 	}
 	if !windows {
 		return false

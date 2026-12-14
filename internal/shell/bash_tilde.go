@@ -185,6 +185,15 @@ func (p *parser) valueTildes(w *word, end int) {
 			p.res.over = true
 			return
 		}
+		if windows && len(s) >= 2 && s[1] == ':' {
+			// A drive colon in the middle of a word is a character Git Bash writes
+			// under another name: a value after a : asks, a word that is a path does
+			// when it is used as one.
+			if l.at > end+1 {
+				p.res.over = true
+			}
+			w.driveMid = true
+		}
 		reps = append(reps, rep{l.at, n, s})
 	}
 	if len(reps) > 0 {

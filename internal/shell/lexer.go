@@ -228,6 +228,9 @@ type word struct {
 	lit    []lit
 	braced bool
 	alts   []word
+	driveMid bool // on Windows, a home or folder with a drive colon was put into the word after its first character (D117)
+	// dyn are the raw ranges of the expansions stele cannot read, while braces are read.
+	dyn    [][2]int
 	nameAt []int // where a { follows an unbraced variable name: text indexes
 	// tilde is set when the word starts with a ~ stele cannot place: ~user, ~N, or
 	// ~+ with the folder not known. Used as a path, it is Over.
@@ -1182,17 +1185,35 @@ func (p *parser) readWord() word {
 			w.quote(&b, n, false)
 			p.i += end + 2
 		case '"':
+			r0, was := p.i-start, w.dynamic
+			w.dynamic = false
 			p.i++
 			p.doubleQuoted(&b, &w, drop)
+			if w.dynamic {
+				w.dyn = append(w.dyn, [2]int{r0, p.i - start})
+			}
+			w.dynamic = w.dynamic || was
 		case '$':
 			unbraced := p.i+1 < len(p.src) && nameStart(p.src[p.i+1])
+			r0, was := p.i-start, w.dynamic
+			w.dynamic = false
 			p.dollar(&b, &w, false, drop)
+			if w.dynamic {
+				w.dyn = append(w.dyn, [2]int{r0, p.i - start})
+			}
+			w.dynamic = w.dynamic || was
 			if unbraced && p.i < len(p.src) && p.src[p.i] == '{' {
 				// $x{a,b} is $xa and $xb: noted for brace expansion (D117).
 				w.nameAt = append(w.nameAt, b.Len())
 			}
 		case '`':
+			r0, was := p.i-start, w.dynamic
+			w.dynamic = false
 			p.backtick(&w)
+			if w.dynamic {
+				w.dyn = append(w.dyn, [2]int{r0, p.i - start})
+			}
+			w.dynamic = w.dynamic || was
 		case '*', '?', '[':
 			w.glob = true
 			b.WriteByte(c)
@@ -2798,6 +2819,7 @@ func (p *parser) copyTo(cmd string, args []word) {
 				if p.res.globOpts() {
 					p.copyOps(cmd, base, nil) // nullglob: the word is gone
 				}
+				p.res.over = p.res.over || windows // Git Bash names the pattern another way
 				p.copyOps(cmd, append(base, asWritten(last)), nil)
 			case len(ms) == 1:
 				p.copyOps(cmd, append(base, word{text: ms[0]}), nil)
@@ -2823,6 +2845,7 @@ func (p *parser) copyTo(cmd string, args []word) {
 		}
 		switch len(ms) {
 		case 0:
+			p.res.over = p.res.over || windows
 			d = asWritten(d)
 			p.copyOps(cmd, ops, &d)
 		case 1:
@@ -3038,7 +3061,10 @@ func (p *parser) add(w word, k Kind) {
 		// A glob that matched nothing is written as it is, which Git Bash names
 		// another way (#207), and a path starting with / that is no drive is in a
 		// mount stele does not know, /tmp or /usr: where it is, is not known (D117).
-		if !w.dynamic && (w.glob || unplacedAbs(w.text)) {
+		// A removal or an in-place edit acts only on files that exist: a pattern
+		// that matched none is no write.
+		creates := k == Redirect || k == Tee || k == Create || k == Copy
+		if !w.dynamic && (w.glob && creates || unplacedAbs(w.text) || w.driveMid) {
 			p.res.over = true
 		}
 		return
