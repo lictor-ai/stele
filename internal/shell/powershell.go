@@ -3400,7 +3400,7 @@ func paramAt(words []psTok) int {
 				return i
 			}
 		}
-		if w.kind != psGroupK && !(w.kind == psWordK && strings.HasPrefix(w.text, "[")) {
+		if w.kind != psGroupK && !(w.kind == psWordK && !w.quoted && (strings.HasPrefix(w.text, "[") || strings.HasPrefix(w.text, "]"))) {
 			return -1
 		}
 	}

@@ -103,7 +103,17 @@ func TestPowerShellTopLevelParam(t *testing.T) {
 		{"an attribute, same line", `[CmdletBinding()]param($o) Set-Content $o x`, nil, true},
 		{"an attribute, its own line", "[CmdletBinding()]\nparam($o)\nSet-Content $o x", nil, true},
 		{"an attribute, its own line, a default", "[CmdletBinding()]\nparam($o = 'd.go')\nSet-Content $o x", []string{"d.go"}, false},
-		{"an attribute, a literal", `[CmdletBinding()]param($o) Set-Content secret.go x`, []string{"secret.go"}, false},
+		{"an attribute, a space, a literal", `[CmdletBinding()] param($o) Set-Content secret.go x`, []string{"secret.go"}, false},
+		{"an attribute, a space", `[CmdletBinding()] param($o) Set-Content $o x`, nil, true},
+		{"an alias attribute, a literal", `[Alias('x')] param() Set-Content secret.go x`, []string{"secret.go"}, false},
+		{"two attributes, a space", `[CmdletBinding()][OutputType([string])] param($o) Set-Content secret.go x`, []string{"secret.go"}, false},
+		{"an attribute, a space, a default", `[CmdletBinding()] param($o = 'd.go') Set-Content $o x`, []string{"d.go"}, false},
+		{"in a function, an attribute, a space", `function f { [CmdletBinding()] param($o) Set-Content secret.go x }; f`, []string{"secret.go"}, false},
+		{"in a function, an OutputType", `function f { [OutputType([string])] param($o) Set-Content $o x }; f a`, nil, true},
+		{"run in place, an attribute, a space", `& { [CmdletBinding()] param() Set-Content secret.go x }`, []string{"secret.go"}, false},
+		{"kept, an attribute, a space", `$sb = { [CmdletBinding()] param($o) Set-Content $o x }; & $sb a.go`, nil, true},
+		{"kept, an attribute, a space, a literal", `$sb = { [CmdletBinding()] param($o) Set-Content secret.go x }; & $sb a.go`, []string{"secret.go"}, false},
+		{"an attribute, a literal",`[CmdletBinding()]param($o) Set-Content secret.go x`, []string{"secret.go"}, false},
 		// Not the first statement: param is no command, and the variable keeps its value.
 		// stele does not follow the value across it: a target made of it asks.
 		{"not first, an earlier value", `$o = 'b.go'; param($o = 'd.go'); Set-Content $o x`, nil, true},
