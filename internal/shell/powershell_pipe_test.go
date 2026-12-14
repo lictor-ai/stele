@@ -51,6 +51,18 @@ func TestPowerShellCallBlockPiped(t *testing.T) {
 		{"a block in an earlier line", "& { cd sub; 1; cd .. }\nGet-Item . | Select -First 1\nSet-Content x y", stkAt("x")},
 		{"a block, then a pipe in a group", `& { cd sub; 1; cd .. } (Get-Item . | Select -First 1); Set-Content x y`, stkAt("x")},
 
+		// -End runs once, unless the pipeline is stopped before it (#262).
+		{"-Begin, -Process, -End, Select", `1..3 | % -Begin { cd sub } -Process { $_ } -End { cd .. } | Select-Object -First 1; Set-Content x y`, stkAsks},
+		{"-Process, -Begin, -End, Select", `1..3 | % -Process { $_ } -Begin { cd sub } -End { cd .. } | Select -First 1; Set-Content x y`, stkAsks},
+		{"ForEach-Object, -End, Select", `1..3 | ForEach-Object -Process { $_ } -End { cd sub } | Select-Object -First 1; Set-Content x y`, stkAsks},
+		{"-End abbreviated", `1..3 | % -Begin { cd sub } -Process { $_ } -E { cd .. } | Select -First 1; Set-Content x y`, stkAsks},
+		{"positional blocks, Select", `1..3 | % { cd sub } { $_ } { cd .. } | Select-Object -First 1; Set-Content x y`, stkAsks},
+		{"-Begin, -Process, -End, no pipe", `1..3 | % -Begin { cd sub } -Process { $_ } -End { cd .. }; Set-Content x y`, stkAt("x")},
+		{"-Begin, -Process, -End, Out-Null", `1..3 | % -Begin { cd sub } -Process { $_ } -End { cd .. } | Out-Null; Set-Content x y`, stkAt("x")},
+		{"-Begin, -Process, -End, Select, Out-Null", `1..3 | % -Begin { cd sub } -Process { $_ } -End { cd .. } | Select -First 1 | Out-Null; Set-Content x y`, stkAsks},
+		{"-End, a block in a later statement", `1..3 | % -Begin { cd sub } -Process { $_ } -End { cd .. }; Get-Item . | Select -First 1; Set-Content x y`, stkAt("x")},
+		{"-End and a pipe in a group", `1..3 | % -Begin { cd sub } -Process { $_ } -End { cd .. } -Foo (Get-Item . | Select -First 1); Set-Content x y`, stkAt("x")},
+
 		// A local Invoke-Command runs once, in place, as & does.
 		{"Invoke-Command, Select -First", `Invoke-Command { cd sub; 1; cd .. } | Select-Object -First 1; Set-Content x y`, stkAsks},
 		{"Invoke-Command -ScriptBlock", `Invoke-Command -ScriptBlock { cd sub; 1; cd .. } | Select-Object -First 1; Set-Content x y`, stkAsks},

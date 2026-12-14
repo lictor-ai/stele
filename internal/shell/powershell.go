@@ -206,9 +206,10 @@ type psLexer struct {
 	conds     []psCond
 	condOpen  []bool
 	closed    psClosed
-	// inElem is set when a block that may not run closed in the pipeline element being read, at the
-	// group depth elemGroups: a | that ends the element pipes it, whatever words follow the block (#262).
-	inElem     bool
+	// elem are the pipes of the blocks that may not run that closed in the pipeline element being
+	// read, at the group depth elemGroups: a | that ends the element pipes them all, whatever words
+	// follow the blocks (#262). A ;, a newline, && , || and the | itself end the element.
+	elem       []*psPipe
 	elemGroups int
 	groups    int  // groups open: a block that starts a statement in one is a method's argument, .ForEach({ … })
 	argBlocks bool // a method's arguments: a block in them runs for each element, .ForEach({ … })
@@ -272,9 +273,6 @@ func (l *psLexer) statements(inGroup bool) []psStmt {
 			}
 		}
 		l.contOpen = false
-		if l.groups <= l.elemGroups {
-			l.inElem = false
-		}
 		cur = psStmt{depth: l.depth, piped: piped, later: l.top() != 0, async: l.top() == 2, job: l.job(), conds: l.conds}
 	}
 	for l.i < len(l.s) {
@@ -288,6 +286,7 @@ func (l *psLexer) statements(inGroup bool) []psStmt {
 		case c == ')':
 			l.i++
 		case c == '\n' || c == '\r' || c == ';':
+			l.endElem()
 			end(false)
 			l.i++
 		case c == '{':
@@ -322,12 +321,17 @@ func (l *psLexer) statements(inGroup bool) []psStmt {
 			cur.depth, cur.later, cur.async, cur.job, cur.conds = l.depth, l.top() != 0, l.top() == 2, l.job(), l.conds
 			l.i++
 		case c == '|' && i+1 < len(s) && s[i+1] == '|', c == '&' && i+1 < len(s) && s[i+1] == '&':
+			l.endElem()
 			end(false)
 			l.i += 2
 		case c == '|':
-			if l.inElem && l.groups == l.elemGroups && l.closed.valid && l.closed.depth == l.depth && l.closed.cond.pipe != nil {
-				l.closed.cond.pipe.out = !neverStops(s[i+1:]) // } | Select-Object -First 1: it may stop the block
+			if l.groups == l.elemGroups {
+				out := !neverStops(s[i+1:]) // } | Select-Object -First 1: it may stop the block
+				for _, pp := range l.elem {
+					pp.out = out
+				}
 			}
+			l.endElem()
 			cur.out = true
 			end(true)
 			l.i++
