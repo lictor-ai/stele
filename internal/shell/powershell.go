@@ -206,6 +206,17 @@ type psLexer struct {
 	conds     []psCond
 	condOpen  []bool
 	closed    psClosed
+	// elem are the pipes of the blocks that may not run that closed in the pipeline element being
+	// read, at the group depth elemGroups: a | that ends the element pipes them all, whatever words
+	// follow the blocks (#262). A ;, a newline, && , || and the | itself end the element.
+	elem       []*psPipe
+	elemGroups int
+	elemDepth  int // the block depth the element is at: a ; in a block of it does not end it
+	// feElem is set while the element is a ForEach-Object, at group depth feGroups: a block that
+	// starts with no word before it is one of its positional blocks.
+	feElem     bool
+	feGroups   int
+	feDepth    int
 	groups    int  // groups open: a block that starts a statement in one is a method's argument, .ForEach({ … })
 	argBlocks bool // a method's arguments: a block in them runs for each element, .ForEach({ … })
 }
@@ -281,6 +292,7 @@ func (l *psLexer) statements(inGroup bool) []psStmt {
 		case c == ')':
 			l.i++
 		case c == '\n' || c == '\r' || c == ';':
+			l.endElem()
 			end(false)
 			l.i++
 		case c == '{':
@@ -290,7 +302,7 @@ func (l *psLexer) statements(inGroup bool) []psStmt {
 				k, job = 0, opened // run in the job, in a state of its own (D107)
 			}
 			cur.blk = true
-			cond, isCond := l.classify(cur.toks)
+			cond, isCond := l.classify(cur.toks, opened)
 			end(false)
 			l.depth++
 			l.condOpen = append(l.condOpen, isCond)
@@ -315,12 +327,17 @@ func (l *psLexer) statements(inGroup bool) []psStmt {
 			cur.depth, cur.later, cur.async, cur.job, cur.conds = l.depth, l.top() != 0, l.top() == 2, l.job(), l.conds
 			l.i++
 		case c == '|' && i+1 < len(s) && s[i+1] == '|', c == '&' && i+1 < len(s) && s[i+1] == '&':
+			l.endElem()
 			end(false)
 			l.i += 2
 		case c == '|':
-			if len(cur.toks) == 0 && l.closed.valid && l.closed.depth == l.depth && l.closed.cond.pipe != nil {
-				l.closed.cond.pipe.out = true // } | Select-Object -First 1: it may stop the block
+			if l.groups == l.elemGroups && l.depth <= l.elemDepth {
+				out := !neverStops(s[i+1:]) // } | Select-Object -First 1: it may stop the block
+				for _, pp := range l.elem {
+					pp.out = out
+				}
 			}
+			l.endElem()
 			cur.out = true
 			end(true)
 			l.i++
@@ -1087,6 +1104,9 @@ type psLoc struct {
 	dir, loc string
 	ok, lost bool
 	missing  bool // dirMissing (D106)
+	// sess and param are dirSess and dirParam (D104, D105, D112): a pop restores
+	// the location with the cause it was not known for.
+	sess, param bool
 	// unsure is set for a pushd that may have failed, or that follows one: a
 	// popd of it returns to a folder that is not known (D106).
 	unsure bool
@@ -2354,7 +2374,7 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 		name, nameOK := p.stackName(named["stackname"], given["stackname"])
 		pushed, pushOK := "", false
 		if kind == "pushd" {
-			pushed, pushOK = p.stk.push(name, nameOK, psLoc{p.dir, p.loc, p.dirOK, p.dirLost, p.dirMissing, false})
+			pushed, pushOK = p.stk.push(name, nameOK, psLoc{p.dir, p.loc, p.dirOK, p.dirLost, p.dirMissing, p.dirSess, p.dirParam, false})
 		} else if given["stackname"] {
 			// Set-Location -StackName s makes s the current stack and moves
 			// nowhere; with a path it fails, and nothing changes (D108).
@@ -2394,8 +2414,12 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 				return
 			}
 			p.dir, p.loc = d, ""
-			if (p.dirLost || p.dirMissing) && filepath.IsAbs(psPath(v)) {
-				p.dirOK, p.dirLost, p.dirMissing = true, false, false // it names the folder, as it is
+			if filepath.IsAbs(psPath(v)) {
+				// It names the folder, as it is: whatever made the location unknown is
+				// over (D112), a path stele cannot read (cd $v), a drive (cd env:), code
+				// it cannot read (D102), a folder that is not there (D106), a variable
+				// an earlier call set (D104) or a parameter (D105).
+				p.dirOK, p.dirLost, p.dirMissing, p.dirSess, p.dirParam = true, false, false, false, false
 			}
 		} else {
 			p.dirOK = false
@@ -2414,6 +2438,7 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 		switch res {
 		case popOK:
 			p.dir, p.loc, p.dirOK, p.dirLost, p.dirMissing = l.dir, l.loc, l.ok, l.lost, l.missing
+			p.dirSess, p.dirParam = l.sess, l.param
 			if l.unsure {
 				// It returns to the folder before it, or to the one before that.
 				p.stk.markUnsure()
