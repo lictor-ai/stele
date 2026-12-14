@@ -50,6 +50,7 @@ const (
 	uFn           // a function defined
 	uBody         // the text of a function's body set (D115)
 	uAny          // fnsAny set (D115)
+	uTrap         // the function trap runs at EXIT set; name is the one before it
 )
 
 // undo is one change to the variables or the functions, with what it replaced.
@@ -90,6 +91,9 @@ func (r *results) rollback(n int) {
 			}
 		case uFn:
 			delete(r.fns, u.name)
+		case uTrap:
+			r.exitTrap = u.name
+			r.over = true // it was set where stele does not follow: in a subshell, a pipeline or the background
 		case uAny:
 			r.fnsAny = false
 		case uBody:

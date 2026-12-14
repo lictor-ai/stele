@@ -88,11 +88,11 @@ func TestBashFunctionCall(t *testing.T) {
 		{"a body of lines", "f() {\n cd exists\n echo > b\n}\nf\necho > c", false, 0, []string{"exists/b", "exists/c"}},
 
 		// Review of the first version.
-		{"cp that hands on its arguments", `cp() { command cp -i "$@"; }; cp a exists/x.go`, false, 1, []string{"exists/x.go"}},
+		{"cp that hands on its arguments", `cp() { command cp -i "$@"; }; cp a exists/x.go`, false, 0, []string{"exists/x.go"}},
 		{"sed -i that hands on its arguments", `sed() { command sed "$@"; }; sed -i s/a/b/ exists/x.go`, false, 0, []string{"exists/x.go"}},
-		{"tee that hands on its arguments", `tee() { command tee "$@"; }; echo | tee exists/x.go`, false, 1, []string{"exists/x.go"}},
-		{"mv that hands on its arguments", `mv() { command mv "$@"; }; mv a exists/x.go`, false, 1, []string{"a", "exists/x.go"}},
-		{"touch that hands on $1", `touch() { command touch $1; }; touch exists/x.go`, false, 1, []string{"exists/x.go"}},
+		{"tee that hands on its arguments", `tee() { command tee "$@"; }; echo | tee exists/x.go`, false, 0, []string{"exists/x.go"}},
+		{"mv that hands on its arguments", `mv() { command mv "$@"; }; mv a exists/x.go`, false, 0, []string{"a", "exists/x.go"}},
+		{"touch that hands on $1", `touch() { command touch $1; }; touch exists/x.go`, false, 0, []string{"exists/x.go"}},
 		{"a call in a subshell keeps the variables", `f() { X=docs; }; X=exists; (f); echo > $X/a`, false, 0, []string{"exists/a"}},
 		{"a call in a substitution keeps the variables", `f() { X=docs; }; X=exists; y=$(f); echo > $X/a`, false, 0, []string{"exists/a"}},
 		{"a subshell's assignment", `X=exists; (X=docs); echo > $X/a`, false, 0, []string{"exists/a"}},
@@ -133,6 +133,21 @@ func TestBashFunctionCall(t *testing.T) {
 		{"an uncalled function that calls its own", `f() { g() { echo > exists/x.go; }; g; }; export -f f; bash -c f`, false, 0, []string{"exists/x.go"}},
 		{"unset -v does not remove a function", `f() { cd exists; }; unset -v f; f; echo > a`, false, 0, []string{"exists/a"}},
 		{"defined and called in a subshell", `X=exists; (f() { :; }; f); echo > $X/a`, false, 0, []string{"exists/a"}},
+
+		// Round three of the review.
+		{"a trap in an isolated call", `f() { echo > t; }; g() { trap f EXIT; }; g | cat; cd exists`, true, 0, nil},
+		{"a trap in a call in the background", `f() { echo > t; }; g() { trap f EXIT; }; g & cd exists`, true, 0, nil},
+		{"a trap in a background list", `f() { echo > t; }; trap f EXIT && true & cd exists`, true, 0, nil},
+		{"a trap in a group in a pipeline", `f() { echo > t; }; { trap f EXIT; } | cat; cd exists`, true, 0, nil},
+		{"a guarded return, a local", `f() { local x=1; [ -f a ] || return 0; echo $x; }; f; echo > out`, false, 0, []string{"out"}},
+		{"a guarded return in a loop", `f() { for i in 1 2; do [ -f a ] && return 0; done; }; f; echo > out`, false, 0, []string{"out"}},
+		{"retry", `retry() { for i in 1 2 3; do "$@" && return 0; sleep 1; done; return 1; }; retry make; echo > a`, false, 0, []string{"a"}},
+		{"trap -p is not an action", `f() { echo > t; }; trap f EXIT; trap -p EXIT; cd exists`, false, 0, []string{"exists/t"}},
+		{"set -- in a body", `f() { set -- touch t; "$@"; }; f echo hi`, false, 0, []string{"t"}},
+		{"shift in a body", `f() { shift; "$@"; }; f x cp a internal/x.go`, false, 0, []string{"internal/x.go"}},
+		{"shift in a branch", `f() { if c; then shift; fi; "$@"; }; f cp a internal/x.go`, false, 0, nil},
+		{"arguments handed on", `run() { "$@"; }; wrap() { run "$@"; }; wrap cp a internal/x.go`, false, 0, []string{"internal/x.go"}},
+		{"an argument from a variable", `X=internal; run() { "$@"; }; run touch $X/x.go`, false, 0, []string{"internal/x.go"}},
 
 		// Recursion is read once, then asks.
 		{"recursion", `f() { cd exists; f; }; f; echo > a`, true, 0, nil},

@@ -146,6 +146,7 @@ type frame struct {
 	// first assignment would get in results.setAt.
 	start int
 	seq   int
+	undoAt int // the length of the undo log when it opened
 	dir   string
 	dirOK bool
 	alts  []string
@@ -1645,10 +1646,14 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 		// was: a script such as venv/bin/activate doesn't move it.
 		p.clearVars("HOME")
 		p.setDyn(sourced, true)
-		p.res.ifs = true // the script may set IFS (#224)
+		p.res.ifs = p.res.ifs || p.res.muted == 0 // the script may set IFS (#224); a body being defined is read again at a call
 		if !words[0].dynamic {
 			p.res.setFnsAny() // and define or remove functions (D115)
 		}
+	case "shift":
+		p.shiftArgs(args, inPipe)
+	case "set":
+		p.setArgs(args, inPipe)
 	case "trap":
 		// The action runs later, as eval does: one built by an
 		// expansion may set IFS (#224).
@@ -1991,7 +1996,7 @@ func (p *parser) assign(w word) {
 func (p *parser) push(k int) {
 	p.res.frames++
 	l := len(p.frames)
-	f := frame{kind: k, cond: l + 1, prev: p.last[k], dir: p.dir, dirOK: p.dirOK, alts: p.alts, begin: dstate{p.dir, p.dirOK, p.alts},
+	f := frame{undoAt: len(p.res.undo), kind: k, cond: l + 1, prev: p.last[k], dir: p.dir, dirOK: p.dirOK, alts: p.alts, begin: dstate{p.dir, p.dirOK, p.alts},
 		outer: p.mk, hasOuter: k != kAndOr}
 	if k == kGroup {
 		f.cond = 0
@@ -2048,6 +2053,11 @@ func (p *parser) groupEnd(t token) {
 // directory is the one it started in. Each assignment logged is undone once:
 // the log is cut back to where g started.
 func (p *parser) subshell(g *frame) {
+	for _, u := range p.res.undo[min(g.undoAt, len(p.res.undo)):] {
+		if u.kind == uTrap {
+			p.res.over = true // a trap set in a subshell runs where stele does not follow (D115)
+		}
+	}
 	start := min(g.start, len(p.log))
 	p.res.frames += len(p.log) - start
 	for _, n := range p.log[start:] {

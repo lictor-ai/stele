@@ -2,6 +2,7 @@ package shell
 
 import (
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -59,15 +60,15 @@ type fnScope struct {
 	base int // frames open when it began: a declaration in a deeper one may not run
 	// The state where the call began, and whether a return was read where it
 	// differed from it.
-	dir        string
-	dirOK      bool
-	alts       []string
-	old        oldDir
-	stk        []stkEnt
-	undoAt     int
-	retChanged bool
-	locals     []localVar
-	seen       map[string]bool
+	dir    string
+	dirOK  bool
+	alts   []string
+	old    oldDir
+	stk    []stkEnt
+	undoAt int
+	retDir bool
+	locals []localVar
+	seen   map[string]bool
 }
 
 type localVar struct {
@@ -289,7 +290,7 @@ func (p *parser) callFn(fd *fnDef, inPipe bool, call []word) {
 	p.src, p.i, p.heredocs, p.funcNext, p.forNext, p.ended, p.sawReturn = fd.text, 0, nil, false, false, nil, false
 	p.list("")
 	returned := p.sawReturn
-	changed := p.fnScopes[len(p.fnScopes)-1].retChanged || p.differs(p.fnScopes[len(p.fnScopes)-1])
+	dirChanged := p.fnScopes[len(p.fnScopes)-1].retDir || p.dirDiffers(p.fnScopes[len(p.fnScopes)-1])
 	p.args = args
 	failed := p.err
 	p.src, p.i, p.heredocs, p.funcNext, p.forNext, p.ended, p.sawReturn = src, i, hd, funcNext, forNext, ended, ret
@@ -314,15 +315,21 @@ func (p *parser) callFn(fd *fnDef, inPipe bool, call []word) {
 	case failed:
 		r.over = true // the body could not be read whole
 		p.fnLost()
-	case returned && changed:
+	case returned:
 		// A return ends the body where it is: what ran after the commands read
-		// before it is not known, so what they changed is not either.
-		p.lost()
+		// before it is not known. The folder is lost when it was not the same
+		// where the body returned or ended; a variable it changed is unknown,
+		// but for the ones it declared local, which are put back.
+		if dirChanged {
+			p.lost()
+		}
 		end := len(r.undo)
 		for _, u := range r.undo[min(undoAt, end):end] {
 			switch u.kind {
 			case uVar, uDyn:
-				p.forget(u.name)
+				if !sc.seen[u.name] {
+					p.forget(u.name)
+				}
 			case uClear:
 				p.forgetAll()
 			}
@@ -435,10 +442,10 @@ func (p *parser) unsetPlain(w word) {
 	p.res.setFn(w.text, &fnDef{lost: true})
 }
 
-// differs reports whether the folder, the stack, cd - or a variable or function
-// is not what it was where the call began.
-func (p *parser) differs(sc fnScope) bool {
-	return len(p.res.undo) > sc.undoAt || p.dir != sc.dir || p.dirOK != sc.dirOK || !slices.Equal(p.alts, sc.alts) ||
+// dirDiffers reports whether the folder, the stack or cd - is not what it was
+// where the call began.
+func (p *parser) dirDiffers(sc fnScope) bool {
+	return p.dir != sc.dir || p.dirOK != sc.dirOK || !slices.Equal(p.alts, sc.alts) ||
 		p.old != sc.old || !slices.Equal(p.stk, sc.stk)
 }
 
@@ -453,8 +460,8 @@ func (p *parser) noteReturn() {
 	if l == 0 {
 		return
 	}
-	if sc := &p.fnScopes[l-1]; p.differs(*sc) {
-		sc.retChanged = true
+	if sc := &p.fnScopes[l-1]; p.dirDiffers(*sc) {
+		sc.retDir = true
 	}
 }
 
@@ -478,30 +485,57 @@ func (r *results) setFnsAny() {
 	}
 }
 
-// expandArgs replaces a command word that is "$@", $@, $* or $N, in a function
+// expandArgs replaces the words that are "$@", $@, $* or $N, in a function
 // called with arguments stele can read, by them: run() { "$@"; }; run cp a x.go
-// runs cp. Words it cannot place stay as they are.
+// runs cp, and wrap() { run "$@"; } passes them on. Words it cannot place stay
+// as they are.
 func (p *parser) expandArgs(words []word) []word {
-	if len(words) == 0 || p.args == nil || len(p.fnScopes) == 0 {
+	if p.args == nil || len(p.fnScopes) == 0 {
 		return words
 	}
-	w := words[0]
+	var out []word
+	for i, w := range words {
+		rep, ok := p.argWord(w)
+		if !ok {
+			if out != nil {
+				out = append(out, w)
+			}
+			continue
+		}
+		if out == nil {
+			out = append(make([]word, 0, len(words)+len(p.args)), words[:i]...)
+		}
+		out = append(out, rep...)
+	}
+	if out == nil {
+		return words
+	}
+	return out
+}
+
+// argWord is the words the function's arguments give for w, if w is one of them.
+func (p *parser) argWord(w word) ([]word, bool) {
 	if !w.dynamic {
-		return words
+		return nil, false
 	}
-	rest := words[1:]
+	literal := func(a word, quoted bool) bool {
+		return !a.glob && !a.dynamic && (quoted || !strings.ContainsAny(a.text, " \t\n"))
+	}
 	switch w.raw {
-	case `"$@"`, `$@`, `$*`, `"${@}"`, `${@}`:
-		if w.raw[0] != '"' {
-			for _, a := range p.args {
-				if a.dynamic || a.glob || strings.ContainsAny(a.text, " \t\n") {
-					return words // split by the shell, not by the call
-				}
+	case `"$@"`, `"${@}"`:
+		for _, a := range p.args {
+			if !literal(a, true) {
+				return nil, false
 			}
 		}
-		out := make([]word, 0, len(p.args)+len(rest))
-		out = append(out, p.args...)
-		return append(out, rest...)
+		return p.args, true
+	case `$@`, `$*`, `${@}`, `${*}`:
+		for _, a := range p.args {
+			if !literal(a, false) {
+				return nil, false
+			}
+		}
+		return p.args, true
 	}
 	r := strings.Trim(w.raw, `"`)
 	if len(r) >= 2 && r[0] == '$' {
@@ -510,13 +544,12 @@ func (p *parser) expandArgs(words []word) []word {
 			n = n[1 : len(n)-1]
 		}
 		if len(n) == 1 && n[0] >= '1' && n[0] <= '9' && int(n[0]-'0') <= len(p.args) {
-			a := p.args[n[0]-'1']
-			if !a.dynamic && !a.glob && (w.raw[0] == '"' || !strings.ContainsAny(a.text, " \t\n")) {
-				return append([]word{a}, rest...)
+			if a := p.args[n[0]-'1']; literal(a, w.raw[0] == '"') {
+				return []word{a}, true
 			}
 		}
 	}
-	return words
+	return nil, false
 }
 
 // trapFns reads trap ACTION SIGNAL…, for an action that is the name of a
@@ -529,6 +562,9 @@ func (p *parser) trapFns(args []word, inPipe bool) {
 	r := p.res
 	if r.muted > 0 {
 		return
+	}
+	if len(args) > 0 && !args[0].dynamic && len(args[0].text) > 1 && args[0].text[0] == '-' && args[0].text != "--" {
+		return // trap -p, -l, -P: not an action
 	}
 	if len(args) > 0 && !args[0].dynamic && args[0].text == "--" {
 		args = args[1:]
@@ -554,9 +590,83 @@ func (p *parser) trapFns(args []word, inPipe bool) {
 			r.over = true
 		}
 		if exit && !sub {
-			r.exitTrap = act.text
+			r.setExitTrap(act.text)
 		}
 	} else if exit && !sub && !p.maybeSkipped() {
-		r.exitTrap = ""
+		r.setExitTrap("")
 	}
+}
+
+// setExitTrap sets the function trap runs at the end, in the log: a subshell, a
+// pipeline or the background that set it puts it back, and asks.
+func (r *results) setExitTrap(n string) {
+	if r.exitTrap != n {
+		r.undo = append(r.undo, undo{kind: uTrap, name: r.exitTrap})
+		r.exitTrap = n
+	}
+}
+
+// shiftArgs is shift [N] in a function: the arguments it was called with lose
+// their first N. In a branch, a pipeline or with an N stele cannot read they are
+// not known any more.
+func (p *parser) shiftArgs(args []word, inPipe bool) {
+	if p.args == nil || len(p.fnScopes) == 0 || p.res.muted > 0 || inPipe {
+		return
+	}
+	n := 1
+	if len(args) > 0 {
+		v, err := strconv.Atoi(args[0].text)
+		if args[0].dynamic || err != nil || v < 0 {
+			p.args = nil
+			return
+		}
+		n = v
+	}
+	if len(p.frames) > p.fnScopes[len(p.fnScopes)-1].base {
+		p.args = nil
+		return
+	}
+	if n > len(p.args) {
+		return // shift fails and leaves them
+	}
+	p.args = p.args[n:]
+}
+
+// setArgs is set -- WORDS, or set WORDS, in a function: the arguments are those
+// words when stele can read them, and not known otherwise.
+func (p *parser) setArgs(args []word, inPipe bool) {
+	if p.args == nil || len(p.fnScopes) == 0 || p.res.muted > 0 || inPipe {
+		return
+	}
+	ops, found := []word(nil), false
+	for i := 0; i < len(args) && !found; i++ {
+		a := args[i]
+		switch {
+		case a.dynamic:
+			p.args = nil
+			return
+		case a.text == "--":
+			ops, found = args[i+1:], true
+		case len(a.text) > 1 && (a.text[0] == '-' || a.text[0] == '+'):
+			if a.text[1:] == "o" && i+1 < len(args) {
+				i++ // -o NAME
+			}
+		default:
+			ops, found = args[i:], true
+		}
+	}
+	if !found {
+		return
+	}
+	if len(p.frames) > p.fnScopes[len(p.fnScopes)-1].base {
+		p.args = nil
+		return
+	}
+	for _, o := range ops {
+		if o.dynamic || o.glob {
+			p.args = nil
+			return
+		}
+	}
+	p.args = append([]word{}, ops...)
 }
