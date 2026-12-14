@@ -325,7 +325,9 @@ func TestUnnamedCdSmall(t *testing.T) {
 		{"~-N", `pushd {ROOT}/sub; echo x > ~-1/a`, ``, true, nil},
 		{"~+N", `echo x > ~+1/a`, ``, true, nil},
 		{"~- placed", `cd {ROOT}/sub; echo x > ~-/a`, ``, false, []string{"a"}},
-		{"a full path with a unix root, after an unknown cd", `cd $D && go test ./... > /tmp/out.txt 2>&1`, ``, false, nil},
+		// A path with a unix root is not Over where it is one: on Windows /tmp is in
+		// Git Bash's mount table, which stele does not know, so it asks (D117,
+		// TestMountPaths).
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			if c.want == nil && !c.over {

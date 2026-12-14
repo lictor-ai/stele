@@ -2037,7 +2037,7 @@ func TestAbs(t *testing.T) {
 				t.Errorf("Abs(%q) = %q, %v; want %q", word, got, ok, want)
 			}
 		}
-		for _, word := range []string{"/tmp/x", "//host/x", `\x`, "C:foo", ""} {
+		for _, word := range []string{"/usr/x", "/tmp/../x", "//host/x", `\x`, "C:foo", ""} {
 			if got, ok := Abs(`C:\p`, word); ok {
 				t.Errorf("Abs(%q) = %q, want unknown", word, got)
 			}
