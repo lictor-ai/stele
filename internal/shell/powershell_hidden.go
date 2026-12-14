@@ -114,6 +114,24 @@ var psImplicit = map[string]bool{
 // statement reads one statement: what its words do that no command in it
 // names, then the statement.
 func (p *psReader) statement(st psStmt) {
+	if !st.inh {
+		p.enterJob(st.job)
+	} else if st.job != nil {
+		// A job's block written in a word or a string, "$(Start-Job { … })": it
+		// is read in the block the word is in, and ends with the statement.
+		base := p.cur
+		root := st.job
+		for !root.sub {
+			root = root.parent
+		}
+		root.parent = base
+		p.enterJob(st.job)
+		defer func() {
+			for p.cur != base {
+				p.leaveJob()
+			}
+		}()
+	}
 	if st.later {
 		p.later++
 		defer func() { p.later-- }()
@@ -153,6 +171,7 @@ func (p *psReader) lose() {
 	p.dirOK = false
 	p.dirLost = true
 	p.netOK = false // it may set the .NET folder too (#234)
+	p.netTouched = true
 	if p.netDeferred {
 		p.res.over = true
 	}
