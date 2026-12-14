@@ -35,7 +35,15 @@ type psCond struct {
 	// loop, a switch, a trap.
 	touch, over bool
 	els         bool // an else: an if with one always runs one of its blocks
+	// pipe is set when the block is followed by a |, and leaves is set for a
+	// method's block: the body may be left at any statement, by a break or
+	// continue in a function it calls, or by a command downstream that stops it.
+	pipe   *psPipe
+	leaves bool
 }
+
+// psPipe is read when the statements are, after the whole command was lexed.
+type psPipe struct{ out bool }
 
 // psClosed is the last block that may not run to close.
 type psClosed struct {
@@ -59,7 +67,7 @@ func (l *psLexer) classify(toks []psTok) (psCond, bool) {
 	}
 	if h >= len(toks) {
 		if len(toks) == 0 && (l.argBlocks || l.groups > 0) {
-			return psCond{id: int(psSeq.Add(1)), chain: int(psSeq.Add(1)), touch: true, over: true}, true // .ForEach({ … })
+			return psCond{id: int(psSeq.Add(1)), chain: int(psSeq.Add(1)), touch: true, over: true, leaves: true}, true // .ForEach({ … })
 		}
 		return psCond{}, false
 	}
@@ -97,6 +105,7 @@ func (l *psLexer) classify(toks []psTok) (psCond, bool) {
 		return psCond{}, false
 	}
 	c.id = int(psSeq.Add(1))
+	c.pipe = &psPipe{}
 	if cont && l.closed.valid && l.closed.depth == l.depth && l.closed.cond.touch == c.touch {
 		c.chain = l.closed.cond.chain
 		c.over = l.closed.cond.over
@@ -202,6 +211,26 @@ type psBranches struct {
 	changed   bool
 	cur       *psJob
 	started   bool
+	// endDiff is set once a block ended in another state than the chain began in;
+	// leaves is set when the body of a loop may be left partway, so that the states
+	// it passes through go on after it.
+	endDiff bool
+	leaves  bool
+	pipe    *psPipe
+}
+
+// canLeave reports whether the loop c may stop at any statement of its body.
+func (c *psBranches) canLeave() bool { return c.leaves || c.pipe != nil && c.pipe.out }
+
+// leavable is called for what may leave the body of a loop partway, without an
+// error: a call of a function or script block the command defined, which may
+// break or continue the caller's loop, and code stele cannot read.
+func (p *psReader) leavable() {
+	for _, c := range p.chains {
+		if c.over && c.cur == p.cur {
+			c.leaves = true
+		}
+	}
 }
 
 // sync is called before a statement is read: it follows the blocks the statement
@@ -229,7 +258,7 @@ func (p *psReader) sync(st psStmt, conds []psCond, cont bool) {
 	for j := 0; j < n; j++ {
 		cd := conds[j]
 		if j >= len(p.chains) {
-			p.chains = append(p.chains, &psBranches{id: cd.chain, block: cd.id, touch: cd.touch, over: cd.over, s0: p.snap(), cur: p.cur, started: true})
+			p.chains = append(p.chains, &psBranches{id: cd.chain, block: cd.id, touch: cd.touch, over: cd.over, s0: p.snap(), cur: p.cur, started: true, leaves: cd.leaves, pipe: cd.pipe})
 			continue
 		}
 		c := p.chains[j]
@@ -273,7 +302,7 @@ func leavesBlock(toks []psTok) bool {
 // statement, so every state it passed through goes on after it. A loop's body is
 // read in the state it starts in, and what goes on after it is where it ends.
 func (p *psReader) note(c *psBranches) {
-	if !c.touch || c.over {
+	if !c.touch || c.over && !c.canLeave() {
 		return
 	}
 	if s := p.snap(); !s.same(c.s0) {
@@ -289,6 +318,7 @@ func (p *psReader) nextBlock(c *psBranches, cd psCond) {
 	end := p.snap()
 	if c.started {
 		c.outs = append(c.outs, end)
+		c.endDiff = c.endDiff || !end.same(c.s0)
 	}
 	p.note(c)
 	if cd.els {
@@ -313,18 +343,19 @@ func (p *psReader) joinTo(n int) {
 			continue // read in a job's state, which is gone
 		}
 		if c.started {
-			c.outs = append(c.outs, p.snap())
+			end := p.snap()
+			c.outs = append(c.outs, end)
+			c.endDiff = c.endDiff || !end.same(c.s0)
 		}
 		p.note(c)
 		if c.over {
 			// A loop, a switch, a trap: the state is the start or where a lap ended,
-			// and where it ended is not where the next lap or arm was read.
-			differ := false
-			for _, o := range c.outs {
-				differ = differ || !o.same(c.s0)
-			}
-			if differ {
+			// and where it ended is not where the next lap or arm was read. One that
+			// may be left partway also goes on from the states it passed through.
+			if c.endDiff {
 				p.res.over = true
+			}
+			if c.endDiff || c.changed {
 				p.merge(append(c.outs, c.s0))
 			}
 			continue

@@ -171,6 +171,7 @@ func (p *psReader) forget() {
 		p.writes = true // when the body is called
 		return
 	}
+	p.leavable()
 	p.unknownItem()
 	p.blind = true
 }
@@ -184,6 +185,7 @@ func (p *psReader) lose() {
 		p.moves = true
 		return
 	}
+	p.leavable()
 	p.moved()
 	p.blind = true
 	p.dirOK = false
@@ -221,6 +223,7 @@ func (p *psReader) constrained() {
 // whose body stele read: it does what its statements did, and moves the
 // folder only if one of them did, or ran code stele cannot read.
 func (p *psReader) call() {
+	p.leavable() // the body may break or continue the loop it is called in
 	if p.hidden {
 		p.constrained()
 	}

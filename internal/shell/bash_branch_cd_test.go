@@ -80,6 +80,8 @@ func TestBashBranchCd(t *testing.T) {
 		{"for ((…)), a write before an absolute cd", `for ((i=0; i<2; i++)); do echo > f; cd {ROOT}/docs; done`, true, []string{"f"}},
 		{"for, an absolute cd in an if", `for i in 1 2; do echo > f; if a; then cd {ROOT}/docs; fi; done`, true, []string{"f"}},
 		{"for, return after a cd", `f() { for i in 1 2; do cd {ROOT}/docs; return; done; }; echo > g`, true, []string{"g"}},
+		{"a break in a function leaves the caller's loop only in some shells", `f() { break; }; for i in 1 2; do cd exists; f; cd ..; done; echo > x`, false, []string{"x"}},
+		{"a loop piped to head runs in a subshell", `for i in 1 2; do cd exists; echo; cd ..; done | head -1; echo > x`, false, []string{"x"}},
 		{"for, an absolute cd to the folder it began in", `for i in 1 2; do echo > f; cd {ROOT}; done`, false, []string{"f"}},
 		{"for, continue in another folder", `for d in a; do cd {ROOT}/exists; if b; then continue; fi; done; echo > f`, true, []string{"exists/f", "f"}},
 

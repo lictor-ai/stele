@@ -318,6 +318,9 @@ func (l *psLexer) statements(inGroup bool) []psStmt {
 			end(false)
 			l.i += 2
 		case c == '|':
+			if len(cur.toks) == 0 && l.closed.valid && l.closed.depth == l.depth && l.closed.cond.pipe != nil {
+				l.closed.cond.pipe.out = true // } | Select-Object -First 1: it may stop the block
+			}
 			cur.out = true
 			end(true)
 			l.i++
