@@ -177,11 +177,16 @@ func TestBashBackgroundClearBounded(t *testing.T) {
 		t.Run(form, func(t *testing.T) {
 			command := head.String() + strings.Repeat(form, (maxCommand-head.Len())/len(form))
 			start := time.Now()
-			r := Read(command, dir)
-			if d := time.Since(start); d > 2*time.Second {
+			r := readCommand(command, dir, false)
+			// The work is what is bounded: the variables copied into the log; the time
+			// is only a loose guard, as a loaded runner is slow.
+			if r.undoWork > maxUndoWork+6000 {
+				t.Errorf("copied %d variables, the budget is %d", r.undoWork, maxUndoWork)
+			}
+			if d := time.Since(start); d > 10*time.Second {
 				t.Errorf("took %v", d)
 			}
-			if !r.Over {
+			if !r.over {
 				t.Errorf("Over = false: the clears past the budget are not logged, so it asks")
 			}
 		})

@@ -62,6 +62,7 @@ type parser struct {
 	fnDepth   int
 	fnScopes  []fnScope
 	sawReturn bool
+	args      []word // the arguments of the function being read again, nil when not known
 	defEnd    bool // a function's definition was just read: a redirection after it is run by each call (D115)
 
 	// frames are the bodies open that may not run, or run in a subshell:
@@ -1552,6 +1553,7 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 		p.redirTarget(r)
 	}
 	words, wrapped, chdirs := p.unwrap(c.words)
+	words = p.expandArgs(words)
 	if len(words) == 0 {
 		return
 	}
@@ -1570,7 +1572,7 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 		// A call reads the body again here (D115). command and builtin skip
 		// functions, as do the others that run a program.
 		if fd, ok := p.callable(words[0]); ok && !wrapped {
-			p.callFn(fd, inPipe)
+			p.callFn(fd, inPipe, args)
 			if fd != nil && !fd.positional {
 				return
 			}
@@ -1597,8 +1599,8 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 	case "exit", "return":
 		// A failed cd ends here: what follows runs only if it succeeded (D109).
 		// A return outside a function is an error that goes on.
-		if name(words[0]) == "return" && p.res.muted == 0 {
-			p.sawReturn = true // the body being read again ends there (D115)
+		if name(words[0]) == "return" {
+			p.noteReturn() // the body being read again ends there (D115)
 		}
 		if !inPipe && (name(words[0]) == "exit" || len(p.bodies) > 0) {
 			p.exits()
@@ -1644,7 +1646,9 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 		p.clearVars("HOME")
 		p.setDyn(sourced, true)
 		p.res.ifs = true // the script may set IFS (#224)
-		p.res.fnsAny = true // and define or remove functions (D115)
+		if !words[0].dynamic {
+			p.res.setFnsAny() // and define or remove functions (D115)
+		}
 	case "trap":
 		// The action runs later, as eval does: one built by an
 		// expansion may set IFS (#224).
@@ -1653,10 +1657,7 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 				p.res.ifs = true
 			}
 		}
-		// trap f EXIT runs f at the end: read again then, in the state there (D115).
-		if len(args) > 1 && args[0].plain() && p.res.fns[args[0].text] && p.res.muted == 0 {
-			p.res.traps = append(p.res.traps, args[0].text)
-		}
+		p.trapFns(args, inPipe)
 	case "tee":
 		for _, a := range operands(args, nil) {
 			p.add(a, Tee)
@@ -1815,7 +1816,7 @@ func (p *parser) eval(args []word, inPipe bool) {
 	for _, a := range args {
 		if a.dynamic || a.glob {
 			p.res.unknown++
-			p.res.fnsAny = true // it may define or remove a function (D115)
+			p.res.setFnsAny() // it may define or remove a function (D115)
 			if !inPipe {
 				p.forgetAll() // it may set any variable
 			}
@@ -1867,8 +1868,8 @@ func (p *parser) eval(args []word, inPipe bool) {
 		q.vars, q.dyn = maps.Clone(p.vars), maps.Clone(p.dyn)
 	}
 	q.list("")
-	if q.sawReturn && p.res.muted == 0 {
-		p.sawReturn = true // eval return ends the function (D115)
+	if q.sawReturn {
+		p.noteReturn() // eval return ends the function (D115)
 	}
 	if q.err {
 		p.res.unknown++
@@ -2192,7 +2193,7 @@ func (p *parser) setVars(args []word, takes, names string, operands bool) {
 // environment's value, and a target such as $X/a.go would be /a.go: unknown
 // rather than a guess. unset -f removes functions.
 func (p *parser) unset(args []word) {
-	funcs := false
+	funcs, plain := false, true // plain: no option, so a name is a variable or else a function
 	for i, a := range args {
 		t := a.text
 		switch {
@@ -2201,15 +2202,20 @@ func (p *parser) unset(args []word) {
 				if funcs {
 					p.unsetFn(o)
 				} else {
-					p.unsetPlain(o)
+					if plain {
+						p.unsetPlain(o)
+					}
 					p.forgetWord(o)
 				}
 			}
 			return
 		case !a.dynamic && len(t) > 1 && t[0] == '-':
 			funcs = strings.Contains(t, "f") && !strings.Contains(t, "v")
+			plain = false
 		case !funcs:
-			p.unsetPlain(a)
+			if plain {
+				p.unsetPlain(a)
+			}
 			p.forgetWord(a)
 		default:
 			p.unsetFn(a)

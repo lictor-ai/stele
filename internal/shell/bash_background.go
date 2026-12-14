@@ -49,6 +49,7 @@ const (
 	uClear        // every variable removed: saved holds them
 	uFn           // a function defined
 	uBody         // the text of a function's body set (D115)
+	uAny          // fnsAny set (D115)
 )
 
 // undo is one change to the variables or the functions, with what it replaced.
@@ -89,6 +90,8 @@ func (r *results) rollback(n int) {
 			}
 		case uFn:
 			delete(r.fns, u.name)
+		case uAny:
+			r.fnsAny = false
 		case uBody:
 			if u.fn == nil {
 				delete(r.bodies, u.name)

@@ -48,16 +48,26 @@ type fnDef struct {
 	// What the body added where it was defined, which was dropped: kept for a
 	// function that is never called where stele can see it (finishFns).
 	targets []Target
-	at      int // the number of targets there were when it began
+	nested  []*fnDef // functions its body defines, which a call of it defines
+	at      int      // the number of targets there were when it began
 	unknown int
 }
 
 // fnScope is a body being read again: the variables it declared local, which
 // are put back when it ends.
 type fnScope struct {
-	base   int // frames open when it began: a declaration in a deeper one may not run
-	locals []localVar
-	seen   map[string]bool
+	base int // frames open when it began: a declaration in a deeper one may not run
+	// The state where the call began, and whether a return was read where it
+	// differed from it.
+	dir        string
+	dirOK      bool
+	alts       []string
+	old        oldDir
+	stk        []stkEnt
+	undoAt     int
+	retChanged bool
+	locals     []localVar
+	seen       map[string]bool
 }
 
 type localVar struct {
@@ -109,12 +119,14 @@ func (p *parser) muteEnd(s muteSnap, name, text string, sub, ok bool) {
 	r.touches = r.touches[:min(s.touches, len(r.touches))]
 	r.touchFull = s.touchFull
 	r.rollback(s.undoAt)
-	r.defs = r.defs[:min(s.defs, len(r.defs))] // a function defined in the body is defined by a call
+	nested := slices.Clone(r.defs[min(s.defs, len(r.defs)):]) // defined by a call of this one, not here
+	r.defs = r.defs[:min(s.defs, len(r.defs))]
 	p.dir, p.dirOK, p.alts, p.old, p.stk, p.flow = s.dir, s.dirOK, s.alts, s.old, s.stk, s.flow
 	fd.positional = readsArgs(text)
-	if l := len(p.frames); l > 0 && p.frames[l-1].cond > 0 {
+	if p.maybeSkipped() {
 		fd.lost = true // defined where it may not run: a call asks
 	}
+	fd.nested = append(fd.nested, nested...)
 	if name != "" {
 		r.setFn(name, fd)
 	}
@@ -138,7 +150,20 @@ func (r *results) setFn(name string, fd *fnDef) {
 // unknown targets stay counted.
 func (r *results) finishFns(from int) {
 	shift := 0
+	var all []*fnDef
+	var walk func(fd *fnDef)
+	walk = func(fd *fnDef) {
+		all = append(all, fd)
+		if !fd.called { // one that is called defines its own
+			for _, n := range fd.nested {
+				walk(n)
+			}
+		}
+	}
 	for _, fd := range r.defs[min(from, len(r.defs)):] {
+		walk(fd)
+	}
+	for _, fd := range all {
 		if fd.called {
 			continue
 		}
@@ -188,14 +213,14 @@ func (p *parser) callable(w word) (*fnDef, bool) {
 // cannot read, the function may or may not be there, so a call is not read.
 func (p *parser) unsetFn(w word) {
 	if w.dynamic || !w.plain() {
-		p.res.fnsAny = true
+		p.res.setFnsAny()
 		return
 	}
 	if !p.res.fns[w.text] {
 		return
 	}
 	fd := &fnDef{gone: true}
-	if l := len(p.frames); p.piped || l > 0 && p.frames[l-1].cond > 0 {
+	if p.piped || p.maybeSkipped() {
 		fd = &fnDef{lost: true}
 	}
 	p.res.setFn(w.text, fd)
@@ -226,7 +251,7 @@ func (p *parser) fnLost() {
 // callFn reads the body of fd, called here, as if its commands stood in its
 // place. A call in a pipeline or the background, and a body in parentheses,
 // run in a subshell: nothing they change stays.
-func (p *parser) callFn(fd *fnDef, inPipe bool) {
+func (p *parser) callFn(fd *fnDef, inPipe bool, call []word) {
 	r := p.res
 	if r.muted > 0 {
 		return // a body being defined is not read again: it is thrown away
@@ -258,11 +283,14 @@ func (p *parser) callFn(fd *fnDef, inPipe bool) {
 		f.cond = p.frames[l-1].cond
 	}
 	p.bodies = append(p.bodies, body{braces: noBody})
-	p.fnScopes = append(p.fnScopes, fnScope{base: len(p.frames)})
+	p.fnScopes = append(p.fnScopes, fnScope{base: len(p.frames), dir: dir, dirOK: ok, alts: alts, old: old, stk: stk, undoAt: undoAt})
+	args := p.args
+	p.args = call
 	p.src, p.i, p.heredocs, p.funcNext, p.forNext, p.ended, p.sawReturn = fd.text, 0, nil, false, false, nil, false
 	p.list("")
 	returned := p.sawReturn
-	changed := len(r.undo) > undoAt || p.dir != dir || p.dirOK != ok || !slices.Equal(p.alts, alts) || p.old != old || !slices.Equal(p.stk, stk)
+	changed := p.fnScopes[len(p.fnScopes)-1].retChanged || p.differs(p.fnScopes[len(p.fnScopes)-1])
+	p.args = args
 	failed := p.err
 	p.src, p.i, p.heredocs, p.funcNext, p.forNext, p.ended, p.sawReturn = src, i, hd, funcNext, forNext, ended, ret
 	p.err = false
@@ -405,4 +433,130 @@ func (p *parser) unsetPlain(w word) {
 		return
 	}
 	p.res.setFn(w.text, &fnDef{lost: true})
+}
+
+// differs reports whether the folder, the stack, cd - or a variable or function
+// is not what it was where the call began.
+func (p *parser) differs(sc fnScope) bool {
+	return len(p.res.undo) > sc.undoAt || p.dir != sc.dir || p.dirOK != sc.dirOK || !slices.Equal(p.alts, sc.alts) ||
+		p.old != sc.old || !slices.Equal(p.stk, sc.stk)
+}
+
+// noteReturn is called where a return is read: the function ends there, so the
+// state it ends in is also this one, which the join at its end leaves out.
+func (p *parser) noteReturn() {
+	if p.res.muted > 0 {
+		return
+	}
+	p.sawReturn = true
+	l := len(p.fnScopes)
+	if l == 0 {
+		return
+	}
+	if sc := &p.fnScopes[l-1]; p.differs(*sc) {
+		sc.retChanged = true
+	}
+}
+
+// maybeSkipped reports whether the innermost frame is a branch that may not run
+// where it is: a subshell is not, its own definitions are read in it.
+func (p *parser) maybeSkipped() bool {
+	l := len(p.frames)
+	if l == 0 {
+		return false
+	}
+	c := p.frames[l-1].cond
+	return c > 0 && p.frames[c-1].kind != kSub
+}
+
+// setFnsAny notes that any function may be gone or different, in the log, so a
+// subshell or a body put back.
+func (r *results) setFnsAny() {
+	if !r.fnsAny {
+		r.undo = append(r.undo, undo{kind: uAny})
+		r.fnsAny = true
+	}
+}
+
+// expandArgs replaces a command word that is "$@", $@, $* or $N, in a function
+// called with arguments stele can read, by them: run() { "$@"; }; run cp a x.go
+// runs cp. Words it cannot place stay as they are.
+func (p *parser) expandArgs(words []word) []word {
+	if len(words) == 0 || p.args == nil || len(p.fnScopes) == 0 {
+		return words
+	}
+	w := words[0]
+	if !w.dynamic {
+		return words
+	}
+	rest := words[1:]
+	switch w.raw {
+	case `"$@"`, `$@`, `$*`, `"${@}"`, `${@}`:
+		if w.raw[0] != '"' {
+			for _, a := range p.args {
+				if a.dynamic || a.glob || strings.ContainsAny(a.text, " \t\n") {
+					return words // split by the shell, not by the call
+				}
+			}
+		}
+		out := make([]word, 0, len(p.args)+len(rest))
+		out = append(out, p.args...)
+		return append(out, rest...)
+	}
+	r := strings.Trim(w.raw, `"`)
+	if len(r) >= 2 && r[0] == '$' {
+		n := r[1:]
+		if len(n) > 2 && n[0] == '{' && n[len(n)-1] == '}' {
+			n = n[1 : len(n)-1]
+		}
+		if len(n) == 1 && n[0] >= '1' && n[0] <= '9' && int(n[0]-'0') <= len(p.args) {
+			a := p.args[n[0]-'1']
+			if !a.dynamic && !a.glob && (w.raw[0] == '"' || !strings.ContainsAny(a.text, " \t\n")) {
+				return append([]word{a}, rest...)
+			}
+		}
+	}
+	return words
+}
+
+// trapFns reads trap ACTION SIGNAL…, for an action that is the name of a
+// function the command defines. At EXIT it runs at the end of the command, in
+// the state there (results.exitTrap, read by readCommand); `trap - EXIT` and
+// any other action cancel it. In a subshell or a pipeline, or for another
+// signal, it runs where stele does not follow: the function keeps the targets
+// it had where it was defined, and the command asks.
+func (p *parser) trapFns(args []word, inPipe bool) {
+	r := p.res
+	if r.muted > 0 {
+		return
+	}
+	if len(args) > 0 && !args[0].dynamic && args[0].text == "--" {
+		args = args[1:]
+	}
+	if len(args) < 2 {
+		return
+	}
+	act, sigs := args[0], args[1:]
+	exit, other := false, false
+	for _, g := range sigs {
+		switch t := strings.ToUpper(g.text); {
+		case g.dynamic:
+			exit, other = true, true
+		case t == "EXIT" || t == "0" || t == "SIGEXIT":
+			exit = true
+		default:
+			other = true
+		}
+	}
+	sub := inPipe || p.last[kSub] > 0
+	if act.plain() && r.fns[act.text] {
+		if other || sub {
+			r.over = true
+		}
+		if exit && !sub {
+			r.exitTrap = act.text
+		}
+	} else if exit && !sub && !p.maybeSkipped() {
+		r.exitTrap = ""
+	}
 }

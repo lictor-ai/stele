@@ -113,6 +113,27 @@ func TestBashFunctionCall(t *testing.T) {
 		{"a call after source asks", `f() { cd exists; }; source x; f; echo > a`, true, 0, nil},
 		{"a function named with a dot", `a.b() { cd exists; }; a.b; echo > a`, false, 0, []string{"exists/a"}},
 
+		// Round two of the review.
+		{"a return in a branch that changed the folder", `f() { if x; then cd exists; return; fi; }; f; echo > a`, true, 0, nil},
+		{"a return in a case arm", `f() { case $1 in a) cd exists; return;; esac; }; f a; echo > a`, true, 0, nil},
+		{"a return after a pushd", `f() { pushd exists; [ -f x ] || return; popd; }; f; echo > a`, true, 0, nil},
+		{"a helper that runs its arguments", `run() { "$@"; }; run make; echo > a`, false, 0, []string{"a"}},
+		{"a helper that runs its arguments, cp", `run() { "$@"; }; run cp a exists/x.go`, false, 0, []string{"exists/x.go"}},
+		{"a helper that runs $1", `run() { $1 "${@:2}"; }; run touch exists/x.go`, false, 1, nil},
+		{"retry", `retry() { "$@" && return 0; }; retry tee exists/x`, false, 0, []string{"exists/x"}},
+		{"a logger", `log() { echo "$@" >&2; }; log hi`, false, 0, nil},
+		{"a dynamic command word", `h() { "$Y"; }; g() { cd exists; }; g; echo > a`, false, 0, []string{"exists/a"}},
+		{"source in a body not called", `h() { source x; }; g() { cd exists; }; g; echo > a`, false, 0, []string{"exists/a"}},
+		{"source in a subshell", `(source x); f() { cd exists; }; f; echo > a`, false, 0, []string{"exists/a"}},
+		{"a trap in a subshell", `f() { echo > t; }; (trap f EXIT); cd exists`, true, 0, nil},
+		{"a trap in a pipeline", `f() { echo > t; }; trap f EXIT | cat; cd exists`, true, 0, nil},
+		{"a trap for ERR", `f() { echo > t; }; trap f ERR; cd exists; false; cd ..`, true, 0, nil},
+		{"trap --", `f() { echo > t; }; trap -- f EXIT; cd exists`, false, 0, []string{"exists/t"}},
+		{"a trap cancelled", `f() { echo > t; }; trap f EXIT; trap - EXIT; cd exists`, false, 0, []string{"t"}},
+		{"an uncalled function that calls its own", `f() { g() { echo > exists/x.go; }; g; }; export -f f; bash -c f`, false, 0, []string{"exists/x.go"}},
+		{"unset -v does not remove a function", `f() { cd exists; }; unset -v f; f; echo > a`, false, 0, []string{"exists/a"}},
+		{"defined and called in a subshell", `X=exists; (f() { :; }; f); echo > $X/a`, false, 0, []string{"exists/a"}},
+
 		// Recursion is read once, then asks.
 		{"recursion", `f() { cd exists; f; }; f; echo > a`, true, 0, nil},
 		{"mutual recursion", `f() { g; }; g() { f; }; f; echo > a`, true, 0, nil},
@@ -190,7 +211,7 @@ func TestBashFunctionCallBounded(t *testing.T) {
 	}
 	start := time.Now()
 	r := readCommand(command, dir, false)
-	if d := time.Since(start); d > 2*time.Second {
+	if d := time.Since(start); d > 10*time.Second {
 		t.Errorf("took %v", d)
 	}
 	if r.replayed > maxReplay {
@@ -214,7 +235,7 @@ func TestBashFunctionCallNestedBounded(t *testing.T) {
 	fmt.Fprintf(&b, "f%d\necho > a", n-1)
 	start := time.Now()
 	r := Read(b.String(), dir)
-	if d := time.Since(start); d > 2*time.Second {
+	if d := time.Since(start); d > 10*time.Second {
 		t.Errorf("took %v", d)
 	}
 	if !r.Over {
