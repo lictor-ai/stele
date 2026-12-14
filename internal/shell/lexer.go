@@ -44,6 +44,10 @@ type parser struct {
 	// with dirOK; never mutated in place, so a copy is a slice header.
 	alts []string
 
+	// mk is the state where the list being read started, which a & puts back:
+	// the list runs in a subshell (D114).
+	mk listMark
+
 	heredocs []heredoc // pending, read at the next newline
 
 	// A function body runs only when the function is called: its cd does not
@@ -137,6 +141,11 @@ type frame struct {
 	dirOK bool
 	alts  []string
 	piped bool
+
+	// outer is the list mark when the frame was opened, which is the one of the
+	// list it is in again when it closes (D114); an && or || frame has none.
+	outer    listMark
+	hasOuter bool
 }
 
 // body is a function body being read: where it began, and the directory to
@@ -346,6 +355,12 @@ var keywords = map[string]bool{
 
 // list reads commands until the end, or until term (")") closes them.
 func (p *parser) list(term string) {
+	p.res.lists++
+	savedMk := p.mk
+	defer func() { // after the frames the list opened are closed
+		p.res.lists--
+		p.mk = savedMk
+	}()
 	p.depth++
 	base := len(p.frames) // the frames this list opens are above it
 	defer func() {
@@ -359,6 +374,7 @@ func (p *parser) list(term string) {
 		p.res.over = true // what follows is not read
 		return
 	}
+	p.markList()
 	var c command
 	var cases []int // the case … esac open in this list, innermost last
 	// cont: the last token was |, |&, && or ||, which a newline doesn't end.
@@ -378,10 +394,17 @@ func (p *parser) list(term string) {
 		if t.kind == tOp && t.op == "\n" && cont {
 			continue
 		}
+		prevCont := cont
 		cont = t.kind == tOp && (t.op == "|" || t.op == "|&" || t.op == "&&" || t.op == "||")
 		if t.kind != tRedir {
 			p.unpost()
 			p.groupEnd(t)
+		}
+		// A list starts at its first word, redirection or (: a & after it puts
+		// the state back to here (D114).
+		if !prevCont && len(c.words) == 0 && len(c.redirs) == 0 && !p.post.on && !p.funcNext && !p.forNext &&
+			(t.kind == tWord || t.kind == tRedir || t.kind == tOp && (t.op == "(" || t.op == "((")) {
+			p.markList()
 		}
 		switch t.kind {
 		case tEOF:
@@ -600,6 +623,9 @@ func (p *parser) list(term string) {
 					p.pop() // the list ends
 				}
 				p.afterOp(t.op)
+				if t.op == "&" {
+					p.background() // the list before it ran in a subshell (D114)
+				}
 			}
 		}
 	}
@@ -1470,9 +1496,18 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 	for _, r := range c.redirs {
 		p.redirTarget(r)
 	}
-	words, wrapped := p.unwrap(c.words)
+	words, wrapped, chdirs := p.unwrap(c.words)
 	if len(words) == 0 {
 		return
+	}
+	if len(chdirs) > 0 {
+		// env -C and sudo -D run the command in another folder (#259). Its
+		// redirections, read above, were opened here. What it does is its own
+		// process's: a cd in it moves nothing.
+		dir, ok, alts := p.dir, p.dirOK, p.alts
+		defer func() { p.dir, p.dirOK, p.alts = dir, ok, alts }()
+		p.chdirInner(chdirs)
+		inPipe = true
 	}
 	args := words[1:]
 	if p.res.fns[name(words[0])] {
@@ -1537,12 +1572,8 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 	case "source", ".":
 		// The script may set any variable. HOME is taken to stay as it
 		// was: a script such as venv/bin/activate doesn't move it.
-		home, ok := p.vars["HOME"]
-		clear(p.vars)
-		if ok {
-			p.vars["HOME"] = home
-		}
-		p.dyn[sourced] = true
+		p.clearVars("HOME")
+		p.setDyn(sourced, true)
 		p.res.ifs = true // the script may set IFS (#224)
 	case "trap":
 		// The action runs later, as eval does: one built by an
@@ -1760,7 +1791,7 @@ func (p *parser) eval(args []word, inPipe bool) {
 // unwrap drops what stands before the command's name: assignments, which it
 // records, and wrappers such as sudo or env with their options. wrapped
 // reports a wrapper.
-func (p *parser) unwrap(words []word) (_ []word, wrapped bool) {
+func (p *parser) unwrap(words []word) (_ []word, wrapped bool, chdirs []word) {
 	all := words
 	for len(words) > 0 {
 		w := words[0]
@@ -1771,11 +1802,23 @@ func (p *parser) unwrap(words []word) (_ []word, wrapped bool) {
 		case wrappers[name(w)] != nil:
 			takes := wrappers[name(w)]
 			words, wrapped = words[1:], true
+			at := -1 // this wrapper's folder, in chdirs: the last of its options counts
 			for len(words) > 0 && strings.HasPrefix(words[0].text, "-") && words[0].text != "-" {
-				opt := words[0].text
+				o := words[0]
+				opt := o.text
 				words = words[1:]
 				if opt == "--" {
 					break
+				}
+				if d, n, ok := chdirOpt(name(w), o, words, takes); ok {
+					if at < 0 {
+						at = len(chdirs)
+						chdirs = append(chdirs, d)
+					} else {
+						chdirs[at] = d
+					}
+					words = words[n:]
+					continue
 				}
 				if takes[opt] && len(words) > 0 {
 					words = words[1:]
@@ -1792,10 +1835,10 @@ func (p *parser) unwrap(words []word) (_ []word, wrapped bool) {
 					p.forget(a.assign)
 				}
 			}
-			return words, wrapped
+			return words, wrapped, chdirs
 		}
 	}
-	return words, wrapped
+	return words, wrapped, chdirs
 }
 
 // wrappers run the command after them; each maps the options that take an
@@ -1840,8 +1883,8 @@ func (p *parser) assign(w word) {
 		p.forget(w.assign)
 		return
 	}
-	p.vars[w.assign] = w.value
-	delete(p.dyn, w.assign)
+	p.setVar(w.assign, w.value)
+	p.setDyn(w.assign, false)
 	p.res.seq++
 	if p.res.setAt == nil {
 		p.res.setAt = map[string]int{}
@@ -1860,7 +1903,8 @@ func (p *parser) assign(w word) {
 func (p *parser) push(k int) {
 	p.res.frames++
 	l := len(p.frames)
-	f := frame{kind: k, cond: l + 1, prev: p.last[k], dir: p.dir, dirOK: p.dirOK, alts: p.alts, begin: dstate{p.dir, p.dirOK, p.alts}}
+	f := frame{kind: k, cond: l + 1, prev: p.last[k], dir: p.dir, dirOK: p.dirOK, alts: p.alts, begin: dstate{p.dir, p.dirOK, p.alts},
+		outer: p.mk, hasOuter: k != kAndOr}
 	if k == kGroup {
 		f.cond = 0
 		if l > 0 {
@@ -1878,6 +1922,9 @@ func (p *parser) pop() {
 	f := p.frames[l]
 	p.frames = p.frames[:l]
 	p.last[f.kind] = f.prev
+	if f.hasOuter {
+		p.mk = f.outer
+	}
 	p.res.frames += len(f.names)
 	for _, n := range f.names {
 		p.forget(n)
@@ -1984,8 +2031,8 @@ func (p *parser) forget(name string) {
 	if name == "IFS" {
 		p.res.ifs = true
 	}
-	delete(p.vars, name)
-	p.dyn[name] = true
+	p.delVar(name)
+	p.setDyn(name, true)
 	if p.dyn[nameref+name] {
 		p.forgetAll()
 	}
@@ -1993,11 +2040,9 @@ func (p *parser) forget(name string) {
 
 // forgetAll makes every variable unknown, as unset $n may unset any.
 func (p *parser) forgetAll() {
-	p.res.ifs = true     // IFS among them: bash may split differently (#224)
-	if len(p.vars) > 0 { // clear walks the map's whole capacity
-		clear(p.vars)
-	}
-	p.dyn[allVars] = true
+	p.res.ifs = true // IFS among them: bash may split differently (#224)
+	p.clearVars("")  // clear walks the map's whole capacity
+	p.setDyn(allVars, true)
 }
 
 // forgetWord forgets the variable w names: NAME or NAME[i]. A name stele
@@ -2118,13 +2163,13 @@ func (p *parser) declare(cmd string, args []word, wrapped bool) {
 		switch {
 		case attr || ref:
 			// Not forget: declaring a nameref sets no other variable.
-			delete(p.vars, n)
-			p.dyn[n] = true
+			p.delVar(n)
+			p.setDyn(n, true)
 			if attr {
-				p.dyn[sticky+n] = true
+				p.setDyn(sticky+n, true)
 			}
 			if ref {
-				p.dyn[nameref+n] = true
+				p.setDyn(nameref+n, true)
 			}
 		case a.assign != "" && wrapped && a.split:
 			p.forget(a.assign)
