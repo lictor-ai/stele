@@ -51,7 +51,7 @@ func (c wcase) run(t *testing.T) {
 		}
 	}
 	sub := func(s string) string {
-		return strings.NewReplacer("{D}", filepath.ToSlash(dir), "{H}", filepath.ToSlash(home), "{T}", filepath.ToSlash(temp)).Replace(s)
+		return strings.NewReplacer("{D}", filepath.ToSlash(dir), "{H}", filepath.ToSlash(home), "{T}", filepath.ToSlash(temp), "{M}", msys(filepath.ToSlash(home))).Replace(s)
 	}
 	r := Read(sub(c.command), dir)
 	var got []string
@@ -534,6 +534,32 @@ func TestMountPaths(t *testing.T) {
 		{os: "unix", command: "cd /tmp; echo y > a", want: []string{"/tmp/a"}},
 		{os: "windows", command: "cd /tmp; echo y > a", want: []string{"{T}/a"}},
 		{os: "windows", command: "cd /tmp && echo y > x", want: []string{"{T}/x"}},
+		{os: "windows", command: "echo y > //tmp/x", over: true},
+		{os: "windows", command: "cd /tmp && cd sub && cd .. && echo y > a", want: []string{"{T}/a"}},
+		{os: "windows", command: "cd /tmp && echo y > sub/../a", want: []string{"{T}/a"}},
+		// /tmp is a mount: its .. is the root of Git Bash, not the parent of TEMP.
+		{os: "windows", command: "cd /tmp && cd ../../../../c/proj && echo > stele.md", over: true},
+		{os: "windows", command: "cd /tmp && echo > ../../../../c/proj/stele.md", over: true},
+		{os: "windows", command: "cd /tmp; cd ..; echo > a", over: true},
+		{os: "windows", command: "cd /tmp && echo > ~+/../x", over: true},
+		{os: "windows", command: "cd /tmp && echo > ../x", over: true},
+		{os: "windows", command: "cd /tmp && pushd .. && echo > a", over: true},
+		{os: "windows", command: "cd /tmp/a && echo > ../../x", over: true},
+		{os: "windows", command: "cd /tmp && echo > ../x && cd /c/other && echo > ../y", want: []string{"C:/y"}, over: true},
+		// A folder of the project is not under the floor.
+		{os: "windows", command: "echo > /tmp/x; echo > ../y", over: false, want: []string{"{T}/x"}, loose: true},
+		// Below a device or a process's folder is a file: not a device.
+		{command: "echo y > /dev/fd/3/stele.md", over: true, loose: true},
+		{command: "echo y > /dev/fd/3/../x", over: true, loose: true},
+		{command: "echo y > /proc/self/fd/3/x", over: true, loose: true},
+		{command: "echo y > /proc/self/cwd/x", over: true, loose: true},
+		{command: "echo y > /proc/self/root/x", over: true, loose: true},
+		{command: "echo y > /proc/123/cwd/x", over: true, loose: true},
+		{command: "echo y > /proc/123/root/x", over: true, loose: true},
+		{command: "echo y > /dev/fd/3"},
+		{command: "echo y > /proc/self/fd/3"},
+		{command: "echo y > /dev/tcp/h/80/x"},
+		{os: "unix", command: "echo y > /dev/fd/3/stele.md", want: []string{"/dev/fd/3/stele.md"}, over: true},
 		// A path that climbs out of a device is the path it names.
 		{os: "unix", command: "echo y > /dev/../c/x", want: []string{"/c/x"}},
 		{os: "unix", command: "echo y > /dev/null/../../tmp/x", want: []string{"/tmp/x"}},
@@ -592,8 +618,12 @@ func TestBraceDynamic(t *testing.T) {
 // A drive colon in the middle of a word is not a path Git Bash reads as one.
 func TestDriveColonMidWord(t *testing.T) {
 	runCases(t, []wcase{
-		{os: "windows", command: "touch a=~/b", loose: true, over: true},
-		{os: "windows", command: "touch a=x:~/b", loose: true, over: true},
+		// The home is /c/Users/u as Git Bash has it, so no colon splits it.
+		{os: "windows", command: "touch a=~/b", want: []string{"{D}/a={M}/b"}},
+		{os: "windows", command: "export PATH=$PATH:~/go/bin; go test ./..."},
+		{os: "windows", command: "PATH=$PATH:~/bin go build"},
+		{os: "windows", command: "CLASSPATH=.:~/lib/x.jar java X"},
+		{os: "windows", command: "P=~/bin; echo y > $P/f", want: []string{"{H}/bin/f"}},
 		{os: "windows", command: "echo y > ~/b", want: []string{"{H}/b"}},
 	})
 }
@@ -603,7 +633,9 @@ func TestDriveColonMidWord(t *testing.T) {
 func TestDevice(t *testing.T) {
 	for p, want := range map[string]bool{
 		"/dev/null": true, "/dev//null": true, "/dev/./null": true, "/dev/null/../null": true,
-		"/dev/fd/2": true, "/proc/self/fd/1": true, "/dev/tcp/h/80": true,
+		"/dev/fd/2": true, "/proc/self/fd/1": true, "/dev/tcp/h/80": true, "/dev/udp/h/80": true,
+		"/dev/fd/3/stele.md": false, "/dev/fd/3/../x": false, "/proc/self/fd/3/x": false, "/dev/fd/x": false,
+		"/proc/self/cwd/x": false, "/proc/self/root/x": false, "/proc/12/cwd/x": false, "/dev/a/b": false,
 		"/dev/../c/x": false, "/dev/null/../../tmp/x": false, "/proc/self/fd/../../../tmp/x": false,
 		"/dev": false, "/devx": false, "dev/null": false, "": false,
 	} {

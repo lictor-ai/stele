@@ -107,6 +107,15 @@ func (p *parser) tilde(w *word, k tildeKind) (s string, ok bool) {
 	return "", false
 }
 
+// msys is the folder p, native to Windows, as Git Bash writes it: C:\Users\u is
+// /c/Users/u. A path with no drive is returned as it is.
+func msys(p string) string {
+	if len(p) < 2 || !letter(p[0]) || p[1] != ':' || len(p) > 2 && p[2] != '\\' && p[2] != '/' {
+		return p
+	}
+	return "/" + strings.ToLower(p[:1]) + strings.ReplaceAll(p[2:], "\\", "/")
+}
+
 // tail finishes a word read, or one of the words its braces stand for: it
 // notes the assignment, expands the tilde, and writes the glob's pattern.
 func (p *parser) tail(w *word) {
@@ -185,14 +194,10 @@ func (p *parser) valueTildes(w *word, end int) {
 			p.res.over = true
 			return
 		}
-		if windows && len(s) >= 2 && s[1] == ':' {
-			// A drive colon in the middle of a word is a character Git Bash writes
-			// under another name: a value after a : asks, a word that is a path does
-			// when it is used as one.
-			if l.at > end+1 {
-				p.res.over = true
-			}
-			w.driveMid = true
+		if windows {
+			// Git Bash has the home and the folder as /c/Users/u, not C:\Users\u: a
+			// value is a path list or a name, and a colon in it would split it.
+			s = msys(s)
 		}
 		reps = append(reps, rep{l.at, n, s})
 	}

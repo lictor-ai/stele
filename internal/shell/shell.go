@@ -228,6 +228,7 @@ type results struct {
 	// Brace expansion (D117): the words and bytes brace expansion wrote, in all, and
 	// the work it did, a cost tests bound.
 	braced, braceBytes, braceWork int
+	tmp                           string // TEMP, once /tmp was placed there: a path from it must not climb out (D117)
 	noBrace                       bool // the command may turn brace expansion off: set +B, set +o braceexpand (D117)
 }
 
@@ -384,6 +385,29 @@ func Abs(dir, word string) (string, bool) {
 
 // abs is Abs for a command, its cost counted in r.
 func abs(dir, word string, r *results) (string, bool) {
+	p, ok := absIn(dir, word, r)
+	if !ok || r.tmp == "" {
+		return p, ok
+	}
+	// A folder that came from the /tmp mapping has a floor: Git Bash's /tmp is a
+	// mount, its .. is the MSYS root, not the parent of TEMP. A path that starts in
+	// TEMP and ends outside it is not known (D117).
+	pre := dir
+	switch {
+	case len(word) >= 2 && word[0] == '/' && letter(word[1]) && (len(word) == 2 || word[2] == '/'):
+		pre = strings.ToUpper(word[1:2]) + `:\` + word[min(len(word), 3):]
+	case word[0] == '/' || word[0] == '\\', len(word) >= 2 && word[1] == ':':
+		pre = word
+	}
+	pre = strings.ReplaceAll(pre, "/", `\`)
+	if sameOrUnder(pre, r.tmp) && !sameOrUnder(p, r.tmp) {
+		r.over = true
+		return "", false
+	}
+	return p, ok
+}
+
+func absIn(dir, word string, r *results) (string, bool) {
 	if word == "" {
 		return "", false
 	}
@@ -394,13 +418,15 @@ func abs(dir, word string, r *results) (string, bool) {
 			return short(filepath.Clean(strings.ToUpper(word[1:2]) + `:\` + word[min(len(word), 3):]))
 		case len(word) >= 3 && letter(word[0]) && word[1] == ':' && (word[2] == '\\' || word[2] == '/'):
 			return short(filepath.Clean(word))
-		case word[0] == '/' && isTmp(path.Clean(word)):
+		case word[0] == '/' && len(word) > 1 && word[1] != '/' && isTmp(path.Clean(word)):
 			// /tmp is Git for Windows' usertemp mount: the user's temp folder (D117).
 			t := r.env("TEMP")
 			if len(t) < 3 || !letter(t[0]) || t[1] != ':' || !filepath.IsAbs(t) {
 				return "", false
 			}
-			return short(filepath.Clean(t + path.Clean(word)[4:]))
+			base := filepath.Clean(t)
+			r.tmp = base
+			return short(filepath.Clean(base + path.Clean(word)[4:]))
 		case word[0] == '/' || word[0] == '\\', len(word) >= 2 && word[1] == ':':
 			return "", false
 		}
@@ -626,11 +652,8 @@ func letter(c byte) bool { return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' }
 // device reports whether word names a device, not a file.
 func device(word string) bool {
 	// The path is cleaned first: /dev/../etc/x is not a device (D117).
-	if strings.HasPrefix(word, "/") {
-		c := path.Clean(word)
-		if strings.HasPrefix(c, "/dev/") || strings.HasPrefix(c, "/proc/self/fd/") {
-			return true
-		}
+	if strings.HasPrefix(word, "/") && pseudo(path.Clean(word)) == pseudoDevice {
+		return true
 	}
 	if !windows {
 		return false
@@ -644,6 +667,51 @@ func device(word string) bool {
 		return true
 	}
 	return len(base) == 4 && (strings.HasPrefix(base, "COM") || strings.HasPrefix(base, "LPT")) && '1' <= base[3] && base[3] <= '9'
+}
+
+const (
+	pseudoNone   = iota // not a path of /dev or /proc stele reads specially
+	pseudoDevice        // a device: it writes no file
+	pseudoDeep          // a path through one: it names a file, or where a process is
+)
+
+// pseudo classifies the clean path c. A device is /dev/<name>, /dev/fd/N,
+// /dev/tcp/… and /dev/udp/…, and /proc/self/fd/N; a path below one (/dev/fd/3/x,
+// /proc/self/fd/3/x) is the file it names, and /proc/self/cwd and /proc/<pid>/root
+// are other folders than the one they are written in: stele does not place them (D117).
+func pseudo(c string) int {
+	digits := func(s string) bool {
+		return s != "" && strings.Trim(s, "0123456789") == ""
+	}
+	if rest, ok := strings.CutPrefix(c, "/dev/"); ok {
+		switch {
+		case !strings.Contains(rest, "/"):
+			return pseudoDevice
+		case strings.HasPrefix(rest, "tcp/") || strings.HasPrefix(rest, "udp/"):
+			return pseudoDevice
+		case strings.HasPrefix(rest, "fd/") && digits(rest[3:]):
+			return pseudoDevice
+		}
+		return pseudoDeep
+	}
+	if rest, ok := strings.CutPrefix(c, "/proc/"); ok {
+		seg := strings.Split(rest, "/")
+		if seg[0] != "self" && seg[0] != "thread-self" && !digits(seg[0]) || len(seg) < 2 {
+			return pseudoNone
+		}
+		switch seg[1] {
+		case "cwd", "root":
+			return pseudoDeep
+		case "fd":
+			switch {
+			case len(seg) == 3 && digits(seg[2]) && seg[0] == "self":
+				return pseudoDevice
+			case len(seg) > 2:
+				return pseudoDeep
+			}
+		}
+	}
+	return pseudoNone
 }
 
 // setsNoglob reports whether the script may set noglob, which stops bash

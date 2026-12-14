@@ -3,6 +3,7 @@ package shell
 import (
 	"maps"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -228,7 +229,6 @@ type word struct {
 	lit    []lit
 	braced bool
 	alts   []word
-	driveMid bool // on Windows, a home or folder with a drive colon was put into the word after its first character (D117)
 	// dyn are the raw ranges of the expansions stele cannot read, while braces are read.
 	dyn    [][2]int
 	nameAt []int // where a { follows an unbraced variable name: text indexes
@@ -3036,6 +3036,9 @@ func (p *parser) add(w word, k Kind) {
 	if w.procsub || device(w.text) {
 		return
 	}
+	if !w.dynamic && strings.HasPrefix(w.text, "/") && pseudo(path.Clean(w.text)) == pseudoDeep {
+		p.res.over = true // /dev/fd/3/x, /proc/self/cwd/x: not a path stele places
+	}
 	if w.glob && !w.dynamic {
 		matches, ok := p.glob(w)
 		if !ok {
@@ -3064,7 +3067,7 @@ func (p *parser) add(w word, k Kind) {
 		// A removal or an in-place edit acts only on files that exist: a pattern
 		// that matched none is no write.
 		creates := k == Redirect || k == Tee || k == Create || k == Copy
-		if !w.dynamic && (w.glob && creates || unplacedAbs(w.text) || w.driveMid) {
+		if !w.dynamic && (w.glob && creates || unplacedAbs(w.text)) {
 			p.res.over = true
 		}
 		return
