@@ -14,15 +14,44 @@ import "slices"
 // folders each branch ended in, as the branch ends (else, elif, ;;), and at its
 // end they are joined (joined).
 
-// cd reads a cd or pushd, and reports whether it named a relative folder.
-func (p *parser) cd(pushd bool, args []word) bool {
-	rel := true
-	if a := operands(args, nil); len(a) == 1 {
-		t := a[0].text
-		rel = !(t != "" && (t[0] == '/' || t[0] == '~' || windows && (t[0] == '\\' || len(t) >= 2 && letter(t[0]) && t[1] == ':')))
+// dstate is a place the commands may be in: the folders, and whether they are known.
+type dstate struct {
+	dir  string
+	ok   bool
+	alts []string
+}
+
+// closeCompound closes the frame at, an if, a loop or a case, and puts a
+// redirection written after it at where the frame began, as for a group:
+// bash opens it before the body runs.
+func (p *parser) closeCompound(at, base int) {
+	if at <= base {
+		return
 	}
-	p.cdTo(pushd, args)
-	return rel
+	f := p.frames[at-1]
+	p.closeTo(at, base)
+	if f.cd && f.kind != kSub {
+		p.post = postState{true, p.dir, p.dirOK, p.alts, p.since}
+		p.dir, p.dirOK, p.alts = f.begin.dir, f.begin.ok, f.begin.alts
+	}
+}
+
+// fallsInto is called at ;;, ;& or ;;& of the case at: after the last two the
+// next arm may run in the folder this one ended in as well as in the one the
+// case began in.
+func (p *parser) fallsInto(op string, at, base int) {
+	end, eok := p.here()
+	p.branch(at, base, false)
+	if op == ";;" || at <= base || !p.frames[at-1].cd {
+		return
+	}
+	f := &p.frames[at-1]
+	from, fok := f.origin()
+	if !eok || !fok {
+		p.lost()
+		return
+	}
+	p.setCands(append(slices.Clone(from), end...))
 }
 
 // here is where the commands are now: the folders, and whether they are known.
@@ -134,7 +163,7 @@ func (p *parser) joined(f *frame) {
 		// The folders the body began in again were not the ones it was read in:
 		// asked about unless it went to the same folders, or only to full paths
 		// and nothing but its first lap is read in another folder than it ends in.
-		if f.iter || f.rel && !f.dead && !(sok && eok && sameDirs(start, end)) {
+		if f.iter || !f.dead && !(sok && eok && sameDirs(start, end)) {
 			p.res.over = true
 		}
 	}
@@ -145,7 +174,7 @@ func (p *parser) joined(f *frame) {
 	} else {
 		p.setCands(f.outs)
 	}
-	p.moved(f.rel) // it may itself be in a branch that may not run
+	p.moved() // it may itself be in a branch that may not run
 }
 
 // leaves is called for exit, return, break and continue: the branch it is in
@@ -166,7 +195,7 @@ func (p *parser) leaves(what string) {
 		}
 		break
 	}
-	if what != "break" && what != "continue" {
+	if what != "break" && what != "continue" && what != "return" {
 		return
 	}
 	for i := len(p.frames) - 1; i >= 0; i-- {
@@ -175,9 +204,11 @@ func (p *parser) leaves(what string) {
 			continue
 		}
 		here, ok := p.here()
-		f.take(here, ok)
-		if start, sok := f.origin(); what == "continue" && !(ok && sok && sameDirs(here, start)) {
-			f.iter = true
+		if what != "return" {
+			f.take(here, ok)
+		}
+		if start, sok := f.origin(); !(ok && sok && sameDirs(here, start)) {
+			f.iter = true // read after the folder changed: the next lap, or the code after, is in another one
 		}
 		return
 	}

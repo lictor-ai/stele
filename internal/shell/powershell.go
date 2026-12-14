@@ -203,10 +203,11 @@ type psLexer struct {
 	// conds are the blocks open that may not run (D111); condOpen is, for each
 	// block open, whether it is one of them; closed is the last of them to
 	// close, which an else, elseif, catch or finally goes on; seq numbers them.
-	conds    []psCond
-	condOpen []bool
-	closed   psClosed
-	seq      int
+	conds     []psCond
+	condOpen  []bool
+	closed    psClosed
+	groups    int  // groups open: a block that starts a statement in one is a method's argument, .ForEach({ … })
+	argBlocks bool // a method's arguments: a block in them runs for each element, .ForEach({ … })
 }
 
 // job is the job the block being read is in.
@@ -352,7 +353,9 @@ func (l *psLexer) statements(inGroup bool) []psStmt {
 		case c == '(' || (c == '@' && i+1 < len(s) && s[i+1] == '('):
 			array := c == '@'
 			l.i += 1 + btoi(array)
+			l.groups++
 			g := l.statements(true)
+			l.groups--
 			for i := range g {
 				g[i].grp = true
 			}
@@ -705,7 +708,7 @@ func psMemberSubs(members string, nest int, t *psTok) {
 		t.deep = true
 		return
 	}
-	l := &psLexer{s: members, nest: nest + 1, inherit: true}
+	l := &psLexer{s: members, nest: nest + 1, inherit: true, argBlocks: true}
 	t.subs = append(t.subs, l.statements(false)...)
 }
 
@@ -968,6 +971,10 @@ type psReader struct {
 	// chains are the blocks that may not run the statement being read is in,
 	// outermost first (D111).
 	chains []*psBranches
+	// pconds and pcont are the blocks, and whether it goes on an if or a try, of the
+	// statement whose groups and substitutions are being read.
+	pconds []psCond
+	pcont  bool
 }
 
 // start is the state of a process older than the command (D104). Code stele

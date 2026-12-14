@@ -116,12 +116,12 @@ type frame struct {
 	// started, and for an if, where a branch that is not taken goes on.
 	outs    []string
 	bad     bool
-	dead    bool // the branch being read ended in exit, return, break or continue
-	hasElse bool // an if with an else
-	armOpen bool // a case arm is being read
-	dflt    bool // a case with a * arm
-	rel     bool // a cd in it was to a relative path
-	iter    bool // a loop: a continue read in another folder than the start
+	dead    bool   // the branch being read ended in exit, return, break or continue
+	hasElse bool   // an if with an else
+	armOpen bool   // a case arm is being read
+	dflt    bool   // a case with a * arm
+	iter    bool   // a loop: a break, continue or return read after the folder changed
+	begin   dstate // where it began, as it was read: a redirection of the whole is placed there
 	cond    int
 	prev    int // the frame of this kind it hides, as in last
 	names   []string
@@ -406,7 +406,7 @@ func (p *parser) list(term string) {
 					}
 				case cases[n-1] == casePattern && t.w.text == "esac":
 					cases = cases[:n-1]
-					p.closeTo(p.last[kCase], base)
+					p.closeCompound(p.last[kCase], base)
 				}
 				continue
 			}
@@ -425,7 +425,7 @@ func (p *parser) list(term string) {
 					if n > 0 {
 						cases = cases[:n-1]
 					}
-					p.closeTo(p.last[kCase], base)
+					p.closeCompound(p.last[kCase], base)
 					continue
 				case "function":
 					p.funcNext, fnName = true, true
@@ -491,9 +491,9 @@ func (p *parser) list(term string) {
 							p.push(kLoop) // for, select
 						}
 					case "done":
-						p.closeTo(p.last[kLoop], base)
+						p.closeCompound(p.last[kLoop], base)
 					case "fi":
-						p.closeTo(p.last[kIf], base)
+						p.closeCompound(p.last[kIf], base)
 					case "then":
 						p.thenAt(p.last[kIf], base)
 					case "else", "elif":
@@ -527,10 +527,7 @@ func (p *parser) list(term string) {
 					prevPipe = false
 					cases[n-1] = casePattern
 					p.afterOp(";")
-					if at := p.last[kCase]; t.op == ";&" && at > base && p.frames[at-1].cd {
-						p.lost() // the next arm runs in the folder this one ended in
-					}
-					p.branch(p.last[kCase], base, false)
+					p.fallsInto(t.op, p.last[kCase], base)
 					continue
 				case st == caseHead:
 					continue
@@ -1456,8 +1453,8 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 	switch name(words[0]) {
 	case "cd", "pushd":
 		if !inPipe {
-			rel := p.cd(name(words[0]) == "pushd", args)
-			p.moved(rel)
+			p.cd(name(words[0]) == "pushd", args)
+			p.moved()
 		}
 	case "popd":
 		if !inPipe {
@@ -1830,7 +1827,7 @@ func (p *parser) assign(w word) {
 func (p *parser) push(k int) {
 	p.res.frames++
 	l := len(p.frames)
-	f := frame{kind: k, cond: l + 1, prev: p.last[k], dir: p.dir, dirOK: p.dirOK, alts: p.alts}
+	f := frame{kind: k, cond: l + 1, prev: p.last[k], dir: p.dir, dirOK: p.dirOK, alts: p.alts, begin: dstate{p.dir, p.dirOK, p.alts}}
 	if k == kGroup {
 		f.cond = 0
 		if l > 0 {
@@ -1854,7 +1851,7 @@ func (p *parser) pop() {
 	}
 	if f.cd && f.kind == kAndOr {
 		p.maybeMoved(&f)
-		p.moved(f.rel)
+		p.moved()
 	} else if f.cd {
 		p.joined(&f)
 	}
@@ -1894,11 +1891,10 @@ func (p *parser) subshell(g *frame) {
 
 // moved records a cd in the innermost frame that may not run, but for a
 // function's body, whose end puts the directory back.
-func (p *parser) moved(rel bool) {
+func (p *parser) moved() {
 	if l := len(p.frames); l > 0 {
 		if c := p.frames[l-1].cond; c > 0 && !p.frames[c-1].fn {
 			p.frames[c-1].cd = true
-			p.frames[c-1].rel = p.frames[c-1].rel || rel
 		}
 	}
 }
@@ -2177,7 +2173,7 @@ func assignOp(s string) bool {
 // matching stele does not follow (see globOpts) leave the directory unknown:
 // bash's cd then fails or is given more than a folder, and the commands after
 // it run elsewhere (#225). So does a cd given more than one word.
-func (p *parser) cdTo(pushd bool, args []word) {
+func (p *parser) cd(pushd bool, args []word) {
 	args = operands(args, nil)
 	if len(args) != 1 || args[0].dynamic || args[0].text == "-" || pushd && rotates(args[0].text) {
 		p.dirOK = false

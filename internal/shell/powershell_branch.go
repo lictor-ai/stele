@@ -3,7 +3,12 @@ package shell
 import (
 	"slices"
 	"strings"
+	"sync/atomic"
 )
+
+// psSeq numbers the blocks and chains of every lexer: a block read out of a word
+// or a string is in the chain of the statement it is in.
+var psSeq atomic.Int64
 
 // A change of folder in a block that may not run, or may run more than once
 // (D111, #253): if, elseif, else, switch, foreach, for, while, do, try, catch,
@@ -49,7 +54,13 @@ func (l *psLexer) classify(toks []psTok) (psCond, bool) {
 			break
 		}
 	}
+	for h < len(toks) && toks[h].kind == psWordK && !toks[h].quoted && len(toks[h].text) > 1 && toks[h].text[0] == ':' {
+		h++ // :outer foreach (…) { … }: a label
+	}
 	if h >= len(toks) {
+		if len(toks) == 0 && (l.argBlocks || l.groups > 0) {
+			return psCond{id: int(psSeq.Add(1)), chain: int(psSeq.Add(1)), touch: true, over: true}, true // .ForEach({ … })
+		}
 		return psCond{}, false
 	}
 	t := toks[h]
@@ -68,25 +79,45 @@ func (l *psLexer) classify(toks []psTok) (psCond, bool) {
 		c.touch = true
 	case w == "catch", w == "finally":
 		cont, c.touch = true, true
-	case w == "while", w == "for", w == "foreach", w == "until", w == "do", w == "switch", w == "trap",
-		w == "foreach-object", w == "where-object", w == "%", w == "?", w == "where":
+	case w == "foreach-object", w == "%", w == "foreach":
+		// -Begin and -End run once, -Process once for each input.
+		if h+1 < len(toks) && oneShot(toks[len(toks)-1]) {
+			return psCond{}, false
+		}
+		c.touch, c.over = true, true
+	case w == "while", w == "for", w == "until", w == "do", w == "switch", w == "trap",
+		w == "where-object", w == "?", w == "where":
 		c.touch, c.over = true, true
 	case t.param:
+		if oneShot(t) {
+			return psCond{}, false
+		}
 		c.touch, c.over = true, true // ForEach-Object -Begin {…} -Process {…}
 	default:
 		return psCond{}, false
 	}
-	l.seq++
-	c.id = l.seq
+	c.id = int(psSeq.Add(1))
 	if cont && l.closed.valid && l.closed.depth == l.depth && l.closed.cond.touch == c.touch {
 		c.chain = l.closed.cond.chain
 		c.over = l.closed.cond.over
 	} else {
-		l.seq++
-		c.chain = l.seq
+		c.chain = int(psSeq.Add(1))
 	}
 	l.closed.valid = false
 	return c, true
+}
+
+// oneShot reports whether t is -Begin or -End, the blocks of ForEach-Object that
+// run once, as PowerShell takes any prefix of a parameter's name.
+func oneShot(t psTok) bool {
+	if t.kind != psWordK || !t.param || t.quoted {
+		return false
+	}
+	w := strings.ToLower(t.text)
+	if i := strings.IndexByte(w, ':'); i > 0 {
+		w = w[:i]
+	}
+	return len(w) > 1 && (strings.HasPrefix("-begin", w) || strings.HasPrefix("-end", w))
 }
 
 // closeCond is called as a block closes, after the depth is lowered.
@@ -144,8 +175,9 @@ func sameStacks(a, b psStacks) bool {
 			return false
 		}
 	}
-	return a.cur == b.cur && a.base == b.base && a.unk == b.unk && a.defExists == b.defExists &&
-		a.pushedU == b.pushedU && a.pushedN == b.pushedN && a.curKnown == b.curKnown
+	// What the stacks hold, not how they were got to it: a push and its pop leave
+	// them as they were (the flags are joined in merge).
+	return a.cur == b.cur && a.base == b.base && a.unk == b.unk
 }
 
 // sameDir and the like report whether two states place a relative path alike.
@@ -174,19 +206,28 @@ type psBranches struct {
 
 // sync is called before a statement is read: it follows the blocks the statement
 // is in, those it left, and those it entered.
-func (p *psReader) sync(st psStmt) {
-	n := len(st.conds)
+func (p *psReader) sync(st psStmt, conds []psCond, cont bool) {
+	n := len(conds)
 	i := 0
-	for i < n && i < len(p.chains) && p.chains[i].id == st.conds[i].chain {
+	for i < n && i < len(p.chains) && p.chains[i].id == conds[i].chain {
 		i++
 	}
 	keep := i
-	if i == n && len(p.chains) > n && continues(st.toks) {
+	if i == n && len(p.chains) > n && cont {
 		keep++ // } else {: the blocks before it are one with it
 	}
 	p.joinTo(keep)
+	if leavesBlock(st.toks) {
+		// A break, continue, return or throw after the state changed: what follows
+		// it, a later lap or the code after, is read in another state than it runs in.
+		for _, c := range p.chains {
+			if c.over && c.cur == p.cur && !p.snap().same(c.s0) {
+				p.res.over = true
+			}
+		}
+	}
 	for j := 0; j < n; j++ {
-		cd := st.conds[j]
+		cd := conds[j]
 		if j >= len(p.chains) {
 			p.chains = append(p.chains, &psBranches{id: cd.chain, block: cd.id, touch: cd.touch, over: cd.over, s0: p.snap(), cur: p.cur, started: true})
 			continue
@@ -216,15 +257,26 @@ func continues(toks []psTok) bool {
 	return false
 }
 
-// note sees whether a touch chain has moved anything so far.
+// leavesBlock reports whether a statement is break, continue, return, throw or exit.
+func leavesBlock(toks []psTok) bool {
+	if len(toks) == 0 || toks[0].kind != psWordK || toks[0].quoted {
+		return false
+	}
+	switch strings.ToLower(toks[0].text) {
+	case "break", "continue", "return", "throw", "exit":
+		return true
+	}
+	return false
+}
+
+// note sees whether a try has moved anything so far: it may stop at any
+// statement, so every state it passed through goes on after it. A loop's body is
+// read in the state it starts in, and what goes on after it is where it ends.
 func (p *psReader) note(c *psBranches) {
-	if !c.touch {
+	if !c.touch || c.over {
 		return
 	}
 	if s := p.snap(); !s.same(c.s0) {
-		if !c.changed && c.over {
-			p.res.over = true // a later lap, or arm, reads its paths in another folder
-		}
 		c.changed = true
 		if n := len(c.outs); n == 0 || !c.outs[n-1].same(s) {
 			c.outs = append(c.outs, s) // a state it passed through: the block may stop there
@@ -264,6 +316,19 @@ func (p *psReader) joinTo(n int) {
 			c.outs = append(c.outs, p.snap())
 		}
 		p.note(c)
+		if c.over {
+			// A loop, a switch, a trap: the state is the start or where a lap ended,
+			// and where it ended is not where the next lap or arm was read.
+			differ := false
+			for _, o := range c.outs {
+				differ = differ || !o.same(c.s0)
+			}
+			if differ {
+				p.res.over = true
+				p.merge(append(c.outs, c.s0))
+			}
+			continue
+		}
 		if c.touch {
 			if c.changed {
 				p.merge(append(c.outs, c.s0))
@@ -294,6 +359,12 @@ func (p *psReader) merge(states []psSnap) {
 	}
 	if dirs && nets && stks {
 		p.restore(states[0])
+		for _, s := range states[1:] {
+			p.stk.defExists = p.stk.defExists || s.stk.defExists
+			p.stk.pushedU = p.stk.pushedU || s.stk.pushedU
+			p.stk.pushedN = p.stk.pushedN || s.stk.pushedN
+			p.stk.curKnown = p.stk.curKnown && s.stk.curKnown
+		}
 		return
 	}
 	if !dirs {

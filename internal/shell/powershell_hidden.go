@@ -2,6 +2,7 @@ package shell
 
 import (
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -140,10 +141,24 @@ func (p *psReader) statement(st psStmt) {
 		p.async++
 		defer func() { p.async-- }()
 	}
-	if !st.inh && !st.grp {
-		p.sync(st)
+	// The blocks that may not run the statement is in (D111). A statement read out
+	// of a word, a string or a group is read where the statement it is in is: its
+	// own blocks are in the chains of that one, and end with it.
+	keep := -1
+	switch {
+	case st.grp:
+		p.sync(st, st.conds, p.pcont || continues(st.toks))
+	case st.inh:
+		p.sync(st, append(slices.Clone(p.pconds), st.conds...), p.pcont || continues(st.toks))
+	default:
+		p.pconds, p.pcont = st.conds, continues(st.toks)
+		p.sync(st, st.conds, p.pcont)
+		keep = len(p.chains)
 	}
 	p.prologue(st)
+	if keep >= 0 {
+		p.joinTo(keep)
+	}
 	p.read(st)
 }
 
