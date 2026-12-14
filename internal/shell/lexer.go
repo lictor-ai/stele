@@ -107,13 +107,24 @@ const (
 // frame is a body being read. Its assignments are recorded in names, in the
 // innermost frame that may not run: cond, an index plus one.
 type frame struct {
-	kind  int
-	head  bool // a while or until whose do is still to come
-	fn    bool // a function's body: its cd is undone at its end
-	cd    bool // a cd ran in it: the directory is unknown at its end
-	cond  int
-	prev  int // the frame of this kind it hides, as in last
-	names []string
+	kind int
+	head bool // a while or until whose do is still to come
+	fn   bool // a function's body: its cd is undone at its end
+	cd   bool // a cd ran in it: the directory is unknown at its end
+	// A branch's (D111): the folders its branches ended in, the ones that go on
+	// after it; bad when one is not known. dir, dirOK and alts are where it
+	// started, and for an if, where a branch that is not taken goes on.
+	outs    []string
+	bad     bool
+	dead    bool   // the branch being read ended in exit, return, break or continue
+	hasElse bool   // an if with an else
+	armOpen bool   // a case arm is being read
+	dflt    bool   // a case with a * arm
+	iter    bool   // a loop: a break, continue or return read after the folder changed
+	begin   dstate // where it began, as it was read: a redirection of the whole is placed there
+	cond    int
+	prev    int // the frame of this kind it hides, as in last
+	names   []string
 
 	// A group's: where its assignments start in log, the directory it
 	// started in, and whether it is in a pipeline; seq is the number its
@@ -389,9 +400,13 @@ func (p *parser) list(term string) {
 				case !t.w.plain():
 				case cases[n-1] == caseHead && t.w.text == "in":
 					cases[n-1] = casePattern
+				case cases[n-1] == casePattern && t.w.text == "*":
+					if at := p.last[kCase]; at > base {
+						p.frames[at-1].dflt = true
+					}
 				case cases[n-1] == casePattern && t.w.text == "esac":
 					cases = cases[:n-1]
-					p.closeTo(p.last[kCase], base)
+					p.closeCompound(p.last[kCase], base)
 				}
 				continue
 			}
@@ -410,7 +425,7 @@ func (p *parser) list(term string) {
 					if n > 0 {
 						cases = cases[:n-1]
 					}
-					p.closeTo(p.last[kCase], base)
+					p.closeCompound(p.last[kCase], base)
 					continue
 				case "function":
 					p.funcNext, fnName = true, true
@@ -476,11 +491,13 @@ func (p *parser) list(term string) {
 							p.push(kLoop) // for, select
 						}
 					case "done":
-						p.closeTo(p.last[kLoop], base)
+						p.closeCompound(p.last[kLoop], base)
 					case "fi":
-						p.closeTo(p.last[kIf], base)
+						p.closeCompound(p.last[kIf], base)
+					case "then":
+						p.thenAt(p.last[kIf], base)
 					case "else", "elif":
-						p.branch(p.last[kIf], base)
+						p.branch(p.last[kIf], base, t.w.text == "else")
 					}
 					continue
 				}
@@ -498,6 +515,9 @@ func (p *parser) list(term string) {
 				switch st := cases[n-1]; {
 				case st == casePattern && t.op == ")":
 					cases[n-1] = caseBody
+					if at := p.last[kCase]; at > base {
+						p.frames[at-1].armOpen = true
+					}
 					c.reset()
 					continue
 				case st == casePattern && (t.op == "(" || t.op == "|" || t.op == "\n"):
@@ -507,7 +527,7 @@ func (p *parser) list(term string) {
 					prevPipe = false
 					cases[n-1] = casePattern
 					p.afterOp(";")
-					p.branch(p.last[kCase], base)
+					p.fallsInto(t.op, p.last[kCase], base)
 					continue
 				case st == caseHead:
 					continue
@@ -1445,6 +1465,11 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 		// A return outside a function is an error that goes on.
 		if !inPipe && (name(words[0]) == "exit" || len(p.bodies) > 0) {
 			p.exits()
+			p.leaves(name(words[0]))
+		}
+	case "break", "continue":
+		if !inPipe {
+			p.leaves(name(words[0]))
 		}
 	case "export", "local", "declare", "readonly", "typeset":
 		p.declare(name(words[0]), args, wrapped)
@@ -1802,7 +1827,7 @@ func (p *parser) assign(w word) {
 func (p *parser) push(k int) {
 	p.res.frames++
 	l := len(p.frames)
-	f := frame{kind: k, cond: l + 1, prev: p.last[k]}
+	f := frame{kind: k, cond: l + 1, prev: p.last[k], dir: p.dir, dirOK: p.dirOK, alts: p.alts, begin: dstate{p.dir, p.dirOK, p.alts}}
 	if k == kGroup {
 		f.cond = 0
 		if l > 0 {
@@ -1826,8 +1851,9 @@ func (p *parser) pop() {
 	}
 	if f.cd && f.kind == kAndOr {
 		p.maybeMoved(&f)
+		p.moved()
 	} else if f.cd {
-		p.dirOK = false
+		p.joined(&f)
 	}
 	if f.kind == kGroup && f.piped {
 		p.subshell(&f)
@@ -1894,7 +1920,7 @@ func (p *parser) closeTo(at, base int) {
 
 // branch starts another branch of frame at, at else, elif or ;;: what the
 // branch before assigned is unknown in it.
-func (p *parser) branch(at, base int) {
+func (p *parser) branch(at, base int, last bool) {
 	if at <= base {
 		return
 	}
@@ -1907,9 +1933,7 @@ func (p *parser) branch(at, base int) {
 		p.forget(n)
 	}
 	f.names = f.names[:0]
-	if f.cd {
-		p.dirOK = false
-	}
+	p.endBranch(f, last)
 }
 
 // Keys of parser.dyn that are not variable names (#189).

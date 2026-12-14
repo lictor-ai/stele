@@ -209,7 +209,7 @@ func TestPowerShellJobOwnFolder(t *testing.T) {
 		{"a cd to a variable first", `Start-Job { cd $d; Set-Content a.go x }`, asks, nil},
 		{"a cd to a folder that is not there", `Start-Job { cd {A}/nonexist; Set-Content a.go x }`, asks, nil},
 		{"a write before the cd", `Start-Job { Set-Content a.go x; cd {A} }`, asks, nil},
-		{"the cd is in a nested block", `Start-Job { if ($true) { cd {A} }; Set-Content a.go x }`, jobWant{[]string{"{A}/a.go"}, false}, nil},
+		{"the cd is in a nested block", `Start-Job { if ($true) { cd {A} }; Set-Content a.go x }`, asks, nil}, // the block may not run (D111)
 		{"the caller's cd is not it", `cd {A}; Start-Job { Set-Content a.go x }`, asks, nil},
 		// The .NET folder is its own.
 		{"the location is not the .NET folder", `Start-Job { cd {A}; [IO.File]::WriteAllText('a.go','x') }`, asks, nil},
