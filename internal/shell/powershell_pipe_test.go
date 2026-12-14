@@ -63,6 +63,18 @@ func TestPowerShellCallBlockPiped(t *testing.T) {
 		{"-End, a block in a later statement", `1..3 | % -Begin { cd sub } -Process { $_ } -End { cd .. }; Get-Item . | Select -First 1; Set-Content x y`, stkAt("x")},
 		{"-End and a pipe in a group", `1..3 | % -Begin { cd sub } -Process { $_ } -End { cd .. } -Foo (Get-Item . | Select -First 1); Set-Content x y`, stkAt("x")},
 
+		// PowerShell maps positional blocks by what else is named: each is a loop that may be stopped.
+		{"-Begin, a positional, a positional", `1..3 | % -Begin { } { cd .. } { }; Set-Content x y`, stkAsks},
+		{"-Begin, a positional", `1..3 | % -Begin { } { cd .. }; Set-Content x y`, stkAsks},
+		{"-Begin, two positionals, Select", `1..3 | % -Begin { } { $_ } { cd sub } | Select-Object -First 1; Set-Content x y`, stkAsks},
+		{"-End, two positionals", `1..3 | % -End { } { cd sub } { cd .. }; Set-Content x y`, stkAsks},
+		{"four positionals", `1..3 | % { } { $_ } { cd sub } { }; Set-Content x y`, stkAsks},
+		{"four positionals, the fourth", `1..3 | % { } { $_ } { } { cd sub } | Select -First 1; Set-Content x y`, stkAsks},
+		{"positionals, a ; in a block", `1..3 | % { Write-Host a; Write-Host b } { Write-Host c; $_ } { cd sub; 1; cd .. } | Select -First 1; Set-Content x y`, stkAsks},
+		{"positionals that move nothing", `1..3 | % { } { $_ } { } { }; Set-Content x y`, stkAt("x")},
+		{"-Begin, a positional, that move nothing", `1..3 | % -Begin { } { $_ } { }; Set-Content x y`, stkAt("x")},
+		{"a block after a new statement", "1..3 | % -Begin { } -Process { $_ }\n{ cd sub }\nSet-Content x y", stkAt("sub/x")},
+
 		// A local Invoke-Command runs once, in place, as & does.
 		{"Invoke-Command, Select -First", `Invoke-Command { cd sub; 1; cd .. } | Select-Object -First 1; Set-Content x y`, stkAsks},
 		{"Invoke-Command -ScriptBlock", `Invoke-Command -ScriptBlock { cd sub; 1; cd .. } | Select-Object -First 1; Set-Content x y`, stkAsks},

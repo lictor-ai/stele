@@ -211,6 +211,12 @@ type psLexer struct {
 	// follow the blocks (#262). A ;, a newline, && , || and the | itself end the element.
 	elem       []*psPipe
 	elemGroups int
+	elemDepth  int // the block depth the element is at: a ; in a block of it does not end it
+	// feElem is set while the element is a ForEach-Object, at group depth feGroups: a block that
+	// starts with no word before it is one of its positional blocks.
+	feElem     bool
+	feGroups   int
+	feDepth    int
 	groups    int  // groups open: a block that starts a statement in one is a method's argument, .ForEach({ … })
 	argBlocks bool // a method's arguments: a block in them runs for each element, .ForEach({ … })
 }
@@ -325,7 +331,7 @@ func (l *psLexer) statements(inGroup bool) []psStmt {
 			end(false)
 			l.i += 2
 		case c == '|':
-			if l.groups == l.elemGroups {
+			if l.groups == l.elemGroups && l.depth <= l.elemDepth {
 				out := !neverStops(s[i+1:]) // } | Select-Object -First 1: it may stop the block
 				for _, pp := range l.elem {
 					pp.out = out

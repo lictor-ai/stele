@@ -38,9 +38,6 @@ type psCond struct {
 	// once is a block of & or . that runs once and to its end, unless it is piped
 	// to a command that stops it: it is then read as a try is, from pipe.out.
 	once bool
-	// pos numbers the blocks of ForEach-Object written one after another with no
-	// parameter: the third is -End, which runs once, unless the pipeline stops it.
-	pos int
 	// pipe is set when the block is followed by a |, and leaves is set for a
 	// method's block: the body may be left at any statement, by a break or
 	// continue in a function it calls, or by a command downstream that stops it.
@@ -61,16 +58,12 @@ type psClosed struct {
 // classify says whether the block opened after the words toks may not run, or
 // runs more than once.
 func (l *psLexer) classify(toks []psTok, job *psJob) (psCond, bool) {
-	if len(toks) == 0 && len(l.elem) > 0 && l.groups == l.elemGroups && l.closed.valid && l.closed.depth == l.depth && l.closed.cond.pos > 0 {
-		// % { … } { … } { … }: the next block of the same ForEach-Object.
-		c := psCond{id: int(psSeq.Add(1)), chain: int(psSeq.Add(1)), touch: true, pipe: &psPipe{}, pos: l.closed.cond.pos + 1}
-		if c.pos >= 3 {
-			c.once = true
-		} else {
-			c.over = true
-		}
+	if len(toks) == 0 && l.feElem && l.groups == l.feGroups {
+		// % { … } { … } { … }, % -Begin { … } { … }: a positional block of a ForEach-Object. PowerShell
+		// takes the first as -Begin and the last as -End, the others as -Process, but a named
+		// -Begin or -End moves them, so each is read as a loop that the pipeline may stop.
 		l.closed.valid = false
-		return c, true
+		return psCond{id: int(psSeq.Add(1)), chain: int(psSeq.Add(1)), touch: true, over: true, pipe: &psPipe{}}, true
 	}
 	h := 0
 	for i, t := range toks {
@@ -112,6 +105,7 @@ func (l *psLexer) classify(toks []psTok, job *psJob) (psCond, bool) {
 		// stops them (#262): the block is left partway only when pipe.out is set.
 		c.touch, c.once = true, true
 	case w == "foreach-object", w == "%", w == "foreach":
+		l.feElem, l.feGroups, l.feDepth = true, l.groups, l.depth
 		// -Begin and -End run once, -Process once for each input.
 		if h+1 < len(toks) && oneShot(toks[len(toks)-1]) {
 			if !endBlock(toks[len(toks)-1]) {
@@ -121,9 +115,6 @@ func (l *psLexer) classify(toks []psTok, job *psJob) (psCond, bool) {
 			break
 		}
 		c.touch, c.over = true, true
-		if len(toks) == h+1 {
-			c.pos = 1
-		}
 	case w == "while", w == "for", w == "until", w == "do", w == "switch", w == "trap",
 		w == "where-object", w == "?", w == "where":
 		c.touch, c.over = true, true
@@ -166,8 +157,11 @@ func oneShot(t psTok) bool {
 
 // endElem ends the pipeline element a block closed in.
 func (l *psLexer) endElem() {
-	if l.groups <= l.elemGroups {
+	if l.groups <= l.elemGroups && l.depth <= l.elemDepth {
 		l.elem = nil
+	}
+	if l.groups <= l.feGroups && l.depth <= l.feDepth {
+		l.feElem = false
 	}
 }
 
@@ -193,8 +187,8 @@ func (l *psLexer) closeCond() {
 	}
 	m := len(l.conds)
 	l.closed = psClosed{valid: true, depth: l.depth, cond: l.conds[m-1]}
-	if len(l.elem) == 0 || l.groups < l.elemGroups {
-		l.elem, l.elemGroups = nil, l.groups
+	if len(l.elem) == 0 || l.groups < l.elemGroups || l.depth < l.elemDepth {
+		l.elem, l.elemGroups, l.elemDepth = nil, l.groups, l.depth
 	}
 	if l.groups == l.elemGroups {
 		l.elem = append(l.elem, l.conds[m-1].pipe)
