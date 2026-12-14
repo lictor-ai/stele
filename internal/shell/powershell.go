@@ -3,6 +3,7 @@ package shell
 import (
 	"encoding/base64"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -3062,9 +3063,19 @@ func (p *psReader) addTok(t psTok, k Kind, literal bool) {
 	if device(v) {
 		return
 	}
-	if p.loc != "" && !p.useNet && !filepath.IsAbs(psPath(v)) {
+	if !windows {
+		if u := strings.ReplaceAll(v, `\`, "/"); strings.HasPrefix(u, "/") && pseudo(path.Clean(u)) == pseudoDeep {
+			p.res.unknown++
+			p.res.over = true // /dev/fd/3/x, /proc/self/cwd/x: files and folders stele does not place (D117, D118)
+			return
+		}
+	}
+	if pv := psPath(v); p.loc != "" && !p.useNet && !filepath.IsAbs(pv) && (!psRootRel(pv) || strings.HasPrefix(pv, string(filepath.Separator))) {
 		// After cd env: or the like, a relative path is an item there.
 		p.setItem(p.loc, v)
+		if strings.HasPrefix(pv, string(filepath.Separator)) {
+			p.res.over = true // \x: the root of a drive that is no disk, or of a disk the location is not on (D118)
+		}
 		if p.loc != "env" && p.loc != "variable" {
 			p.res.unknown++ // HKLM:\…: no file stele can place
 		}
@@ -3536,12 +3547,23 @@ func (p *psReader) abs(v string) (string, bool) {
 	if filepath.IsAbs(v) {
 		return short(filepath.Clean(v))
 	}
-	if strings.HasPrefix(v, string(filepath.Separator)) || (len(v) >= 2 && v[1] == ':') {
-		return "", false
+	rooted := psRootRel(v)
+	if !rooted && (strings.HasPrefix(v, string(filepath.Separator)) || (len(v) >= 2 && v[1] == ':')) {
+		return "", false // not on Windows: a:b is a name there
 	}
 	dir, known := p.dir, p.dirOK
 	if p.useNet {
 		dir, known = p.net, p.netOK // .NET does not read ~, and its folder is the process's
+	}
+	if rooted && strings.HasPrefix(v, `\\`) {
+		p.res.over = true // \\host with no share: not a path stele reads (D118)
+		return "", false
+	}
+	if rooted && (!known || p.async > 0) && !(p.persist && !known && (p.useNet || p.dirSess)) {
+		// \x and C:x are placed by the drive of the location, which is not
+		// known: a path the hook cannot place asks. A session's own causes are
+		// asked as they are, below and in unplaced (D104, D118).
+		p.res.over = true
 	}
 	if !known || p.async > 0 {
 		if !known && !p.useNet && p.dirSess {
@@ -3562,7 +3584,44 @@ func (p *psReader) abs(v string) (string, bool) {
 			p.deferred = true // placed where it is written; moving the folder after it asks
 		}
 	}
+	if rooted {
+		return p.rooted(dir, v)
+	}
 	return join(dir, v, p.res)
+}
+
+// psRootRel reports whether v is a path on Windows that is neither absolute
+// nor relative to the location alone: \x and /x, from the root of the
+// location's drive (or its UNC share), and C:x, from the last location on
+// drive C (D118). On Unix / is absolute and C:x a name.
+func psRootRel(v string) bool {
+	if !windows || filepath.IsAbs(v) {
+		return false
+	}
+	return strings.HasPrefix(v, string(filepath.Separator)) || len(v) >= 2 && v[1] == ':' && letter(v[0])
+}
+
+// rooted places the root-relative or drive-relative path v, against dir, a
+// known location. \x is on dir's drive or share; C:x is relative to dir on
+// the same drive, and on another is relative to a location stele does not
+// know, unless the command set it: it asks.
+func (p *psReader) rooted(dir, v string) (string, bool) {
+	vol := filepath.VolumeName(dir)
+	if vol == "" {
+		p.res.over = true
+		return "", false
+	}
+	if strings.HasPrefix(v, string(filepath.Separator)) {
+		return short(vol + filepath.Clean(v))
+	}
+	if !strings.EqualFold(v[:2], vol) {
+		p.res.over = true // that drive's last location: not known (D118)
+		return "", false
+	}
+	if v[2:] == "" {
+		return short(dir)
+	}
+	return join(dir, v[2:], p.res)
 }
 
 // psRooted reports whether a path names its folder, or one that is no
