@@ -25,10 +25,12 @@ type cdFlow struct {
 }
 
 // missing reports whether the folder is not known because a cd failed.
-func (p *parser) missing() bool { return !p.dirOK && p.dir == missingDir }
+// It is also the state when a cd in a && or || list, or the folders it may
+// have left (D110), were not known, or too many.
+func (p *parser) missing() bool { return !p.dirOK && (p.dir == missingDir || len(p.alts) > 0) }
 
 // lost makes the folder not known, as after a failed cd.
-func (p *parser) lost() { p.dir, p.dirOK = missingDir, false }
+func (p *parser) lost() { p.dir, p.dirOK, p.alts = missingDir, false, nil }
 
 // chain is called at && or || read after l frames are open: a command that
 // is not the first after the first || may not be run when the cd failed, so an
@@ -76,7 +78,14 @@ func (p *parser) exits() {
 	}
 	l := len(p.frames)
 	if l == f.depth || l == f.depth+1 && p.frames[l-1].kind == kGroup {
+		if len(p.alts) > 0 {
+			p.lost() // the folder named is one of several: not followed
+			return
+		}
 		p.dir, p.dirOK = f.dir, f.ok
+		if i := f.depth - 1; i >= 0 && i < len(p.frames) && p.frames[i].kind == kAndOr {
+			p.frames[i].cd = false // what follows ran only after every cd in the list went (D110)
+		}
 		p.flow = cdFlow{}
 	}
 }

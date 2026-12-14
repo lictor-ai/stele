@@ -36,6 +36,12 @@ type parser struct {
 	// to where the commands after it run (D109).
 	flow cdFlow
 
+	// alts are the other folders the commands may run in, after a cd in a
+	// && or || list that may not have run, when the list ended (D110): dir and
+	// they are each one it may be, and a target is placed under each. Only
+	// with dirOK; never mutated in place, so a copy is a slice header.
+	alts []string
+
 	heredocs []heredoc // pending, read at the next newline
 
 	// A function body runs only when the function is called: its cd does not
@@ -73,6 +79,7 @@ type postState struct {
 	on    bool
 	dir   string
 	dirOK bool
+	alts  []string
 	since int
 }
 
@@ -80,7 +87,7 @@ type postState struct {
 // after the group again.
 func (p *parser) unpost() {
 	if p.post.on {
-		p.dir, p.dirOK, p.since = p.post.dir, p.post.dirOK, p.post.since
+		p.dir, p.dirOK, p.alts, p.since = p.post.dir, p.post.dirOK, p.post.alts, p.post.since
 		p.post.on = false
 	}
 }
@@ -115,6 +122,7 @@ type frame struct {
 	seq   int
 	dir   string
 	dirOK bool
+	alts  []string
 	piped bool
 }
 
@@ -124,6 +132,7 @@ type body struct {
 	braces int
 	dir    string
 	dirOK  bool
+	alts   []string
 }
 
 // The states of a case … esac being read.
@@ -142,6 +151,7 @@ type heredoc struct {
 	pre   bool
 	dir   string
 	dirOK bool
+	alts  []string
 	since int
 }
 
@@ -408,7 +418,7 @@ func (p *parser) list(term string) {
 				case "{":
 					switch {
 					case p.funcNext:
-						p.bodies = append(p.bodies, body{p.braces, p.dir, p.dirOK})
+						p.bodies = append(p.bodies, body{p.braces, p.dir, p.dirOK, p.alts})
 						p.funcNext = false
 						p.push(kBody)
 						p.frames[len(p.frames)-1].fn = true
@@ -418,7 +428,7 @@ func (p *parser) list(term string) {
 					default:
 						p.push(kGroup)
 						g := &p.frames[len(p.frames)-1]
-						g.start, g.dir, g.dirOK, g.piped = len(p.log), p.dir, p.dirOK, prevPipe
+						g.start, g.dir, g.dirOK, g.alts, g.piped = len(p.log), p.dir, p.dirOK, p.alts, prevPipe
 						g.seq = p.res.seq + 1
 					}
 					p.braces++
@@ -426,7 +436,7 @@ func (p *parser) list(term string) {
 				case "}":
 					p.braces--
 					if b := len(p.bodies); b > 0 && p.bodies[b-1].braces == p.braces {
-						p.dir, p.dirOK = p.bodies[b-1].dir, p.bodies[b-1].dirOK
+						p.dir, p.dirOK, p.alts = p.bodies[b-1].dir, p.bodies[b-1].dirOK, p.bodies[b-1].alts
 						p.bodies = p.bodies[:b-1]
 					}
 					at := max(p.last[kGroup], p.last[kBody])
@@ -436,8 +446,8 @@ func (p *parser) list(term string) {
 						if !g.piped { // else undone as it closed
 							p.ended = &g
 						}
-						p.post = postState{true, p.dir, p.dirOK, p.since}
-						p.dir, p.dirOK = g.dir, g.dirOK
+						p.post = postState{true, p.dir, p.dirOK, p.alts, p.since}
+						p.dir, p.dirOK, p.alts = g.dir, g.dirOK, g.alts
 						if p.since == 0 || g.seq < p.since {
 							p.since = g.seq
 						}
@@ -528,12 +538,12 @@ func (p *parser) list(term string) {
 					}
 					p.funcNext = false
 				}
-				dir, ok, flow := p.dir, p.dirOK, p.flow
+				dir, ok, alts, flow := p.dir, p.dirOK, p.alts, p.flow
 				p.flow = cdFlow{}
 				p.push(kSub)
 				p.list(")")
 				p.pop()
-				p.dir, p.dirOK, p.flow = dir, ok, flow // a subshell's cd stays in it
+				p.dir, p.dirOK, p.alts, p.flow = dir, ok, alts, flow // a subshell's cd stays in it
 			case "((":
 				p.funcNext = false
 				p.skipArith(false)
@@ -559,6 +569,8 @@ func (p *parser) list(term string) {
 				case t.op == "&&" || t.op == "||":
 					if !top {
 						p.push(kAndOr)
+						a := &p.frames[len(p.frames)-1]
+						a.dir, a.dirOK, a.alts = p.dir, p.dirOK, p.alts // where the cd, if any, starts
 					}
 				case top && (t.op == ";" || t.op == "&" || t.op == "\n"):
 					p.pop() // the list ends
@@ -814,7 +826,7 @@ func (p *parser) redirect(fd string) token {
 			}
 		}
 		p.heredocs = append(p.heredocs, heredoc{delim: delim, strip: t.op == "<<-", expand: !quoted,
-			pre: p.post.on, dir: p.dir, dirOK: p.dirOK, since: p.since})
+			pre: p.post.on, dir: p.dir, dirOK: p.dirOK, alts: p.alts, since: p.since})
 	}
 	return t
 }
@@ -826,18 +838,18 @@ func (p *parser) redirect(fd string) token {
 func (p *parser) readHeredocs() {
 	pending := p.heredocs
 	p.heredocs = nil
-	dir, ok, since := p.dir, p.dirOK, p.since
-	defer func() { p.dir, p.dirOK, p.since = dir, ok, since }()
+	dir, ok, alts, since := p.dir, p.dirOK, p.alts, p.since
+	defer func() { p.dir, p.dirOK, p.alts, p.since = dir, ok, alts, since }()
 	for _, h := range pending {
 		// A heredoc of a group's own is read in the state from before the
 		// group; one of a command in it, after it (#198).
 		switch {
 		case h.pre:
-			p.dir, p.dirOK, p.since = h.dir, h.dirOK, h.since
+			p.dir, p.dirOK, p.alts, p.since = h.dir, h.dirOK, h.alts, h.since
 		case p.post.on:
-			p.dir, p.dirOK, p.since = p.post.dir, p.post.dirOK, p.post.since
+			p.dir, p.dirOK, p.alts, p.since = p.post.dir, p.post.dirOK, p.post.alts, p.post.since
 		default:
-			p.dir, p.dirOK, p.since = dir, ok, since
+			p.dir, p.dirOK, p.alts, p.since = dir, ok, alts, since
 		}
 		for p.i < len(p.src) && !p.err {
 			end := bodyLineEnd(p.src, p.i, h.expand)
@@ -1211,6 +1223,11 @@ func (p *parser) expand(b *strings.Builder, w *word, name string, quoted bool) {
 			w.dynamic = true
 			return
 		}
+		if len(p.alts) > 0 {
+			p.res.over = true // one of several folders (D110)
+			w.dynamic = true
+			return
+		}
 		v, ok := p.vars[name]
 		if !ok {
 			if p.dyn[allVars] || p.dyn[sourced] {
@@ -1345,12 +1362,12 @@ func (p *parser) hex(n int) int {
 // sub reads the commands of $(…), <(…) or >(…), after the opening paren.
 // They run in a subshell, so their cd does not change this directory.
 func (p *parser) sub() {
-	dir, ok, flow := p.dir, p.dirOK, p.flow
+	dir, ok, alts, flow := p.dir, p.dirOK, p.alts, p.flow
 	p.flow = cdFlow{}
 	p.push(kSub)
 	p.list(")")
 	p.pop()
-	p.dir, p.dirOK, p.flow = dir, ok, flow
+	p.dir, p.dirOK, p.alts, p.flow = dir, ok, alts, flow
 }
 
 // backtick reads `…`: its inside is a command of its own. bash leaves its
@@ -1371,7 +1388,7 @@ func (p *parser) backtick(w *word) {
 		case c == '`':
 			p.i = j + 1
 			w.dynamic = true
-			q := &parser{src: inner.String(), res: p.res, vars: p.vars, dyn: p.dyn, fold: p.fold, dir: p.dir, dirOK: p.dirOK, depth: p.depth, since: p.since}
+			q := &parser{src: inner.String(), res: p.res, vars: p.vars, dyn: p.dyn, fold: p.fold, dir: p.dir, dirOK: p.dirOK, alts: p.alts, depth: p.depth, since: p.since}
 			q.push(kSub)
 			q.list("")
 			q.pop()
@@ -1391,6 +1408,18 @@ func (p *parser) backtick(w *word) {
 // pipeline or in the background, whose cd changes nothing here.
 func (p *parser) finish(c *command, inPipe bool) {
 	defer c.reset()
+	if !p.dirOK && len(p.alts) > 0 {
+		p.lost() // the folders were lost since the list ended
+	}
+	if len(p.alts) == 0 {
+		p.finishIn(c, inPipe)
+		return
+	}
+	p.finishEach(c, inPipe)
+}
+
+// finishIn is finish in the folder p.dir.
+func (p *parser) finishIn(c *command, inPipe bool) {
 	p.piped = inPipe
 	defer func() { p.piped = false }()
 	for _, r := range c.redirs {
@@ -1647,7 +1676,7 @@ func (p *parser) eval(args []word, inPipe bool) {
 		return
 	}
 	p.res.readIFS(b.String())
-	q := &parser{src: b.String(), res: p.res, vars: p.vars, dyn: p.dyn, fold: p.fold, dir: p.dir, dirOK: p.dirOK, depth: p.depth, since: p.since}
+	q := &parser{src: b.String(), res: p.res, vars: p.vars, dyn: p.dyn, fold: p.fold, dir: p.dir, dirOK: p.dirOK, alts: p.alts, depth: p.depth, since: p.since}
 	if !inPipe {
 		// What it assigns in a body here is unknown at the body's end. Its
 		// list closes every frame it opens, so q.last ends as p.last began
@@ -1655,7 +1684,7 @@ func (p *parser) eval(args []word, inPipe bool) {
 		// moved them.
 		q.frames, q.last, q.log = p.frames, p.last, p.log
 		defer func() {
-			p.dir, p.dirOK, p.frames, p.log = q.dir, q.dirOK, q.frames, q.log
+			p.dir, p.dirOK, p.alts, p.frames, p.log = q.dir, q.dirOK, q.alts, q.frames, q.log
 			if q.flow.failed && !p.flow.failed {
 				p.flow = cdFlow{failed: true, at: len(p.frames)} // a cd that failed in it
 			}
@@ -1795,7 +1824,9 @@ func (p *parser) pop() {
 	for _, n := range f.names {
 		p.forget(n)
 	}
-	if f.cd {
+	if f.cd && f.kind == kAndOr {
+		p.maybeMoved(&f)
+	} else if f.cd {
 		p.dirOK = false
 	}
 	if f.kind == kGroup && f.piped {
@@ -1829,7 +1860,7 @@ func (p *parser) subshell(g *frame) {
 		p.forget(n)
 	}
 	p.log = p.log[:start]
-	p.dir, p.dirOK = g.dir, g.dirOK
+	p.dir, p.dirOK, p.alts = g.dir, g.dirOK, g.alts
 }
 
 // moved records a cd in the innermost frame that may not run, but for a
