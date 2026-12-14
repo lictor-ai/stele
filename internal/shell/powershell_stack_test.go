@@ -91,7 +91,7 @@ func TestPowerShellNamedStacks(t *testing.T) {
 		stkSame("two names", `Push-Location sub -StackName s; Push-Location ..\sub2 -StackName t; Pop-Location -StackName s; Set-Content a x`, stkAt("a")),
 		stkSame("two names, the other", `Push-Location sub -StackName s; Push-Location ..\sub2 -StackName t; Pop-Location -StackName s; Pop-Location -StackName t; Set-Content a x`, stkAt("sub/a")),
 		stkSame("a name popped in the other order", `Push-Location sub -StackName s; Push-Location ..\sub2 -StackName t; Pop-Location -StackName t; Pop-Location -StackName s; Set-Content a x`, stkAt("a")),
-		stkSame("a name and the default one", `Push-Location sub; Push-Location in -StackName s; Pop-Location -StackName s; Pop-Location; Set-Content a x`, stkAt("a")),
+		{"a name and the default one", `Push-Location sub; Push-Location in -StackName s; Pop-Location -StackName s; Pop-Location; Set-Content a x`, stkAt("a"), stkAsks},
 		stkSame("a name, nested", `Push-Location sub -StackName s; Push-Location in -StackName s; Pop-Location -StackName s; Set-Content a x`, stkAt("sub/a")),
 		stkSame("a name, nested twice", `Push-Location sub -StackName s; Push-Location in -StackName s; Pop-Location -StackName s; Pop-Location -StackName s; Set-Content a x`, stkAt("a")),
 	})
@@ -142,7 +142,7 @@ func TestPowerShellSetLocationStackName(t *testing.T) {
 		// "default" with nothing in it is not made current, and is no error.
 		{"default, empty, does not switch", `Push-Location sub -StackName s; Set-Location -StackName s; Set-Location -StackName default; Pop-Location; Set-Content a x`, stkAt("a"), stkAsks},
 		{"default, with a location, does", `Push-Location sub; Push-Location ..\sub2 -StackName s; Set-Location -StackName s; Set-Location -StackName default; Pop-Location; Set-Content a x`, stkAt("a"), stkAsks},
-		{"s, with a location, switches back", `Push-Location sub; Push-Location ..\sub2 -StackName s; Set-Location -StackName s; Pop-Location; Set-Content a x`, stkAt("sub/a"), stkAt("sub/a")},
+		{"s, with a location, switches back", `Push-Location sub; Push-Location ..\sub2 -StackName s; Set-Location -StackName s; Pop-Location; Set-Content a x`, stkAt("sub/a"), stkAsks},
 	})
 }
 
@@ -288,5 +288,78 @@ func TestPowerShellStacksKeepD106(t *testing.T) {
 		stkSame("a missing folder, named, popped", `Push-Location nonexist -StackName s; Pop-Location -StackName s; Set-Content a.go y`, stkAsks),
 		stkSame("a missing folder, named, then another stack", `Push-Location sub -StackName t; Push-Location nonexist -StackName s; Pop-Location -StackName s; Pop-Location -StackName t; Set-Content a.go y`, stkAsks),
 		stkSame("a missing folder on one stack, none on the other", `Push-Location nonexist -StackName s; Push-Location sub -StackName t; Pop-Location -StackName t; Set-Content a.go y`, stkAsks),
+	})
+}
+
+// Pop-Location takes its -StackName as a wildcard: 'a?' pops ab, 'def*' pops
+// default, two matches fail (checked in 5.1). Which stack is not followed, so a
+// pop with a wildcard in its name asks. Set-Location takes the name as it is.
+func TestPowerShellStackNameWildcard(t *testing.T) {
+	cwd := stkDirs(t)
+	runStkCases(t, cwd, []stkCase{
+		stkSame("*", `Push-Location sub -StackName ab; Pop-Location -StackName a*; Set-Content x y`, stkAsks),
+		stkSame("?", `Push-Location sub -StackName ab; Pop-Location -StackName 'a?'; Set-Content x y`, stkAsks),
+		stkSame("[", `Push-Location sub -StackName ab; Pop-Location -StackName 'a[b]'; Set-Content x y`, stkAsks),
+		stkSame("default*", `Push-Location sub; Push-Location in -StackName ab; Pop-Location -StackName 'def*'; Set-Content x y`, stkAsks),
+		stkSame("more than one match", `Push-Location sub -StackName ab; Push-Location in -StackName ac; Pop-Location -StackName 'a*'; Set-Content x y`, stkAsks),
+		stkSame("popd", `pushd sub -StackName ab; popd -StackName a*; Set-Content x y`, stkAsks),
+		stkSame("nothing written", `Push-Location sub -StackName ab; Pop-Location -StackName a*`, stkAt()),
+		// A push takes the name as it is: a* is a stack of its own.
+		stkSame("a push", `Push-Location sub -StackName 'a*'; Set-Content x y`, stkAt("sub/x")),
+		// Set-Location does not use wildcards: it fails, and the stack stays.
+		{"Set-Location", `Push-Location sub -StackName ab; Set-Location -StackName 'a*'; Pop-Location; Set-Content x y`, stkAt("sub/x"), stkAsks},
+	})
+}
+
+// PowerShell keeps the default stack once it was pushed to, emptied, and
+// Set-Location -StackName default switches to it; a named stack is gone.
+func TestPowerShellDefaultStackStays(t *testing.T) {
+	cwd := stkDirs(t)
+	runStkCases(t, cwd, []stkCase{
+		{"the default stack, emptied", `Push-Location sub; Pop-Location; Push-Location sub -StackName s; Set-Location -StackName s; Set-Location -StackName default; Pop-Location; Set-Content x y`, stkAt("sub/x"), stkAsks},
+		{"the default stack, never pushed to", `Push-Location sub -StackName s; Set-Location -StackName s; Set-Location -StackName default; Pop-Location; Set-Content x y`, stkAt("x"), stkAsks},
+		{"a named stack, emptied", `Push-Location sub -StackName s; Pop-Location -StackName s; Push-Location sub -StackName t; Set-Location -StackName t; Set-Location -StackName s; Pop-Location; Set-Content x y`, stkAt("x"), stkAsks},
+		{"pushed with the name", `Push-Location sub -StackName default; Pop-Location -StackName default; Push-Location sub -StackName s; Set-Location -StackName s; Set-Location -StackName default; Pop-Location; Set-Content x y`, stkAt("sub/x"), stkAsks},
+	})
+}
+
+// In a session the unnamed stack may be a named one an earlier call made
+// current, until the command makes one current itself.
+func TestPowerShellSessionUnnamedStack(t *testing.T) {
+	cwd := stkDirs(t)
+	runStkCases(t, cwd, []stkCase{
+		{"a named push, an unnamed push, a named pop", `Push-Location sub -StackName s; Push-Location ..\sub2; Pop-Location -StackName s; Set-Content x y`, stkAt("x"), stkAsks},
+		{"an unnamed push, a named push, an unnamed pop", `Push-Location sub; Push-Location ..\sub2 -StackName s; Pop-Location; Set-Content x y`, stkAt("x"), stkAsks},
+		{"a named push, an unnamed pop", `Push-Location sub -StackName s; Push-Location ..\sub2 -StackName t; Pop-Location; Set-Content x y`, stkAt("sub2/x"), stkAsks},
+		stkSame("made current by the command", `Push-Location sub -StackName s; Set-Location -StackName s; Push-Location ..\sub2; Pop-Location -StackName s; Set-Content x y`, stkAt("sub/x")),
+		stkSame("made current, then an unnamed pop", `Push-Location sub -StackName s; Set-Location -StackName s; Push-Location ..\sub2; Pop-Location; Set-Content x y`, stkAt("sub/x")),
+		{"made current after an unnamed push", `Push-Location sub; Push-Location ..\sub2 -StackName s; Set-Location -StackName s; Pop-Location; Set-Content x y`, stkAt("sub/x"), stkAsks},
+		stkSame("the same stack both ways", `Push-Location sub; Push-Location ..\sub2; Pop-Location; Pop-Location; Set-Content x y`, stkAt("x")),
+		stkSame("named both ways", `Push-Location sub -StackName s; Push-Location ..\sub2 -StackName s; Pop-Location -StackName s; Set-Content x y`, stkAt("sub/x")),
+	})
+}
+
+// A pop that is not known in a session returns to a folder that is not known,
+// and a cd to a full path names it again, as D106's does.
+func TestPowerShellSessionPopThenCd(t *testing.T) {
+	cwd := stkDirs(t)
+	abs := filepath.Join(cwd, "sub2")
+	runStkCases(t, cwd, []stkCase{
+		stkSame("popd, then an absolute cd", `popd; cd `+abs+`; Set-Content x y`, stkAt("sub2/x")),
+		stkSame("a named pop, then an absolute cd", `Pop-Location -StackName s; Set-Location `+abs+`; Set-Content x y`, stkAt("sub2/x")),
+		{"popd, then a relative cd", `popd; cd sub2; Set-Content x y`, stkAt("sub2/x"), stkAsks},
+		// A path that depends on what an earlier call set still asks.
+		{"a path an earlier call may have set", `Set-Content $o y; popd; cd ` + abs + `; Set-Content x y`, stkAt("sub2/x"), stkWant{[]string{"sub2/x"}, true}},
+		{"after it, a path an earlier call may have set", `popd; cd ` + abs + `; Set-Content $o y; Set-Content x y`, stkAt("sub2/x"), stkWant{[]string{"sub2/x"}, true}},
+	})
+}
+
+// A script block run here pushes on the stacks of this process.
+func TestPowerShellStackScriptBlock(t *testing.T) {
+	cwd := stkDirs(t)
+	runStkCases(t, cwd, []stkCase{
+		stkSame("& { pushd }", `& { pushd sub }; popd; Set-Content a x`, stkAt("a")),
+		stkSame(". { pushd }", `. { pushd sub }; popd; Set-Content a x`, stkAt("a")),
+		stkSame("& { popd }", `pushd sub; & { popd }; Set-Content a x`, stkAt("a")),
 	})
 }

@@ -2384,7 +2384,8 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 		case popSess:
 			// An earlier call may have pushed: where it returns is not known, and
 			// is one an earlier call set (D108).
-			p.dirOK, p.dirSess = false, true
+			// An absolute cd after it names the folder again, as after D106's.
+			p.dirOK, p.dirSess, p.dirMissing = false, true, true
 		default:
 			p.dirOK, p.dirMissing = false, true
 		}

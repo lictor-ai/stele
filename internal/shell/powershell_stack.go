@@ -28,6 +28,15 @@ type psStacks struct {
 	// unk is set once stele cannot say which stack a push or a pop used, or what
 	// the stacks hold: code it cannot read, a name it cannot read, past the cap.
 	unk bool
+	// defExists is set once a push went to the default stack: PowerShell keeps
+	// it when it is emptied, so Set-Location -StackName default switches to it,
+	// where an emptied named stack is gone.
+	defExists bool
+	// In a session, the unnamed stack may be a named one an earlier call made
+	// current, until the command makes one current itself: pushedU and pushedN
+	// are set by a push to the unnamed stack and to a named one, curKnown by a
+	// Set-Location -StackName that made a stack current.
+	pushedU, pushedN, curKnown bool
 }
 
 // newStacks are the stacks of a process: a new one, as Codex starts for each
@@ -45,7 +54,7 @@ type popResult int
 const (
 	popOK      popResult = iota // it returned to a location stele has
 	popNone                     // the stack is empty: it fails, and the location stays
-	popSess                     // an earlier call may have pushed to the stack
+	popSess                     // an earlier call may have pushed to the stack, or made it current
 	popUnknown                  // which stack, or what it held, is not known
 )
 
@@ -74,6 +83,14 @@ func (s *psStacks) push(name string, nameOK bool, e psLoc) (key string, ok bool)
 		s.unk = true
 		return "", false
 	}
+	if name == "" {
+		s.pushedU = true
+	} else {
+		s.pushedN = true
+	}
+	if k == stkDefault {
+		s.defExists = true
+	}
 	if _, has := s.m[k]; !has && len(s.m) >= maxStacks {
 		s.unk = true
 		return "", false
@@ -99,8 +116,18 @@ func (s *psStacks) pop(name string, nameOK bool) (psLoc, popResult) {
 		s.unk = true
 		return psLoc{}, popUnknown
 	}
+	if nameOK && strings.ContainsAny(name, "*?[") {
+		// Pop-Location takes the name as a wildcard: 'a?' pops ab, 'def*' pops
+		// default, and two matches fail. Which stack is not followed.
+		s.unk = true
+		return psLoc{}, popUnknown
+	}
 	if s.unk {
 		return psLoc{}, popUnknown
+	}
+	if s.base && !s.curKnown && (name == "" && s.pushedN || name != "" && s.pushedU) {
+		// The unnamed stack may be the named one: not known which was pushed to.
+		return psLoc{}, popSess
 	}
 	st := s.m[k]
 	if n := len(st); n > 0 {
@@ -127,8 +154,12 @@ func (s *psStacks) current(name string, nameOK bool) {
 		return
 	}
 	k := strings.ToLower(name)
-	if len(s.m[k]) > 0 {
-		s.cur = k
+	if len(s.m[k]) > 0 || k == stkDefault && s.defExists && !s.base {
+		if s.base && !s.curKnown && s.pushedU {
+			s.unk = true // what the unnamed pushes went to is not known
+			return
+		}
+		s.cur, s.curKnown = k, true
 		return
 	}
 	if s.base {
