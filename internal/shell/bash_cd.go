@@ -1,0 +1,115 @@
+package shell
+
+// A cd to a folder that is not there fails and the folder stays (D109, #246).
+// The reader looks at the disk as it does for PowerShell (D106). What runs
+// after a failed cd depends on how it is joined to it: after && it does not,
+// after ; a newline or & it does, after || it does but for an exit.
+
+// missingDir stands for the folder when it is not known because a cd to a
+// folder that is not there failed: a relative path is placed nowhere, and asks.
+// It is set only with dirOK false, so no path is ever built from it.
+const missingDir = "\x00missing"
+
+// cdFlow is a cd to a folder that is not there, read and not yet followed to
+// where the commands after it run. The parser keeps the folder as if it had
+// succeeded, which is where what follows && runs; the folder where what
+// follows ; or || runs is not known (missingDir).
+type cdFlow struct {
+	failed bool // a cd that fails was read, in this list
+	at     int  // frames open when it was read: the list ends when they close to it
+	armed  bool // a || followed it
+	saved  bool // dir and ok are the folder had it succeeded, to go back to at an exit
+	dir    string
+	ok     bool
+	depth  int // frames open after the ||
+}
+
+// missing reports whether the folder is not known because a cd failed.
+func (p *parser) missing() bool { return !p.dirOK && p.dir == missingDir }
+
+// lost makes the folder not known, as after a failed cd.
+func (p *parser) lost() { p.dir, p.dirOK = missingDir, false }
+
+// chain is called at && or || read after l frames are open: a command that
+// is not the first after the first || may not be run when the cd failed, so an
+// exit after it does not end the failure.
+func (f *cdFlow) chain(op string, l int) {
+	if f.saved && (op == "&&" || op == "||") && l == f.depth {
+		f.saved = false
+	}
+}
+
+// afterOp follows a failed cd across the operator op just read, which has
+// pushed or popped its frame. After && the next command is skipped, so the
+// folder it runs in is the one named. After || it runs in the folder before
+// the cd. At ; a newline, & or ;; of the list the cd is in, what follows runs
+// whether it failed or not: the folder is the one named or not.
+func (p *parser) afterOp(op string) {
+	f := &p.flow
+	if !f.failed {
+		return
+	}
+	switch op {
+	case "||":
+		if !f.armed {
+			f.armed, f.saved = true, true
+			f.dir, f.ok, f.depth = p.dir, p.dirOK, len(p.frames)
+		}
+		p.lost()
+	case ";", "&", "\n", ";;", ";&", ";;&":
+		if len(p.frames) <= f.at {
+			p.lost()
+			p.flow = cdFlow{}
+		}
+	}
+}
+
+// exits is called for an exit, or a return in a function. When it is the whole
+// of what follows the first ||, or in a { … } that follows it, a failed cd ends
+// the command or the function, and what follows runs only after one that went:
+// the folder is the one named. In an if, after && or || within the group, or
+// after other commands joined to it, it may not run, and the folder stays not known.
+func (p *parser) exits() {
+	f := &p.flow
+	if !f.saved {
+		return
+	}
+	l := len(p.frames)
+	if l == f.depth || l == f.depth+1 && p.frames[l-1].kind == kGroup {
+		p.dir, p.dirOK = f.dir, f.ok
+		p.flow = cdFlow{}
+	}
+}
+
+// cdFails reports whether a cd to to, a folder stele can place, fails because
+// it is not there. As for PowerShell (D106) it looks at the disk within the
+// budget of looks, past which the folder is taken as missing; it does not when
+// the command could have made it (an earlier target is it, in it or above it),
+// when a target before was not placed or a script was sourced, for a network
+// path, which it does not look at, or when CDPATH may name another folder: the
+// cd is taken to succeed, as before.
+func (p *parser) cdFails(to string) bool {
+	r := p.res
+	if r.gaveUp() {
+		return true
+	}
+	if r.unknown > 0 || p.dyn[sourced] || networkPath(to) || p.cdpath() {
+		return false
+	}
+	if made, removed := r.madeOrRemoved(to); made {
+		return false
+	} else if removed {
+		return true // the command removed it, or a folder above it
+	}
+	is, known := r.exists(to)
+	return !is || !known
+}
+
+// cdpath reports whether CDPATH is set, which makes bash look for a relative
+// folder in others.
+func (p *parser) cdpath() bool {
+	if _, ok := p.vars["CDPATH"]; ok || p.dyn["CDPATH"] {
+		return true
+	}
+	return p.res.env("CDPATH") != ""
+}

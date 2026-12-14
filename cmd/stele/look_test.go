@@ -40,7 +40,8 @@ func echoes(n int) string {
 
 // A command naming 64 files below a 4 KiB path that is not there looks at
 // the file system a few times a file, not a few times a level (#209): it
-// took 90 s on Windows.
+// took 90 s on Windows. The cd is joined by &&: after ; a folder that is not
+// there asks (D109), and what follows && is placed under it.
 func TestHookDeepMissingPathLooksBounded(t *testing.T) {
 	root := project(t, hookRules)
 	clock(t, time.Now())
@@ -49,12 +50,12 @@ func TestHookDeepMissingPathLooksBounded(t *testing.T) {
 	deep := deepDir((4<<10 - len(root) - 64) / 2)
 
 	start := time.Now()
-	hook(t, bash("cd "+deep+"; "+echoes(1), root, "p1", ""))
+	hook(t, bash("cd "+deep+" && "+echoes(1), root, "p1", ""))
 	one := last()
 	if one.spent {
 		t.Fatalf("one file spent the looks: %d calls, %d steps", one.calls, one.steps)
 	}
-	o, out := hook(t, bash("cd "+deep+"; "+echoes(64), root, "p2", ""))
+	o, out := hook(t, bash("cd "+deep+" && "+echoes(64), root, "p2", ""))
 	t.Logf("64 files below %d levels: %v, %d calls, %d steps", strings.Count(deep, "/")+1, time.Since(start), last().calls, last().steps)
 	if o.HookSpecificOutput.PermissionDecision != "" {
 		t.Errorf("64 plain files were not let through: %s", out)
