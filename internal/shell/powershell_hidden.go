@@ -175,7 +175,8 @@ func (p *psReader) lose() {
 	if p.netDeferred {
 		p.res.over = true
 	}
-	p.stack = nil
+	p.stk = newStacks(p.persist)
+	p.stk.unk = true // it may have pushed or popped (D108)
 }
 
 // opaque notes code stele cannot read, run in this process: it may do what
