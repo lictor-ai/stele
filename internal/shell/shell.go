@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 )
 
 // Kind is how a command touches a file.
@@ -149,7 +150,14 @@ type results struct {
 	conts    int // bytes of line continuations looked past, a cost tests bound
 	cleaned  int // bytes of paths cleaned, a cost tests bound
 	joined   int // bytes of directories copied into paths; maxJoined+1 once spent
-	named    int // bytes of words checked for names Git Bash remaps, a cost tests bound
+	wrote    int // targets added, duplicates too: a nested read in a body that added one wrote a path (D106)
+	// touches are the targets added, in order, up to maxTouches: what a change
+	// of folder may rely on, made or removed (D106).
+	touches   []touch
+	touchFull bool
+	lookDead  bool // a look at the disk timed out, or the looks of the command took too long: no more are made
+	lookSpent time.Duration
+	named     int // bytes of words checked for names Git Bash remaps, a cost tests bound
 	// looked counts the paths the copy checks looked at on disk,
 	// maxDirLooks+1 once spent; dirs holds what each found: a directory or not.
 	looked int
@@ -290,6 +298,12 @@ func (r *results) expand(n int) bool {
 // add adds one target, merging a duplicate. A content write wins over a
 // removal or a copy of the same file.
 func (r *results) add(path string, k Kind) {
+	r.wrote++
+	if len(r.touches) < maxTouches {
+		r.touches = append(r.touches, touch{path, k == Remove})
+	} else {
+		r.touchFull = true
+	}
 	if i, ok := r.seen[path]; ok {
 		if k.Writes() && !r.out[i].Kind.Writes() {
 			r.out[i].Kind = k
@@ -421,9 +435,26 @@ var maxDirLooks = 256
 
 // isDir reports whether path is a directory, for a cp, mv or Copy-Item into
 // it. known is false past maxDirLooks.
-func (r *results) isDir(path string) (dir, known bool) {
-	if d, ok := r.dirs[path]; ok {
+func (r *results) isDir(path string) (dir, known bool) { return r.look(path, isDir) }
+
+// folderExists is how a change of folder looks at the disk; tests replace it.
+var folderExists = isDir
+
+// exists is isDir for a folder a command changes into (D106): the same looks,
+// the same budget.
+func (r *results) exists(path string) (dir, known bool) { return r.look(path, folderExists) }
+
+func (r *results) look(path string, is func(string) bool) (dir, known bool) {
+	key := path
+	if windows {
+		key = strings.ToLower(path) // the file system ignores case
+	}
+	if d, ok := r.dirs[key]; ok {
 		return d, true
+	}
+	if r.lookDead || r.lookSpent >= lookTotal {
+		r.lookDead = true
+		return false, false
 	}
 	if r.looked >= maxDirLooks {
 		r.looked = maxDirLooks + 1
@@ -433,9 +464,85 @@ func (r *results) isDir(path string) (dir, known bool) {
 	if r.dirs == nil {
 		r.dirs = map[string]bool{}
 	}
-	d := isDir(path)
-	r.dirs[path] = d
-	return d, true
+	if lookLimit <= 0 || lookTotal <= 0 { // no time to look (tests)
+		r.lookDead = true
+		return false, false
+	}
+	// A stalled network or mapped drive must not hold the hook past its own
+	// time: a look that takes longer than lookLimit is not known, and is the
+	// last one (D106).
+	done := make(chan bool, 1)
+	go func() { done <- is(path) }()
+	start := time.Now()
+	timer := time.NewTimer(min(lookLimit, lookTotal-r.lookSpent))
+	defer timer.Stop()
+	defer func() { r.lookSpent += time.Since(start) }()
+	select {
+	case d := <-done:
+		r.dirs[key] = d
+		return d, true
+	case <-timer.C:
+		r.lookDead = true
+		return false, false
+	}
+}
+
+// lookLimit is how long a look at the disk may take, and lookTotal how long all
+// of a command's may: the hook has 10 s. Tests change them.
+var (
+	lookLimit = 150 * time.Millisecond
+	lookTotal = time.Second
+)
+
+// gaveUp reports whether a look was not made, or timed out: past the budget, a
+// stall or the total time. What was not looked at is not known, even after a
+// copy that took the same road and went on (D106).
+func (r *results) gaveUp() bool { return r.lookDead || r.looked > maxDirLooks }
+
+// maxTouches caps the targets kept in order for a change of folder to read.
+const maxTouches = 4096
+
+// touch is a target a command added: a path, and whether it removed it.
+type touch struct {
+	path   string
+	remove bool
+}
+
+// madeOrRemoved reports, for a folder the command changes into, what the
+// targets it has so far did to it, the last one deciding: made when a target
+// that is not a removal is the folder, is in it or is a folder above it (a
+// folder that is not there now may be by the time the command changes into
+// it); removed when the folder, or one above it, was removed after. Past
+// maxTouches it is neither known: removed, which asks.
+func (r *results) madeOrRemoved(path string) (made, removed bool) {
+	for _, t := range r.touches {
+		switch {
+		case t.remove && sameOrUnder(path, t.path):
+			made, removed = false, true
+		case !t.remove && (sameOrUnder(t.path, path) || sameOrUnder(path, t.path)):
+			made, removed = true, false
+		}
+	}
+	return made, removed || r.touchFull
+}
+
+// sameOrUnder reports whether p is dir or is in it.
+func sameOrUnder(p, dir string) bool {
+	eq := func(a, b string) bool { return a == b || windows && strings.EqualFold(a, b) }
+	if len(p) < len(dir) {
+		return false
+	}
+	if !eq(p[:len(dir)], dir) {
+		return false
+	}
+	rest := p[len(dir):]
+	return rest == "" || strings.HasSuffix(dir, string(filepath.Separator)) || rest[0] == filepath.Separator
+}
+
+// networkPath reports whether a folder is a UNC or device path: stele does not
+// look at one, which may wait on the network, and takes it as there (D106).
+func networkPath(p string) bool {
+	return windows && strings.HasPrefix(p, `\\`)
 }
 
 // join counts n bytes of a directory about to be copied into a path and

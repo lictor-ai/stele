@@ -862,6 +862,10 @@ type psReader struct {
 	// moved the folder ran (D102), and moves, once a body that is not run
 	// here may move it.
 	pathSet, dirLost, moves bool
+	// dirMissing is set once a change of folder went to one that is not there
+	// and that nothing in the command could have made: it failed, the folder is
+	// where it was, and stele does not place a relative path in either (D106).
+	dirMissing bool
 	// blind is set once code stele cannot read ran here and may have set any
 	// variable, or moved the folder: a path it then cannot place is not read in
 	// full (D102). writes is set once a body that is not run here sets a
@@ -879,6 +883,7 @@ type psReader struct {
 	netOK       bool
 	useNet      bool
 	netDeferred bool
+	netMissing  bool // the same for [IO.Directory]::SetCurrentDirectory and [Environment]::CurrentDirectory = (D106)
 	// persist is set when the process may be older than the command (D104):
 	// see start. touched are the variables the command assigns, tainted the
 	// ones it assigns a value taken from one an earlier call may have set. pend is set while the path being read
@@ -999,6 +1004,10 @@ type psWild struct{ force, one, twice bool }
 type psLoc struct {
 	dir, loc string
 	ok, lost bool
+	missing  bool // dirMissing (D106)
+	// unsure is set for a pushd that may have failed, or that follows one: a
+	// popd of it returns to a folder that is not known (D106).
+	unsure bool
 }
 
 // run reads a command's statements.
@@ -1533,7 +1542,7 @@ var psCommands = map[string]string{
 	"set-location": "cd", "cd": "cd", "sl": "cd", "chdir": "cd",
 	"push-location": "pushd", "pushd": "pushd",
 	"pop-location": "popd", "popd": "popd",
-	"invoke-webrequest": "web", "iwr": "web", "curl": "web", "wget": "web", "invoke-restmethod": "web", "irm": "web",
+	"expand-archive": "expand", "invoke-webrequest": "web", "iwr": "web", "curl": "web", "wget": "web", "invoke-restmethod": "web", "irm": "web",
 	"new-object": "object",
 	"powershell": "pwsh", "powershell.exe": "pwsh", "pwsh": "pwsh", "pwsh.exe": "pwsh",
 	"cmd": "cmd", "cmd.exe": "cmd",
@@ -1587,6 +1596,7 @@ var psParams = map[string][]string{
 	"move":   {"path", "literalpath", "destination", "filter", "include", "exclude", "credential"},
 	"rename": {"path", "literalpath", "newname", "credential"},
 	"remove": {"path", "literalpath", "filter", "include", "exclude", "stream", "credential"},
+	"expand": {"path", "literalpath", "destinationpath", "force"},
 	"cd":     {"path", "literalpath", "stackname"},
 	"pushd":  {"path", "literalpath", "stackname"},
 	"popd":   {"stackname"},
@@ -1803,6 +1813,9 @@ func (p *psReader) read(st psStmt) {
 		p.netLost()
 	}
 	name := head.text
+	if !head.quoted {
+		name = stripCasts(name) // [void][IO.File]::Create('a'), [void]New-Object …
+	}
 	if strings.EqualFold(name, "foreach") && !head.quoted && len(words) > 1 && words[1].kind == psGroupK {
 		// foreach ($x in …) sets $x, $env:X too, to each item (#181).
 		if g := words[1].group; len(g) > 0 && len(g[0].toks) > 1 && strings.EqualFold(g[0].toks[1].text, "in") {
@@ -1913,6 +1926,20 @@ func firstOr(ts []psTok) psTok {
 		return ts[0]
 	}
 	return psTok{dynamic: true}
+}
+
+// stripCasts drops the casts written in front of a command's name with no space
+// between: [void][IO.File]::Create, [void][int]New-Object. A type that is
+// called, [IO.File]::, is not one (D106).
+func stripCasts(s string) string {
+	for strings.HasPrefix(s, "[") {
+		j := strings.IndexByte(s, ']')
+		if j < 0 || j+1 >= len(s) || strings.HasPrefix(s[j+1:], "::") || strings.ContainsAny(s[1:j], "[(") {
+			break
+		}
+		s = s[j+1:]
+	}
+	return s
 }
 
 // isCast reports whether t is a type in brackets, [void], before a value.
@@ -2238,7 +2265,7 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 		p.moved()
 		ps, _ := path(0)
 		if kind == "pushd" {
-			p.stack = append(p.stack, psLoc{p.dir, p.loc, p.dirOK, p.dirLost})
+			p.stack = append(p.stack, psLoc{p.dir, p.loc, p.dirOK, p.dirLost, p.dirMissing, false})
 		}
 		if len(ps) == 0 {
 			return
@@ -2260,9 +2287,19 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 			v = v[strings.Index(v, "::")+2:]
 		}
 		if d, ok := p.abs(v); ok {
+			if p.gone(d) {
+				// The change fails and the folder stays, and a pushd pushes nothing,
+				// as far as the look at the disk says; it was made before the
+				// command ran, so the entry stays and a popd of it is unknown.
+				if kind == "pushd" {
+					p.stack[len(p.stack)-1].unsure = true
+				}
+				p.dirOK, p.dirMissing = false, true
+				return
+			}
 			p.dir, p.loc = d, ""
-			if p.dirLost && filepath.IsAbs(psPath(v)) {
-				p.dirOK, p.dirLost = true, false // it names the folder, as it is
+			if (p.dirLost || p.dirMissing) && filepath.IsAbs(psPath(v)) {
+				p.dirOK, p.dirLost, p.dirMissing = true, false, false // it names the folder, as it is
 			}
 		} else {
 			p.dirOK = false
@@ -2278,9 +2315,33 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 		p.moved()
 		if n := len(p.stack); n > 0 {
 			l := p.stack[n-1]
-			p.dir, p.loc, p.dirOK, p.dirLost, p.stack = l.dir, l.loc, l.ok, l.lost, p.stack[:n-1]
+			p.dir, p.loc, p.dirOK, p.dirLost, p.dirMissing, p.stack = l.dir, l.loc, l.ok, l.lost, l.missing, p.stack[:n-1]
+			if l.unsure {
+				// It returns to the folder before it, or to the one before that.
+				for i := range p.stack {
+					p.stack[i].unsure = true
+				}
+				p.dirOK, p.dirMissing = false, true
+			}
 		} else {
 			p.dirOK = false
+		}
+	case "expand":
+		// Expand-Archive makes the destination folder (D106).
+		if dest := p.second(named, "destinationpath", at); len(dest) > 0 {
+			p.addTok(dest[0], Create, true)
+		} else if src := append(append([]psTok{}, named["path"]...), named["literalpath"]...); len(src) > 0 || len(at(0)) > 0 {
+			// With no destination it is the archive's name, without its
+			// extension, in the location.
+			if len(src) == 0 {
+				src = at(0)
+			}
+			if v, ok := p.value(src[0]); ok && src[0].kind == psWordK {
+				b := filepath.Base(psPath(v))
+				if b = strings.TrimSuffix(b, filepath.Ext(b)); b != "" && b != "." && b != ".." {
+					p.addTok(psTok{text: b, quoted: true}, Create, true)
+				}
+			}
 		}
 	case "web":
 		if out := named["outfile"]; out != nil {
@@ -2527,6 +2588,23 @@ func (p *psReader) nestedText(script string, bash bool) {
 		p.res.unknown++
 		return
 	}
+	if p.later > 0 {
+		// A script a body starts runs when the body is called, in the folder it
+		// is called from: its relative targets are placed as the body's own are,
+		// and moving the folder after it asks. One a body that moves the folder
+		// made is placed in neither (D106).
+		if p.moves || !p.dirOK {
+			p.unplaced()
+			p.res.over = true
+			return
+		}
+		wrote := p.res.wrote
+		defer func() {
+			if p.res.wrote != wrote {
+				p.deferred = true // it wrote a path: relative, or $PWD\a.go, which is the folder it is written in
+			}
+		}()
+	}
 	if !p.dirOK && (bash || !p.dirLost) {
 		// A script run where the folder is not known places no relative path.
 		// After code that may have moved it, that is not read in full (D102).
@@ -2679,6 +2757,13 @@ func (p *psReader) dotnet(head string, rest []psTok) {
 	}
 	if typ == "io.directory" || typ == "system.io.directory" {
 		switch {
+		case method == "createdirectory":
+			// [IO.Directory]::CreateDirectory(path) makes the folder (D106).
+			if len(args) > 0 {
+				p.addNet(args[0], Create)
+			} else {
+				p.res.unknown++
+			}
 		case method == "setcurrentdirectory":
 			v, ok := "", false
 			if len(args) > 0 {
@@ -2752,7 +2837,14 @@ func (p *psReader) setNet(v string, known bool) {
 	p.useNet = true
 	d, ok := p.abs(v)
 	p.useNet = was
+	if ok && p.gone(d) {
+		p.netOK, p.netMissing = false, true // it throws, and the folder stays (D106)
+		return
+	}
 	p.net, p.netOK = d, ok
+	if ok {
+		p.netMissing = false
+	}
 }
 
 // netLost notes that the .NET folder may have been set to a folder stele
@@ -3330,7 +3422,7 @@ func psRooted(v string) bool {
 // ran, the path may be one a rule covers: it is not read in full (D102).
 func (p *psReader) unplaced() {
 	p.res.unknown++
-	if p.blind {
+	if p.blind || (p.useNet && p.netMissing) || (!p.useNet && p.dirMissing) {
 		p.res.over = true
 	}
 	if p.persist && p.useNet && !p.netOK {
@@ -3343,6 +3435,28 @@ func (p *psReader) unplaced() {
 		p.res.over = true // a path a parameter gives: not the one written, and not read in full (D105)
 	}
 	p.pend, p.pendParam = false, false
+}
+
+// gone reports whether a change of folder to d, which stele can place, fails
+// because d is not there. It looks at the disk, within the budget of looks: past
+// it, the folder is taken as missing, which asks. It does not when the command
+// could have made d (an earlier target is d, in it or above it), when code
+// stele cannot read ran, when a target was not placed, or for a network path,
+// which it does not look at: the change is taken to succeed, as before (D106).
+func (p *psReader) gone(d string) bool {
+	if p.res.gaveUp() {
+		return true
+	}
+	if p.blind || p.dirLost || p.res.unknown > 0 || networkPath(d) {
+		return false
+	}
+	if made, removed := p.res.madeOrRemoved(d); made {
+		return false
+	} else if removed {
+		return true // the command removed it, or a folder above it
+	}
+	is, known := p.res.exists(d)
+	return !is || !known
 }
 
 // moved notes a change of the folder: a relative path a body wrote was
