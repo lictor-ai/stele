@@ -145,7 +145,7 @@ func TestBashFailedCd(t *testing.T) {
 		{"if", `if cd nonexist; then echo x > a.go; fi`, true, nil},
 		{"a function body", `f() { cd nonexist; echo x > a.go; }; f`, true, nil},
 		{"a function body, and", `f() { cd nonexist && echo x > a.go; }; f`, false, []string{"nonexist/a.go"}},
-		{"a function body leaves the folder", `f() { cd nonexist; true; }; f; echo x > a.go`, false, []string{"a.go"}},
+		{"a function body leaves the folder", `f() { cd nonexist; true; }; f; echo x > a.go`, true, nil}, // as a group does (D115)
 		{"a case branch", "case x in\n x) cd nonexist;; esac; echo y > a.go", true, nil},
 		{"eval", `eval "cd nonexist; echo x > a.go"`, true, nil},
 		{"eval, and", `eval "cd nonexist && echo x > a.go"`, false, []string{"nonexist/a.go"}},

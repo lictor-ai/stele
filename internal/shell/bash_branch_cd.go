@@ -200,6 +200,9 @@ func (p *parser) leaves(what string) {
 	}
 	for i := len(p.frames) - 1; i >= 0; i-- {
 		f := &p.frames[i]
+		if f.kind == kBody && f.fn && p.res.muted == 0 {
+			return // a function's own: a break or continue does not reach the loop of the caller
+		}
 		if f.kind != kLoop && !(f.kind == kBody && !f.fn) {
 			continue
 		}

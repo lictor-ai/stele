@@ -633,18 +633,18 @@ func TestTargetsVarsSetConditionally(t *testing.T) {
 		{command: "X=a; while c; do for i in 1; do :; done; X=b; done; echo > $X/f", unknown: 1},
 		{command: "while c; do X=b; echo > $X/f; done", want: []Target{at("b/f", R)}},
 		{command: "X=a; while c; do Y=b; done; echo > $X/f", want: []Target{at("a/f", R)}},
-		// A function body runs only when the function is called.
-		{command: "X=a; f() { X=b; }; echo > $X/f", unknown: 1},
-		{command: "X=a; function f { X=b; }; echo > $X/f", unknown: 1},
-		{command: "X=a; function f() { X=b; }; echo > $X/f", unknown: 1},
-		{command: "X=a; f() { local X=b; }; echo > $X/f", unknown: 1},
-		{command: "X=a; f() ( X=b ); echo > $X/f", unknown: 1},
+		// A function body runs only when the function is called (D115).
+		{command: "X=a; f() { X=b; }; echo > $X/f", want: []Target{at("a/f", R)}},
+		{command: "X=a; function f { X=b; }; echo > $X/f", want: []Target{at("a/f", R)}},
+		{command: "X=a; function f() { X=b; }; echo > $X/f", want: []Target{at("a/f", R)}},
+		{command: "X=a; f() { local X=b; }; echo > $X/f", want: []Target{at("a/f", R)}},
+		{command: "X=a; f() ( X=b ); echo > $X/f", want: []Target{at("a/f", R)}},
 		{command: "X=a; f() if c; then X=b; fi; echo > $X/f", unknown: 1},
 		{command: "f() { X=b; echo > $X/f; }", want: []Target{at("b/f", R)}},
 		// A subshell's assignments stay in it.
-		{command: "X=a; ( X=b ); echo > $X/f", unknown: 1},
-		{command: "X=a; Y=$(X=b); echo > $X/f", unknown: 1},
-		{command: "X=a; Y=`X=b`; echo > $X/f", unknown: 1},
+		{command: "X=a; ( X=b ); echo > $X/f", want: []Target{at("a/f", R)}},
+		{command: "X=a; Y=$(X=b); echo > $X/f", want: []Target{at("a/f", R)}},
+		{command: "X=a; Y=`X=b`; echo > $X/f", want: []Target{at("a/f", R)}},
 		{command: "( X=b; echo > $X/f )", want: []Target{at("b/f", R)}},
 		// So do a pipeline's and a background command's.
 		{command: "X=a; echo | X=b; echo > $X/f", unknown: 1},
@@ -715,7 +715,7 @@ func TestTargetsVarsSetConditionally(t *testing.T) {
 		{command: "X=a; c && eval 'X=b'; echo > $X/f", unknown: 1},
 		{command: "X=a; eval 'if c; then X=b; fi'; echo > $X/f", unknown: 1},
 		{command: "X=a; eval 'X=b'; echo > $X/f", want: []Target{at("b/f", R)}},
-		{command: "X=a; if c; then Y=`X=b`; fi; echo > $X/f", unknown: 1},
+		{command: "X=a; if c; then Y=`X=b`; fi; echo > $X/f", want: []Target{at("a/f", R)}},
 	}
 	for _, tt := range tests {
 		got, unknown := Targets(tt.command, cwd)
@@ -793,7 +793,7 @@ func TestTargetsGroupRedirect(t *testing.T) {
 		// A nested shell's assignments are its own.
 		{command: "X=a; { bash -c 'X=b'; } > $X/log", want: []Target{at("a/log", R)}},
 		// A function's body: its assignments and cd are its own.
-		{command: "X=a; f() { X=b; } > $X/log", unknown: 1},
+		{command: "X=a; f() { X=b; } > $X/log", want: []Target{at("a/log", R)}}, // placed where the definition is; TestBashFunctionCall checks that it asks (D115)
 		{command: "f() { cd b; } > log; echo > f", want: []Target{at("log", R), at("f", R)}},
 		// if, loops, case and subshells.
 		{command: "X=a; if c; then X=b; fi > $X/log", unknown: 1},
@@ -807,7 +807,7 @@ func TestTargetsGroupRedirect(t *testing.T) {
 		{command: "X=a; for i in 1; { X=b; } > $X/log", unknown: 1},
 		{command: "X=a; case $v in a) X=b;; esac > $X/log", unknown: 1},
 		{command: "case $v in a) cd b;; esac > log", want: []Target{at("log", R)}},
-		{command: "X=a; ( X=b ) > $X/log", unknown: 1},
+		{command: "X=a; ( X=b ) > $X/log", want: []Target{at("a/log", R)}},
 		{command: "( cd b ) > log; echo > f", want: []Target{at("log", R), at("f", R)}},
 		{command: "X=a; if c; then Y=b; fi > $X/log", want: []Target{at("a/log", R)}},
 	}

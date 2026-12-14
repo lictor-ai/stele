@@ -53,8 +53,17 @@ type parser struct {
 	// A function body runs only when the function is called: its cd does not
 	// move the directory of what follows it.
 	funcNext bool   // the next { … } is a function body
+	defName  string // the function funcNext is for (D115)
 	braces   int    // { … } groups open
 	bodies   []body // function bodies open, innermost last
+	// A function called is read again where it is called (D115): the calls
+	// inside one another, the variables each declared local, and whether a
+	// return was read in the body being read again.
+	fnDepth   int
+	fnScopes  []fnScope
+	sawReturn bool
+	args      []word // the arguments of the function being read again, nil when not known
+	defEnd    bool // a function's definition was just read: a redirection after it is run by each call (D115)
 
 	// frames are the bodies open that may not run, or run in a subshell:
 	// what they assign is unknown once they end (#193). last maps a kind
@@ -137,6 +146,7 @@ type frame struct {
 	// first assignment would get in results.setAt.
 	start int
 	seq   int
+	undoAt int // the length of the undo log when it opened
 	dir   string
 	dirOK bool
 	alts  []string
@@ -155,6 +165,11 @@ type body struct {
 	dir    string
 	dirOK  bool
 	alts   []string
+	// The function it is the body of, where its text begins, and the state it
+	// began in (D115).
+	name  string
+	start int
+	snap  muteSnap
 }
 
 // The states of a case … esac being read.
@@ -379,6 +394,7 @@ func (p *parser) list(term string) {
 	var cases []int // the case … esac open in this list, innermost last
 	// cont: the last token was |, |&, && or ||, which a newline doesn't end.
 	prevPipe, fnName, cont := false, false, false
+	afterDef := false // the token is the first after a function's definition
 	saved := p.post
 	p.post.on = false
 	defer func() {
@@ -399,6 +415,8 @@ func (p *parser) list(term string) {
 		if t.kind != tRedir {
 			p.unpost()
 			p.groupEnd(t)
+			afterDef = p.defEnd
+			p.defEnd = false
 		}
 		// A list starts at its first word, redirection or (: a & after it puts
 		// the state back to here (D114).
@@ -438,6 +456,7 @@ func (p *parser) list(term string) {
 			if fnName {
 				fnName = false // function NAME
 				p.res.defines(t.w.text)
+				p.defName = t.w.text
 				continue
 			}
 			if len(c.words) == 0 && t.w.plain() {
@@ -459,7 +478,8 @@ func (p *parser) list(term string) {
 				case "{":
 					switch {
 					case p.funcNext:
-						p.bodies = append(p.bodies, body{p.braces, p.dir, p.dirOK, p.alts})
+						p.bodies = append(p.bodies, body{braces: p.braces, dir: p.dir, dirOK: p.dirOK, alts: p.alts,
+							name: p.defName, start: p.i, snap: p.muteStart()})
 						p.funcNext = false
 						p.push(kBody)
 						p.frames[len(p.frames)-1].fn = true
@@ -476,8 +496,11 @@ func (p *parser) list(term string) {
 					continue
 				case "}":
 					p.braces--
+					var closed *body
 					if b := len(p.bodies); b > 0 && p.bodies[b-1].braces == p.braces {
-						p.dir, p.dirOK, p.alts = p.bodies[b-1].dir, p.bodies[b-1].dirOK, p.bodies[b-1].alts
+						bd := p.bodies[b-1]
+						closed = &bd
+						p.dir, p.dirOK, p.alts = bd.dir, bd.dirOK, bd.alts
 						p.bodies = p.bodies[:b-1]
 					}
 					at := max(p.last[kGroup], p.last[kBody])
@@ -494,6 +517,9 @@ func (p *parser) list(term string) {
 						}
 					} else {
 						p.closeTo(at, base)
+					}
+					if closed != nil {
+						p.endBody(*closed) // after the frames it closes
 					}
 					continue
 				case "[[":
@@ -535,6 +561,11 @@ func (p *parser) list(term string) {
 				p.redirEach(t) // now, from the directory the group began in
 				continue
 			}
+			if p.defEnd && strings.Contains(t.op, ">") && !dupOrNull(t) && !(t.w.plain() && absPath(t.w.text)) {
+				// f() { …; } > $X/log opens the file at each call, in the folder and
+				// with the variables of the call: not known here (D115).
+				p.res.over = true
+			}
 			c.redirs = append(c.redirs, t)
 		case tOp:
 			if n > 0 {
@@ -561,6 +592,9 @@ func (p *parser) list(term string) {
 			}
 			switch t.op {
 			case "(":
+				var fnBody bool // a function's body in a subshell
+				var fnSnap muteSnap
+				var fnStart int
 				switch {
 				case p.arrayStart(&c):
 					p.array()
@@ -569,6 +603,7 @@ func (p *parser) list(term string) {
 				case len(c.words) > 0:
 					// NAME(): a function definition.
 					p.res.defines(c.words[len(c.words)-1].text)
+					p.defName = c.words[len(c.words)-1].text
 					if q := p.next(); q.kind != tOp || q.op != ")" {
 						p.err = true
 						return
@@ -584,13 +619,28 @@ func (p *parser) list(term string) {
 						continue
 					}
 					p.funcNext = false
+					fnBody, fnSnap, fnStart = true, p.muteStart(), p.i
 				}
 				dir, ok, alts, flow, stk := p.dir, p.dirOK, p.alts, p.flow, p.stk
 				p.flow = cdFlow{}
+				undoAt := len(p.res.undo)
 				p.push(kSub)
 				p.list(")")
 				p.pop()
+				if !fnBody { // a function body is rolled back by muteEnd
+					p.res.rollback(undoAt) // a subshell's variables and functions are its own (D115)
+				}
 				p.dir, p.dirOK, p.alts, p.flow, p.stk = dir, ok, alts, flow, stk // a subshell's cd stays in it
+				if fnBody {
+					// f() ( … ): read where it is called, not here (D115).
+					found := !p.err && p.i > fnStart && p.src[p.i-1] == ')'
+					text := ""
+					if found {
+						text = p.src[fnStart : p.i-1]
+					}
+					p.muteEnd(fnSnap, p.defName, text, true, found)
+					p.defEnd = true
+				}
 			case "((":
 				p.funcNext = false
 				p.skipArith(false)
@@ -607,6 +657,9 @@ func (p *parser) list(term string) {
 				c.reset() // a case pattern, such as a)
 			default:
 				pipe := t.op == "|" || t.op == "|&"
+				if pipe && afterDef {
+					p.dropDef() // f() { …; } | cat: it was defined in a subshell
+				}
 				p.finish(&c, prevPipe || pipe || t.op == "&")
 				prevPipe = pipe
 				l := len(p.frames)
@@ -1435,9 +1488,11 @@ func (p *parser) hex(n int) int {
 func (p *parser) sub() {
 	dir, ok, alts, flow, stk := p.dir, p.dirOK, p.alts, p.flow, p.stk
 	p.flow = cdFlow{}
+	undoAt := len(p.res.undo)
 	p.push(kSub)
 	p.list(")")
 	p.pop()
+	p.res.rollback(undoAt) // a subshell's variables and functions are its own (D115)
 	p.dir, p.dirOK, p.alts, p.flow, p.stk = dir, ok, alts, flow, stk
 }
 
@@ -1460,9 +1515,11 @@ func (p *parser) backtick(w *word) {
 			p.i = j + 1
 			w.dynamic = true
 			q := &parser{src: inner.String(), res: p.res, vars: p.vars, dyn: p.dyn, fold: p.fold, dir: p.dir, dirOK: p.dirOK, alts: p.alts, depth: p.depth, since: p.since}
+			undoAt := len(p.res.undo)
 			q.push(kSub)
 			q.list("")
 			q.pop()
+			p.res.rollback(undoAt)
 			if q.err {
 				p.err = true
 			}
@@ -1497,6 +1554,7 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 		p.redirTarget(r)
 	}
 	words, wrapped, chdirs := p.unwrap(c.words)
+	words = p.expandArgs(words)
 	if len(words) == 0 {
 		return
 	}
@@ -1510,8 +1568,19 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 		inPipe = true
 	}
 	args := words[1:]
-	if p.res.fns[name(words[0])] {
+	if p.res.fns[name(words[0])] || p.res.fns[words[0].text] {
 		p.stk, p.old = nil, oldDir{} // a function may pop, push or cd: the stack and OLDPWD are not known (D113)
+		// A call reads the body again here (D115). command and builtin skip
+		// functions, as do the others that run a program.
+		if fd, ok := p.callable(words[0]); ok && !wrapped {
+			p.callFn(fd, inPipe, args)
+			if fd != nil && !fd.positional {
+				return
+			}
+			// The body hands its arguments on ("$@", $1): what it runs on them is
+			// the command written, read as well, as a function that shadows cp,
+			// sed or tee would hide it.
+		}
 	}
 	switch name(words[0]) {
 	case "cd", "pushd":
@@ -1531,6 +1600,9 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 	case "exit", "return":
 		// A failed cd ends here: what follows runs only if it succeeded (D109).
 		// A return outside a function is an error that goes on.
+		if name(words[0]) == "return" {
+			p.noteReturn() // the body being read again ends there (D115)
+		}
 		if !inPipe && (name(words[0]) == "exit" || len(p.bodies) > 0) {
 			p.exits()
 			p.leaves(name(words[0]))
@@ -1574,7 +1646,14 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 		// was: a script such as venv/bin/activate doesn't move it.
 		p.clearVars("HOME")
 		p.setDyn(sourced, true)
-		p.res.ifs = true // the script may set IFS (#224)
+		p.res.ifs = p.res.ifs || p.res.muted == 0 // the script may set IFS (#224); a body being defined is read again at a call
+		if !words[0].dynamic {
+			p.res.setFnsAny() // and define or remove functions (D115)
+		}
+	case "shift":
+		p.shiftArgs(args, inPipe)
+	case "set":
+		p.setArgs(args, inPipe)
 	case "trap":
 		// The action runs later, as eval does: one built by an
 		// expansion may set IFS (#224).
@@ -1583,6 +1662,7 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 				p.res.ifs = true
 			}
 		}
+		p.trapFns(args, inPipe)
 	case "tee":
 		for _, a := range operands(args, nil) {
 			p.add(a, Tee)
@@ -1709,11 +1789,20 @@ func readBash(res *results, script, dir string, dirOK bool, depth int, dyn, fold
 	// the scripts read.
 	res.readIFS(script)
 	q := &parser{src: script, res: res, vars: map[string]string{}, dyn: dyn, fold: fold, dir: dir, dirOK: dirOK, depth: depth}
+	// A shell of its own has the functions the command defines in it only if
+	// they were exported, which stele does not follow: a call in it is not one
+	// of them, and those not called keep the targets they had (D115).
+	defs, undoAt := len(res.defs), len(res.undo)
+	fns, bodies, fnsAny := res.fns, res.bodies, res.fnsAny
+	res.fns, res.bodies, res.fnsAny = nil, nil, false
 	// A shell of its own: what it assigns is not this one's (#198).
 	setAt := res.setAt
 	res.setAt = nil
 	q.list("")
 	res.setAt = setAt
+	res.finishFns(defs)
+	res.fns, res.bodies, res.fnsAny = fns, bodies, fnsAny
+	res.undo = res.undo[:min(undoAt, len(res.undo))]
 	return !q.err
 }
 
@@ -1732,6 +1821,7 @@ func (p *parser) eval(args []word, inPipe bool) {
 	for _, a := range args {
 		if a.dynamic || a.glob {
 			p.res.unknown++
+			p.res.setFnsAny() // it may define or remove a function (D115)
 			if !inPipe {
 				p.forgetAll() // it may set any variable
 			}
@@ -1783,6 +1873,9 @@ func (p *parser) eval(args []word, inPipe bool) {
 		q.vars, q.dyn = maps.Clone(p.vars), maps.Clone(p.dyn)
 	}
 	q.list("")
+	if q.sawReturn {
+		p.noteReturn() // eval return ends the function (D115)
+	}
 	if q.err {
 		p.res.unknown++
 	}
@@ -1903,7 +1996,7 @@ func (p *parser) assign(w word) {
 func (p *parser) push(k int) {
 	p.res.frames++
 	l := len(p.frames)
-	f := frame{kind: k, cond: l + 1, prev: p.last[k], dir: p.dir, dirOK: p.dirOK, alts: p.alts, begin: dstate{p.dir, p.dirOK, p.alts},
+	f := frame{undoAt: len(p.res.undo), kind: k, cond: l + 1, prev: p.last[k], dir: p.dir, dirOK: p.dirOK, alts: p.alts, begin: dstate{p.dir, p.dirOK, p.alts},
 		outer: p.mk, hasOuter: k != kAndOr}
 	if k == kGroup {
 		f.cond = 0
@@ -1960,6 +2053,11 @@ func (p *parser) groupEnd(t token) {
 // directory is the one it started in. Each assignment logged is undone once:
 // the log is cut back to where g started.
 func (p *parser) subshell(g *frame) {
+	for _, u := range p.res.undo[min(g.undoAt, len(p.res.undo)):] {
+		if u.kind == uTrap {
+			p.res.over = true // a trap set in a subshell runs where stele does not follow (D115)
+		}
+	}
 	start := min(g.start, len(p.log))
 	p.res.frames += len(p.log) - start
 	for _, n := range p.log[start:] {
@@ -2105,21 +2203,32 @@ func (p *parser) setVars(args []word, takes, names string, operands bool) {
 // environment's value, and a target such as $X/a.go would be /a.go: unknown
 // rather than a guess. unset -f removes functions.
 func (p *parser) unset(args []word) {
-	funcs := false
+	funcs, plain := false, true // plain: no option, so a name is a variable or else a function
 	for i, a := range args {
 		t := a.text
 		switch {
 		case t == "--" && !a.dynamic:
-			if !funcs {
-				for _, o := range args[i+1:] {
+			for _, o := range args[i+1:] {
+				if funcs {
+					p.unsetFn(o)
+				} else {
+					if plain {
+						p.unsetPlain(o)
+					}
 					p.forgetWord(o)
 				}
 			}
 			return
 		case !a.dynamic && len(t) > 1 && t[0] == '-':
 			funcs = strings.Contains(t, "f") && !strings.Contains(t, "v")
+			plain = false
 		case !funcs:
+			if plain {
+				p.unsetPlain(a)
+			}
 			p.forgetWord(a)
+		default:
+			p.unsetFn(a)
 		}
 	}
 }
@@ -2133,6 +2242,8 @@ func (p *parser) unset(args []word) {
 // expansion in NAME=$X: wrapped makes such a value unknown.
 func (p *parser) declare(cmd string, args []word, wrapped bool) {
 	attr, ref, opts := false, false, true
+	// In a function local and declare make a variable of its own, unless -g.
+	local := cmd == "local" || cmd == "declare" || cmd == "typeset"
 	for _, a := range args {
 		t := a.text
 		if opts && !a.dynamic && a.assign == "" {
@@ -2141,6 +2252,9 @@ func (p *parser) declare(cmd string, args []word, wrapped bool) {
 				continue
 			}
 			if len(t) > 1 && (t[0] == '-' || t[0] == '+') {
+				if t[0] == '-' && strings.Contains(t, "g") && cmd != "local" {
+					local = false
+				}
 				attr = attr || strings.ContainsAny(t[1:], "ilu")
 				ref = ref || cmd != "export" && t[0] == '-' && strings.Contains(t, "n")
 				continue
@@ -2152,6 +2266,9 @@ func (p *parser) declare(cmd string, args []word, wrapped bool) {
 			if l := nameLen(t); l > 0 && l == len(t) {
 				n = t
 			}
+		}
+		if n != "" && local {
+			p.noteLocal(n) // a function's own variable: put back when it ends (D115)
 		}
 		switch {
 		case a.assign == "" && (a.dynamic || !a.plain()):
