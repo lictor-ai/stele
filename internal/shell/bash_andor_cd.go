@@ -55,7 +55,7 @@ func (p *parser) setCands(ds []string) {
 		p.lost()
 		return
 	}
-	p.dir, p.dirOK, p.alts = out[0], true, nil
+	p.dir, p.dirOK, p.alts, p.old = out[0], true, nil, oldDir{}
 	if len(out) > 1 {
 		p.alts = out[1:]
 	}

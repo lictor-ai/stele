@@ -30,7 +30,8 @@ type parser struct {
 	fold map[string]bool
 
 	dir   string // the directory relative paths resolve against
-	dirOK bool   // false once a cd went somewhere unknown
+	dirOK bool   // false once a cd went somewhere unknown, or to a folder that is not there: a relative path then asks (D109, D113)
+	old   oldDir // what cd - goes back to (D113)
 	quiet bool   // a cd is resolving its folder: a relative one is no target
 	// flow is a cd to a folder that is not there, read and not yet followed
 	// to where the commands after it run (D109).
@@ -2172,46 +2173,75 @@ func assignOp(s string) bool {
 // name bash would read as an option, a .. after the glob, or a shell whose
 // matching stele does not follow (see globOpts) leave the directory unknown:
 // bash's cd then fails or is given more than a folder, and the commands after
-// it run elsewhere (#225). So does a cd given more than one word.
+// it run elsewhere (#225). So does a cd given more than one word. A cd that
+// leaves the directory unknown makes a relative path after it ask (D113): the
+// root of the repository, "$(git rev-parse --show-toplevel)", and cd - after a
+// cd of the same list, are the exceptions stele can name.
 func (p *parser) cd(pushd bool, args []word) {
 	args = operands(args, nil)
-	if len(args) != 1 || args[0].dynamic || args[0].text == "-" || pushd && rotates(args[0].text) {
-		p.dirOK = false
+	if len(args) != 1 || pushd && rotates(args[0].text) {
+		p.lost()
 		return
 	}
 	w := args[0]
-	if w.glob {
-		if p.res.globOpts() || dotdotAfterGlob(w.text) {
-			p.dirOK = false
+	from, fromOK := p.dir, p.dirOK && !p.missing() && len(p.alts) == 0
+	var to string
+	var ok bool
+	switch {
+	case w.dynamic:
+		// The one form of an unknown word that is a folder stele can name: the
+		// root of the repository the command is in (D113).
+		if to, ok = p.repoTarget(w); !ok {
+			p.lost()
 			return
 		}
-		ms, ok := p.glob(w)
-		if !ok || len(ms) != 1 || p.optionLike(w, ms[0], pushd) {
-			p.dirOK = false
+	case w.text == "-" && !pushd:
+		// Back to where the last cd in this command came from, if it is known.
+		if to, ok = p.back(); !ok {
+			p.lost()
+			return
+		}
+	case w.text == "-":
+		p.lost()
+		return
+	case w.glob:
+		if p.res.globOpts() || dotdotAfterGlob(w.text) {
+			p.lost()
+			return
+		}
+		ms, gok := p.glob(w)
+		if !gok || len(ms) != 1 || p.optionLike(w, ms[0], pushd) {
+			p.lost()
 			return
 		}
 		if dir, known := p.res.isDir(ms[0]); !dir || !known {
-			p.dirOK = false
+			p.lost()
 			return
 		}
 		p.dir = ms[0]
+		p.setOld(from, fromOK, p.dir)
 		return
+	default:
+		p.quiet = true
+		to, ok = p.resolve(w)
+		p.quiet = false
 	}
-	p.quiet = true
-	to, ok := p.resolve(w)
-	p.quiet = false
 	if ok {
 		if p.missing() {
 			p.dirOK = true // a folder named in full: where it is, as it is
 		}
 		p.dir = to
+		p.setOld(from, fromOK, to)
 		if !p.flow.failed && p.cdFails(to) {
 			p.flow = cdFlow{failed: true, at: len(p.frames)}
+			p.old = oldDir{}
 		}
 	} else {
-		p.dirOK = false
-		if dropsDir(p.dir, w.text) {
+		if dropsDir(from, w.text) {
+			p.dirOK = false
 			p.res.over = true // a directory too long to follow
+		} else {
+			p.lost()
 		}
 	}
 }

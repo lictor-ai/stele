@@ -122,14 +122,14 @@ func TestBashFailedCd(t *testing.T) {
 		{"eval of an unknown", `eval "$CMD"; cd nonexist; echo y > internal/x.go`, true, nil},
 		{"an unplaced target before, and", `echo x > $UNSET/f; cd nonexist && echo y > a.go`, false, []string{"nonexist/a.go"}},
 		{"an unplaced target before, the folder is there", `echo x > $UNSET/f; cd exists; echo y > a.go`, false, []string{"exists/a.go"}},
-		// What it leaves as it was.
-		{"no argument", `cd; echo x > a.go`, false, nil},
+		// A cd to a folder stele cannot name asks too (D113); a cd to home is placed.
+		{"no argument", `cd; echo x > a.go`, true, nil},
 		{"home", `cd ~; echo x > a.go`, false, nil},
-		{"dash", `cd -; echo x > a.go`, false, nil},
-		{"a variable", `cd $UNSET_DIR; echo x > a.go`, false, nil},
+		{"dash", `cd -; echo x > a.go`, true, nil},
+		{"a variable", `cd $UNSET_DIR; echo x > a.go`, true, nil},
 		{"a variable that is known", `D=nonexist; cd $D; echo x > a.go`, true, nil},
-		{"two words", `cd a b; echo x > a.go`, false, nil},
-		{"pushd rotates", `pushd +1; echo x > a.go`, false, nil},
+		{"two words", `cd a b; echo x > a.go`, true, nil},
+		{"pushd rotates", `pushd +1; echo x > a.go`, true, nil},
 		{"a pipeline", `cd nonexist | cat; echo x > a.go`, false, []string{"a.go"}},
 		{"in the background", `cd nonexist & echo x > a.go`, false, []string{"a.go"}},
 		// A full path names the folder again.

@@ -2388,9 +2388,19 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 		}
 		v, ok := p.value(ps[0])
 		if !ok {
+			v, ok = p.repoTarget(ps[0]) // the root of the repository the command is in (D113)
+		}
+		if ok && (v == "-" || v == "+") {
+			ok = false // the location before, or after, in a history stele does not follow (D113)
+		}
+		if !ok {
+			sess, param := p.tokSess(ps[0]), p.tokParam(ps[0])
 			p.dirOK = false
-			p.dirSess = p.dirSess || p.tokSess(ps[0])
-			p.dirParam = p.tokParam(ps[0])
+			p.dirSess = p.dirSess || sess
+			p.dirParam = param
+			if !sess && !param {
+				p.dirMissing = true // a folder stele cannot name: a relative path after it asks (D113)
+			}
 			return
 		}
 		if _, drive, _, ok := psProvider(v); ok {
@@ -2425,6 +2435,8 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 			p.dirOK = false
 			if dropsDir(p.dir, v) {
 				p.res.over = true // a directory too long to follow
+			} else {
+				p.dirMissing = true // a folder stele cannot place: a relative path after it asks (D113)
 			}
 		}
 	case "popd":
@@ -3510,7 +3522,7 @@ func (p *psReader) abs(v string) (string, bool) {
 	}
 	if !p.useNet && (v == "~" || strings.HasPrefix(v, "~"+string(filepath.Separator))) {
 		home := p.home()
-		if home == "" || !p.res.expand(len(home)) {
+		if home == "" || p.homeSet() || !p.res.expand(len(home)) {
 			return "", false
 		}
 		return short(filepath.Join(home, v[1:]))

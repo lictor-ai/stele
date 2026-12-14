@@ -83,7 +83,7 @@ func TestPowerShellDotNetFolder(t *testing.T) {
 		{"a nested pwsh, after a cd", `cd sub; pwsh -Command "` + w + `"`, in(sub, "a.go"), false},
 		{"a nested powershell sets it", `powershell -c "[IO.Directory]::SetCurrentDirectory('` + other + `'); ` + w + `"`, in(other, "a.go"), false},
 		{"a nested powershell sets it, the outer one is unknown after", `powershell -c "[IO.Directory]::SetCurrentDirectory('` + other + `')"; ` + w, nil, false},
-		{"a nested powershell, after a cd it cannot place", `cd $d; powershell -c "` + w + `"`, nil, false},
+		{"a nested powershell, after a cd it cannot place", `cd $d; powershell -c "` + w + `"`, nil, true},
 		{"Invoke-Expression, after a cd", `cd sub; iex "` + w + `"`, in(cwd, "a.go"), false},
 		// Code stele cannot read may set it: a relative path after it asks.
 		{"a script, then .NET", `./setup.ps1; ` + w, nil, true},

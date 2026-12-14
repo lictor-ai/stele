@@ -35,7 +35,7 @@ type cdFlow struct {
 func (p *parser) missing() bool { return !p.dirOK && (p.dir == missingDir || len(p.alts) > 0) }
 
 // lost makes the folder not known, as after a failed cd.
-func (p *parser) lost() { p.dir, p.dirOK, p.alts = missingDir, false, nil }
+func (p *parser) lost() { p.dir, p.dirOK, p.alts, p.old = missingDir, false, nil, oldDir{} }
 
 // chain is called at && or || read after l frames are open: a command that
 // is not the first after the first || may not be run when the cd failed, so an
@@ -117,4 +117,32 @@ func (p *parser) cdFails(to string) bool {
 	}
 	is, known := r.exists(to)
 	return !is || !known
+}
+
+// oldDir is the folder the last cd left and the one it went to, which is what
+// cd - goes back to (OLDPWD), while the command is still where that cd put it
+// and in the frame it was read in: a cd in a subshell, a group, a branch, a
+// list, or in more than one folder at once does not leave it (D113).
+type oldDir struct {
+	from, to string
+	frames   int
+}
+
+// setOld notes the cd from from, which was known when ok, to to.
+func (p *parser) setOld(from string, ok bool, to string) {
+	p.old = oldDir{}
+	if ok && !p.flow.failed {
+		p.old = oldDir{from, to, len(p.frames) + 1}
+	}
+}
+
+// back is the folder cd - goes to, when it is known.
+func (p *parser) back() (string, bool) {
+	o := p.old
+	l := len(p.frames)
+	if o.frames != l+1 || o.to != p.dir || !p.dirOK || p.missing() || len(p.alts) > 0 || p.flow.failed ||
+		l > 0 && p.frames[l-1].kind == kAndOr || p.setHere("OLDPWD") {
+		return "", false
+	}
+	return o.from, true
 }
