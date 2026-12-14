@@ -213,3 +213,21 @@ func (r *results) defines(name string) {
 func dirTilde(raw string) bool {
 	return len(raw) >= 2 && raw[0] == '~' && (raw[1] == '+' || raw[1] == '-') && (len(raw) == 2 || raw[2] == '/')
 }
+
+// stackTilde reports whether the word starts with ~+, ~-, ~N, ~+N or ~-N, as a
+// whole or before a slash: $PWD, $OLDPWD or a folder of the stack, which stele
+// places only for the first two, when it knows them.
+func stackTilde(raw string) bool {
+	if len(raw) < 2 || raw[0] != '~' {
+		return false
+	}
+	i := 1
+	if raw[i] == '+' || raw[i] == '-' {
+		i++
+	}
+	j := i
+	for j < len(raw) && raw[j] >= '0' && raw[j] <= '9' {
+		j++
+	}
+	return (i > 1 || j > i) && (j == len(raw) || raw[j] == '/')
+}

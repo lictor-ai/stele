@@ -315,8 +315,16 @@ func TestUnnamedCdSmall(t *testing.T) {
 		{"~+ at the start", `echo x > ~+/a`, ``, false, []string{"a"}},
 		{"~+ alone as a folder", `cd ~+; echo x > a`, ``, false, []string{"a"}},
 		{"~- known", `cd {ROOT}/sub; cd {ROOT}/docs; echo x > ~-/a`, ``, false, []string{"sub/a"}},
-		{"~- not known", `cd {ROOT}/sub; echo x > ~-/a`, ``, false, []string{"a"}},
-		{"~- not known, first", `echo x > ~-/a`, ``, false, nil},
+		{"~- known after one cd", `cd {ROOT}/sub; echo x > ~-/a`, ``, false, []string{"a"}},
+		{"~- not known, first", `echo x > ~-/a`, ``, true, nil},
+		{"~- after &&", `cd {ROOT}/sub && echo x > ~-/a`, ``, true, nil},
+		{"~- after OLDPWD set", `OLDPWD=/x; cd {ROOT}/sub; cd {ROOT}/docs; echo x > ~-/a`, ``, true, nil},
+		{"~+ after a branch", `if x; then cd {ROOT}/sub; fi; echo x > ~+/a`, ``, true, nil},
+		{"~+ after PWD set", `PWD=/x; echo x > ~+/a`, ``, true, nil},
+		{"~N", `echo x > ~1/a`, ``, true, nil},
+		{"~-N", `pushd {ROOT}/sub; echo x > ~-1/a`, ``, true, nil},
+		{"~+N", `echo x > ~+1/a`, ``, true, nil},
+		{"~- placed", `cd {ROOT}/sub; echo x > ~-/a`, ``, false, []string{"a"}},
 		{"a full path with a unix root, after an unknown cd", `cd $D && go test ./... > /tmp/out.txt 2>&1`, ``, false, nil},
 	} {
 		t.Run(c.name, func(t *testing.T) {

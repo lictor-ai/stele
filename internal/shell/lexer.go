@@ -2797,8 +2797,8 @@ func (p *parser) resolve(w word) (string, bool) {
 // abs is w's absolute path as written, which may be a glob's pattern.
 func (p *parser) abs(w word) (string, bool) {
 	if w.dynamic {
-		if p.missing() && !p.quiet && (strings.HasPrefix(w.raw, "~+") || strings.HasPrefix(w.raw, "~-")) {
-			p.res.over = true // ~+ is $PWD, and ~- is $OLDPWD, in a folder not known (D113)
+		if !p.quiet && stackTilde(w.raw) {
+			p.res.over = true // ~+, ~-, ~N: $PWD, $OLDPWD, the stack, not placed (D113)
 		}
 		return "", false
 	}
