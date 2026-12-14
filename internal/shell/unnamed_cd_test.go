@@ -283,6 +283,13 @@ func TestBashPopd(t *testing.T) {
 		{"a pushd to an unknown folder", `pushd $D; popd; echo x > a`, ``, true, nil},
 		{"a pushd in a subshell", `(pushd {ROOT}/docs); popd; echo x > a`, ``, true, nil},
 		{"a pushd that fails", `pushd {ROOT}/nonexist; popd; echo x > a`, ``, true, nil},
+		{"after source", `pushd {ROOT}/docs; . ./x.sh; popd; echo x > a`, ``, true, nil},
+		{"after eval", `pushd {ROOT}/docs; eval "$x"; popd; echo x > a`, ``, true, nil},
+		{"DIRSTACK set", `pushd {ROOT}/docs; DIRSTACK[1]={ROOT}/sub; popd; echo x > a`, ``, true, nil},
+		{"pushd -n does not move", `pushd -n {ROOT}/docs; echo x > a`, ``, false, []string{"a"}},
+		{"pushd -n, then popd", `pushd -n {ROOT}/docs; popd; echo x > a`, ``, true, nil},
+		{"a function that pops, then a popd", `f() { popd; }; pushd {ROOT}/docs; f; popd; echo x > a`, ``, true, nil},
+		{"function, cd -", `f() { cd {ROOT}/home; }; cd {ROOT}/sub; cd {ROOT}/docs; f; cd -; echo x > a`, ``, true, nil},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			realFolders(t)
@@ -304,6 +311,12 @@ func TestUnnamedCdSmall(t *testing.T) {
 		{"~-", `cd $D; echo x > ~-/f`, ``, true, nil},
 		// A path that starts with a slash does not depend on the folder.
 		{"a full path, after an unknown cd", `cd $D && go test ./... > {ROOT}/out.txt 2>&1`, ``, false, []string{"out.txt"}},
+		{"~+", `cd {ROOT}/sub; echo x > ~+/a`, ``, false, []string{"sub/a"}},
+		{"~+ at the start", `echo x > ~+/a`, ``, false, []string{"a"}},
+		{"~+ alone as a folder", `cd ~+; echo x > a`, ``, false, []string{"a"}},
+		{"~- known", `cd {ROOT}/sub; cd {ROOT}/docs; echo x > ~-/a`, ``, false, []string{"sub/a"}},
+		{"~- not known", `cd {ROOT}/sub; echo x > ~-/a`, ``, false, []string{"a"}},
+		{"~- not known, first", `echo x > ~-/a`, ``, false, nil},
 		{"a full path with a unix root, after an unknown cd", `cd $D && go test ./... > /tmp/out.txt 2>&1`, ``, false, nil},
 	} {
 		t.Run(c.name, func(t *testing.T) {

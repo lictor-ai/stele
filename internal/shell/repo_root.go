@@ -42,8 +42,8 @@ func hasGit(dir string) bool {
 	}
 	// A gitfile: gitdir: PATH, relative to the folder it is in. git reads the
 	// folder it names, and fails when that is not a repository.
-	b, err := os.ReadFile(filepath.Join(dir, ".git"))
-	if err != nil {
+	b, ok, _ := readBounded(filepath.Join(dir, ".git"), maxGitFile)
+	if !ok {
 		return false
 	}
 	rest, ok := strings.CutPrefix(strings.TrimRight(string(b), "\r\n"), "gitdir: ")
@@ -71,12 +71,12 @@ var bareConfig = regexp.MustCompile(`(?im)^\s*bare\s*=\s*(true|yes|on|1)\b`)
 // the repository bare is a repository git finds another way, or not at all
 // (D113), so the walk does not place the root.
 func validGitDir(gd string) bool {
-	if _, err := os.Stat(filepath.Join(gd, "HEAD")); err != nil {
+	if !validHead(filepath.Join(gd, "HEAD")) {
 		return false
 	}
 	common := gd
-	if b, err := os.ReadFile(filepath.Join(gd, "commondir")); err == nil {
-		if len(b) > maxGitFile {
+	if b, ok, exists := readBounded(filepath.Join(gd, "commondir"), maxGitFile); exists {
+		if !ok {
 			return false
 		}
 		c := strings.TrimRight(string(b), "\r\n")
@@ -192,4 +192,45 @@ func (p *parser) repoTarget(w word) (string, bool) {
 		}
 	}
 	return p.res.repoRoot(p.dir)
+}
+
+// readBounded reads path, at most max bytes: ok is false when it is longer or
+// cannot be read, exists when there is something there.
+func readBounded(path string, max int) (b []byte, ok, exists bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, false, !os.IsNotExist(err)
+	}
+	defer f.Close()
+	buf := make([]byte, max+1)
+	n, _ := io.ReadFull(f, buf)
+	return buf[:n], n <= max, true
+}
+
+var hexID = regexp.MustCompile(`^([0-9a-f]{40}|[0-9a-f]{64})$`)
+
+// validHead is git's validate_headref: HEAD is a file that holds ref: refs/…
+// or an object id, or a link into refs/. One that is empty, holds anything
+// else or is a folder is no repository's, and git looks further up.
+func validHead(path string) bool {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return false
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		to, err := os.Readlink(path)
+		return err == nil && strings.HasPrefix(filepath.ToSlash(to), "refs/")
+	}
+	if !fi.Mode().IsRegular() {
+		return false
+	}
+	b, ok, _ := readBounded(path, maxGitFile)
+	if !ok {
+		return false
+	}
+	s := strings.TrimSpace(string(b))
+	if rest, found := strings.CutPrefix(s, "ref:"); found {
+		return strings.HasPrefix(strings.TrimSpace(rest), "refs/")
+	}
+	return hexID.MatchString(s)
 }

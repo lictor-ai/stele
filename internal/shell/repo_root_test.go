@@ -45,6 +45,21 @@ func repoDirs(t *testing.T) string {
 	repo("outer", plain)
 	put("outer/headonly/.git/HEAD", "ref: refs/heads/main\n")
 	mk("outer/headonly/sub")
+	head := func(name, content string, folder bool) {
+		g := "outer/" + name + "/.git"
+		mk(g + "/objects")
+		mk(g + "/refs")
+		mk("outer/" + name + "/sub")
+		if folder {
+			mk(g + "/HEAD")
+		} else {
+			put(g+"/HEAD", content)
+		}
+	}
+	head("emptyhead", "", false)
+	head("garbagehead", "not a head\n", false)
+	head("dirhead", "", true)
+	head("idhead", "0123456789012345678901234567890123456789\n", false)
 	put("badfile/.git", "garbage\n")
 	mk("badfile/sub")
 	put("badptr/.git", "gitdir: nowhere\n")
@@ -102,6 +117,7 @@ func TestCdRepoRoot(t *testing.T) {
 	}{
 		{"from below", "repo/sub/deep", top + ` && echo x > a.go`, topPS + wps, either("repo/a.go", "repo/sub/deep/a.go")},
 		{"after ;", "repo/sub/deep", top + w, topPS + wps, either("repo/a.go", "repo/sub/deep/a.go")},
+		{"a HEAD that is an object id", "outer/idhead/sub", top + w, topPS + wps, either("outer/idhead/a.go", "outer/idhead/sub/a.go")},
 		{"from the root", "repo", top + w, topPS + wps, both("repo/a.go")},
 		{"cdup", "repo/sub/deep", `cd "$(git rev-parse --show-cdup)"` + w, `cd (git rev-parse --show-cdup)` + wps, either("repo/a.go", "repo/sub/deep/a.go")},
 		{"cdup from the root", "repo", `cd "$(git rev-parse --show-cdup)"` + w, `cd (git rev-parse --show-cdup)` + wps, both("repo/a.go")},
@@ -122,6 +138,9 @@ func TestCdRepoRoot(t *testing.T) {
 		{"no repository", "plain/x", top + w, topPS + wps, askBoth},
 		{"a .git that is no repository", "fake/in", top + w, topPS + wps, askBoth},
 		{"a .git with only a HEAD, in a repository", "outer/headonly/sub", top + w, topPS + wps, askBoth},
+		{"an empty HEAD, in a repository", "outer/emptyhead/sub", top + w, topPS + wps, askBoth},
+		{"a HEAD that is garbage, in a repository", "outer/garbagehead/sub", top + w, topPS + wps, askBoth},
+		{"a HEAD that is a folder, in a repository", "outer/dirhead/sub", top + w, topPS + wps, askBoth},
 		{"a .git file that is not one", "badfile/sub", top + w, topPS + wps, askBoth},
 		{"a .git file to nowhere", "badptr/sub", top + w, topPS + wps, askBoth},
 		{"a bare repository", "bare/sub", top + w, topPS + wps, askBoth},

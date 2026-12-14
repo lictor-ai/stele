@@ -414,6 +414,7 @@ func (p *parser) list(term string) {
 			}
 			if fnName {
 				fnName = false // function NAME
+				p.res.defines(t.w.text)
 				continue
 			}
 			if len(c.words) == 0 && t.w.plain() {
@@ -544,6 +545,7 @@ func (p *parser) list(term string) {
 					continue
 				case len(c.words) > 0:
 					// NAME(): a function definition.
+					p.res.defines(c.words[len(c.words)-1].text)
 					if q := p.next(); q.kind != tOp || q.op != ")" {
 						p.err = true
 						return
@@ -1046,7 +1048,28 @@ func (p *parser) readWord() word {
 	// ~ or ~/… is the home directory; ~user/… is not known. bash globs
 	// none of the home's characters.
 	if strings.HasPrefix(w.raw, "~") {
-		if home := p.home(); home != "" && (w.raw == "~" || w.raw[1] == '/') && p.res.expand(len(home)) {
+		if dirTilde(w.raw) {
+			// ~+ is $PWD, and ~- is $OLDPWD: where the command is, or where the last cd
+			// came from, when stele knows (D113).
+			v, ok := p.dirOK && !p.missing() && len(p.alts) == 0 && !p.setHere("PWD"), true
+			folder := p.dir
+			if w.raw[1] == '-' {
+				folder, v = p.back()
+			}
+			if v && ok && p.res.expand(len(folder)) {
+				var h strings.Builder
+				h.WriteString(folder)
+				rest := w.quoted
+				w.quoted = nil
+				w.quote(&h, 0, windows)
+				for _, i := range rest {
+					w.quoted = append(w.quoted, i+len(folder)-2)
+				}
+				w.text = folder + w.text[2:]
+			} else {
+				w.dynamic = true
+			}
+		} else if home := p.home(); home != "" && (w.raw == "~" || w.raw[1] == '/') && p.res.expand(len(home)) {
 			var h strings.Builder
 			h.WriteString(home)
 			rest := w.quoted
@@ -1452,6 +1475,9 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 		return
 	}
 	args := words[1:]
+	if p.res.fns[name(words[0])] {
+		p.stk, p.old = nil, oldDir{} // a function may pop, push or cd: the stack and OLDPWD are not known (D113)
+	}
 	switch name(words[0]) {
 	case "cd", "pushd":
 		if !inPipe {
@@ -2184,6 +2210,18 @@ func assignOp(s string) bool {
 // root of the repository, "$(git rev-parse --show-toplevel)", and cd - after a
 // cd of the same list, are the exceptions stele can name.
 func (p *parser) cd(pushd bool, args []word) {
+	if pushd {
+		for _, a := range args {
+			if a.text == "--" {
+				break
+			}
+			if a.text == "-n" && !a.dynamic {
+				// pushd -n adds to the stack and does not change the folder.
+				p.stk = nil
+				return
+			}
+		}
+	}
 	args = operands(args, nil)
 	if len(args) == 0 && !pushd {
 		// A cd with no word is cd ~ (D113).

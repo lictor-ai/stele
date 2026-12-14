@@ -176,7 +176,7 @@ func (p *parser) pushed(from string, ok bool) {
 // bash reads from the stack's other end.
 func (p *parser) popd(args []word) {
 	n := len(p.stk)
-	if len(args) != 0 || n == 0 || len(p.alts) > 0 || p.flow.failed {
+	if len(args) != 0 || n == 0 || len(p.alts) > 0 || p.flow.failed || p.dyn[sourced] || p.dyn[allVars] || p.setHere("DIRSTACK") {
 		p.lost()
 		return
 	}
@@ -198,4 +198,18 @@ func (p *parser) popd(args []word) {
 	if p.cdFails(e.dir) {
 		p.flow = cdFlow{failed: true, at: len(p.frames)}
 	}
+}
+
+// defines notes a function the command defines, by name.
+func (r *results) defines(name string) {
+	if r.fns == nil {
+		r.fns = map[string]bool{}
+	}
+	r.fns[name] = true
+}
+
+// dirTilde reports whether the word starts with ~+ or ~-, as a whole or
+// before a slash.
+func dirTilde(raw string) bool {
+	return len(raw) >= 2 && raw[0] == '~' && (raw[1] == '+' || raw[1] == '-') && (len(raw) == 2 || raw[2] == '/')
 }

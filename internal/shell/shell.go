@@ -184,6 +184,8 @@ type results struct {
 	// a function or alias called git (D113). Empty for a script a PowerShell
 	// command runs.
 	src string
+	// fns are the functions the command defines (D113).
+	fns map[string]bool
 }
 
 // fold notes an environment variable a PowerShell command set, once.
