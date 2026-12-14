@@ -998,3 +998,40 @@ func TestHookBashAndOrCd(t *testing.T) {
 		})
 	}
 }
+
+// A change of folder in a branch that may not run is not applied as if it
+// always ran (D111, #253): `cd internal; if (…) { cd .. }; … x.go` writes
+// internal/x.go or x.go, and the rule scoped to internal must apply to the
+// first, or the hook asks. Never allowed with only the wrong folder checked.
+func TestHookBashBranchCd(t *testing.T) {
+	root := project(t, "scope: [\"internal/**/*.go\"]\n\nNever build SQL by string concatenation.\n")
+	clock(t, time.Now())
+	if err := os.MkdirAll(filepath.Join(root, "internal"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for i, c := range []struct {
+		name    string
+		dialect adapter.Dialect
+		command string
+		stops   bool // denied or asked; false: let through
+	}{
+		{"powershell, cd back in an if", adapter.PowerShell, `cd internal; if ($c) { cd .. }; Set-Content x.go y`, true},
+		{"powershell, cd in an if", adapter.PowerShell, `if ($c) { cd internal }; Set-Content x.go y`, true},
+		{"powershell, cd in a loop", adapter.PowerShell, `foreach ($i in 1..2) { cd internal }; Set-Content x.go y`, true},
+		{"powershell, cd in a try", adapter.PowerShell, `try { cd internal } catch { }; Set-Content x.go y`, true},
+		{"powershell, an if that moves nothing", adapter.PowerShell, `if ($c) { Write-Host hi }; Set-Content x.go y`, false},
+		{"bash, cd back in an if", adapter.Bash, `cd internal; if [ -n "$c" ]; then cd ..; fi; echo > x.go`, true},
+		{"bash, cd in an if", adapter.Bash, `if [ -n "$c" ]; then cd internal; fi; echo > x.go`, true},
+		{"bash, cd in a loop", adapter.Bash, `for d in a b; do cd internal; done; echo > x.go`, true},
+		{"bash, cd in a case", adapter.Bash, `case $x in a) cd internal;; esac; echo > x.go`, true},
+		{"bash, an if that moves nothing", adapter.Bash, `if [ -n "$c" ]; then echo hi; fi; echo > x.go`, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ev := adapter.Event{Kind: adapter.PreShell, SessionID: "s1", PromptID: fmt.Sprintf("p%d", i), Cwd: root, Dialect: c.dialect, Command: c.command}
+			a := beforeBash(ev, adapter.Switches{})
+			if got := a.Deny || a.Ask != ""; got != c.stops {
+				t.Fatalf("deny %v ask %q, want stopped = %v: %+v", a.Deny, a.Ask, c.stops, a)
+			}
+		})
+	}
+}

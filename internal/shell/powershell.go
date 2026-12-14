@@ -178,6 +178,12 @@ type psStmt struct {
 	// method's argument: it is read in the block of the statement it is in.
 	job *psJob
 	inh bool
+	// conds are the blocks that may not run, or run more than once, the
+	// statement is in, outermost first (D111).
+	conds []psCond
+	// grp is set for a statement read inside ( … ), $( … ) or @( … ): it is part of
+	// the statement it is in.
+	grp bool
 }
 
 // psLexer splits a command into statements.
@@ -194,6 +200,13 @@ type psLexer struct {
 	cont        *psJob
 	contOpen    bool
 	inherit     bool // it reads what a word holds: its statements are in the job the word is in
+	// conds are the blocks open that may not run (D111); condOpen is, for each
+	// block open, whether it is one of them; closed is the last of them to
+	// close, which an else, elseif, catch or finally goes on; seq numbers them.
+	conds    []psCond
+	condOpen []bool
+	closed   psClosed
+	seq      int
 }
 
 // job is the job the block being read is in.
@@ -244,7 +257,7 @@ func defers(toks []psTok) int8 {
 // group when inGroup.
 func (l *psLexer) statements(inGroup bool) []psStmt {
 	var out []psStmt
-	cur := psStmt{depth: l.depth, later: l.top() != 0, async: l.top() == 2, job: l.job()}
+	cur := psStmt{depth: l.depth, later: l.top() != 0, async: l.top() == 2, job: l.job(), conds: l.conds}
 	end := func(piped bool) {
 		if len(cur.toks) > 0 {
 			cur.inh = l.inherit
@@ -254,7 +267,7 @@ func (l *psLexer) statements(inGroup bool) []psStmt {
 			}
 		}
 		l.contOpen = false
-		cur = psStmt{depth: l.depth, piped: piped, later: l.top() != 0, async: l.top() == 2, job: l.job()}
+		cur = psStmt{depth: l.depth, piped: piped, later: l.top() != 0, async: l.top() == 2, job: l.job(), conds: l.conds}
 	}
 	for l.i < len(l.s) {
 		s, i := l.s, l.i
@@ -276,23 +289,29 @@ func (l *psLexer) statements(inGroup bool) []psStmt {
 				k, job = 0, opened // run in the job, in a state of its own (D107)
 			}
 			cur.blk = true
+			cond, isCond := l.classify(cur.toks)
 			end(false)
 			l.depth++
+			l.condOpen = append(l.condOpen, isCond)
+			if isCond {
+				l.conds = append(slices.Clone(l.conds), cond)
+			}
 			l.kept = append(l.kept, k)
 			l.jobs, l.opens = append(l.jobs, job), append(l.opens, opened)
-			cur.depth, cur.later, cur.async, cur.job = l.depth, k != 0, k == 2, job
+			cur.depth, cur.later, cur.async, cur.job, cur.conds = l.depth, k != 0, k == 2, job, l.conds
 			l.i++
 		case c == '}':
 			end(false)
 			if l.depth > 0 {
 				l.depth--
 				l.kept = l.kept[:max(0, len(l.kept)-1)]
+				l.closeCond()
 				if n := len(l.jobs); n > 0 {
 					l.cont, l.jobs, l.opens = l.opens[n-1], l.jobs[:n-1], l.opens[:n-1]
 					l.contOpen = l.cont != nil
 				}
 			}
-			cur.depth, cur.later, cur.async, cur.job = l.depth, l.top() != 0, l.top() == 2, l.job()
+			cur.depth, cur.later, cur.async, cur.job, cur.conds = l.depth, l.top() != 0, l.top() == 2, l.job(), l.conds
 			l.i++
 		case c == '|' && i+1 < len(s) && s[i+1] == '|', c == '&' && i+1 < len(s) && s[i+1] == '&':
 			end(false)
@@ -334,12 +353,16 @@ func (l *psLexer) statements(inGroup bool) []psStmt {
 			array := c == '@'
 			l.i += 1 + btoi(array)
 			g := l.statements(true)
+			for i := range g {
+				g[i].grp = true
+			}
 			cur.toks = append(cur.toks, psTok{kind: psGroupK, group: g, array: array})
 		case c == '@' && i+1 < len(s) && s[i+1] == '{':
 			// A hash table: its keys and values are no command.
 			end(false)
 			l.depth++
 			l.kept = append(l.kept, l.top())
+			l.condOpen = append(l.condOpen, false)
 			l.jobs, l.opens = append(l.jobs, l.job()), append(l.opens, nil)
 			cur.depth = l.depth
 			l.i += 2
@@ -942,6 +965,9 @@ type psReader struct {
 	frames     []jobFrame
 	remote     int
 	netTouched bool
+	// chains are the blocks that may not run the statement being read is in,
+	// outermost first (D111).
+	chains []*psBranches
 }
 
 // start is the state of a process older than the command (D104). Code stele
@@ -1060,11 +1086,15 @@ type psLoc struct {
 func (p *psReader) run(command string) {
 	l := &psLexer{s: command}
 	first := true
+	outer := p.chains
+	p.chains = nil
 	for _, st := range l.statements(false) {
 		st.top = first
 		first = first && attrsOnly(st.toks) // [CmdletBinding()] on a line of its own
 		p.statement(st)
 	}
+	p.joinTo(0) // the blocks that may not run, which the last statement was in (D111)
+	p.chains = outer
 }
 
 // value expands the variables in a word. ok is false when it holds one

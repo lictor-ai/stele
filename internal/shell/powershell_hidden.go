@@ -140,6 +140,9 @@ func (p *psReader) statement(st psStmt) {
 		p.async++
 		defer func() { p.async-- }()
 	}
+	if !st.inh && !st.grp {
+		p.sync(st)
+	}
 	p.prologue(st)
 	p.read(st)
 }

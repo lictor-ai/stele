@@ -273,7 +273,7 @@ func TestTargets(t *testing.T) {
 		{command: "/usr/bin/time -o log -f %e tee f", want: []Target{at("f", T)}},
 
 		// A case pattern's ) closes nothing. The branch's cd may not run.
-		{command: "(case x in a) cd sub;; (b) true;; esac; echo > in.go); echo > out.go", want: []Target{at("out.go", R)}, unknown: 1},
+		{command: "(case x in a) cd sub;; (b) true;; esac; echo > in.go); echo > out.go", want: []Target{at("sub/in.go", R), at("in.go", R), at("out.go", R)}}, // the arm may not run (D111)
 		{command: "case $x in *.go) echo > g;; *) echo > h;; esac", want: []Target{at("g", R), at("h", R)}},
 
 		// More wrappers.
@@ -422,10 +422,10 @@ func TestTargets(t *testing.T) {
 		// A cd in a body that is not in braces or a subshell leaves the
 		// directory unknown, though bash only defines the function: it writes
 		// c.go here.
-		{command: "f() if true; then cd a; fi; echo > c.go", unknown: 1},
-		{command: "f() case x in x) cd a;; esac; echo > c.go", unknown: 1},
-		{command: "f() for x in y; do cd a; done; echo > c.go", unknown: 1},
-		{command: "f() while cd a; do break; done; echo > c.go", unknown: 1},
+		{command: "f() if true; then cd a; fi; echo > c.go", want: []Target{at("a/c.go", R), at("c.go", R)}},
+		{command: "f() case x in x) cd a;; esac; echo > c.go", want: []Target{at("a/c.go", R), at("c.go", R)}},
+		{command: "f() for x in y; do cd a; done; echo > c.go", want: []Target{at("a/c.go", R), at("c.go", R)}},
+		{command: "f() while cd a; do break; done; echo > c.go", want: []Target{at("a/c.go", R), at("c.go", R)}},
 
 		// Paths.
 		{os: "unix", command: "echo > /tmp/x", want: []Target{{Path: "/tmp/x", Kind: R}}},
@@ -686,10 +686,10 @@ func TestTargetsVarsSetConditionally(t *testing.T) {
 		// a subshell is undone.
 		{command: "c && cd b; echo > f", want: []Target{at("b/f", R), at("f", R)}}, // D110
 		{command: "c || cd b\necho > f", want: []Target{at("b/f", R), at("f", R)}},
-		{command: "if c; then cd b; fi; echo > f", unknown: 1},
-		{command: "if c; then cd b; else echo > f; fi", unknown: 1},
-		{command: "case $v in a) cd b;; esac; echo > f", unknown: 1},
-		{command: "while c; do cd b; done; echo > f", unknown: 1},
+		{command: "if c; then cd b; fi; echo > f", want: []Target{at("b/f", R), at("f", R)}},
+		{command: "if c; then cd b; else echo > f; fi", want: []Target{at("f", R)}},
+		{command: "case $v in a) cd b;; esac; echo > f", want: []Target{at("b/f", R), at("f", R)}},
+		{command: "while c; do cd b; done; echo > f", want: []Target{at("b/f", R), at("f", R)}},
 		{command: "if c; then cd b; echo > f; fi", want: []Target{at("b/f", R)}},
 		{command: "cd b && echo > f", want: []Target{at("b/f", R)}},
 		{command: "c |\ncd b; echo > f", want: []Target{at("f", R)}},
@@ -796,16 +796,16 @@ func TestTargetsGroupRedirect(t *testing.T) {
 		{command: "f() { cd b; } > log; echo > f", want: []Target{at("log", R), at("f", R)}},
 		// if, loops, case and subshells.
 		{command: "X=a; if c; then X=b; fi > $X/log", unknown: 1},
-		{command: "if c; then cd b; fi > log", unknown: 1},
-		{command: "if cd b; then :; fi > log", unknown: 1},
+		{command: "if c; then cd b; fi > log", want: []Target{at("b/log", R), at("log", R)}},
+		{command: "if cd b; then :; fi > log", want: []Target{at("b/log", R), at("log", R)}},
 		{command: "X=a; while c; do X=b; done > $X/log", unknown: 1},
-		{command: "while c; do cd b; done > log", unknown: 1},
+		{command: "while c; do cd b; done > log", want: []Target{at("b/log", R), at("log", R)}},
 		{command: "X=a; for X in b; do :; done > $X/log", unknown: 1},
 		{command: "X=a; for i in 1; do X=b; done > $X/log", unknown: 1},
-		{command: "for i in 1; do cd b; done > log", unknown: 1},
+		{command: "for i in 1; do cd b; done > log", want: []Target{at("b/log", R), at("log", R)}},
 		{command: "X=a; for i in 1; { X=b; } > $X/log", unknown: 1},
 		{command: "X=a; case $v in a) X=b;; esac > $X/log", unknown: 1},
-		{command: "case $v in a) cd b;; esac > log", unknown: 1},
+		{command: "case $v in a) cd b;; esac > log", want: []Target{at("b/log", R), at("log", R)}},
 		{command: "X=a; ( X=b ) > $X/log", unknown: 1},
 		{command: "( cd b ) > log; echo > f", want: []Target{at("log", R), at("f", R)}},
 		{command: "X=a; if c; then Y=b; fi > $X/log", want: []Target{at("a/log", R)}},
