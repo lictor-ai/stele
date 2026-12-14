@@ -649,7 +649,8 @@ func TestTargetsVarsSetConditionally(t *testing.T) {
 		// So do a pipeline's and a background command's.
 		{command: "X=a; echo | X=b; echo > $X/f", unknown: 1},
 		{command: "X=a; X=b | cat; echo > $X/f", unknown: 1},
-		{command: "X=a; X=b & echo > $X/f", unknown: 1},
+		// A background list runs in a subshell: X is still a (D114).
+		{command: "X=a; X=b & echo > $X/f", want: []Target{at("a/f", R)}},
 		// An assignment before a command is for that command only.
 		{command: "X=a; X=b true; echo > $X/f", unknown: 1},
 		{command: "X=a; X=b env Y=c true; echo > $Y/f", unknown: 1},
@@ -662,7 +663,7 @@ func TestTargetsVarsSetConditionally(t *testing.T) {
 		{command: "X=a; true | { Y=1; X=b; }; echo > $X/f", unknown: 1},
 		{command: "X=a; { X=b; } | cat; echo > $X/f", unknown: 1},
 		{command: "X=a; { X=b; } |& cat; echo > $X/f", unknown: 1},
-		{command: "X=a; { X=b; } & echo > $X/f", unknown: 1},
+		{command: "X=a; { X=b; } & echo > $X/f", want: []Target{at("a/f", R)}},
 		{command: "X=a; { X=b; } 2>&1 | tee log; echo > $X/f", want: []Target{at("log", Tee)}, unknown: 1},
 		{command: "X=a; time { X=b; } | cat; echo > $X/f", unknown: 1},
 		{command: "X=a; { { X=b; }; } | cat; echo > $X/f", unknown: 1},

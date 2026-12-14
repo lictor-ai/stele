@@ -205,6 +205,9 @@ func (r *results) defines(name string) {
 	if r.fns == nil {
 		r.fns = map[string]bool{}
 	}
+	if !r.fns[name] {
+		r.undo = append(r.undo, undo{kind: uFn, name: name})
+	}
 	r.fns[name] = true
 }
 

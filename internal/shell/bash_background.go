@@ -1,0 +1,205 @@
+package shell
+
+import "strings"
+
+// A list followed by & runs entirely in a subshell (D114, #257, #199): in
+// `cd a && b &` the cd, like an assignment, a function it defines or a pushd,
+// is not made in the shell that goes on. The parser notes the state where each
+// list starts (listMark) and puts it back at the &; what the list writes is
+// placed before that, in the folder the list is in.
+
+// listMark is the state where the list being read started: the folders, the
+// stack and cd - (D113), a cd that failed (D109), and how far the log of
+// changes to variables and functions had got.
+type listMark struct {
+	dir    string
+	dirOK  bool
+	alts   []string
+	old    oldDir
+	stk    []stkEnt
+	flow   cdFlow
+	undoAt int
+}
+
+// markList notes the state as a list starts. A list that no other list holds
+// open can never be put back to an earlier mark, so the log is cut there.
+func (p *parser) markList() {
+	if p.res.lists == 1 && len(p.frames) == 0 {
+		p.res.undo = p.res.undo[:0]
+	}
+	p.mk = listMark{p.dir, p.dirOK, p.alts, p.old, p.stk, p.flow, len(p.res.undo)}
+}
+
+// background puts the state back to where the list that ends in & started: it
+// ran in a subshell.
+func (p *parser) background() {
+	m := p.mk
+	p.dir, p.dirOK, p.alts, p.old, p.stk, p.flow = m.dir, m.dirOK, m.alts, m.old, m.stk, m.flow
+	p.res.rollback(m.undoAt)
+}
+
+// The kinds of change the log holds.
+const (
+	uVar   = iota // a variable set or removed
+	uDyn          // a variable made unknown, or known again
+	uClear        // every variable removed: saved holds them
+	uFn           // a function defined
+)
+
+// undo is one change to the variables or the functions, with what it replaced.
+type undo struct {
+	kind  int
+	name  string
+	val   string
+	had   bool
+	flag  bool
+	vars  map[string]string
+	dyn   map[string]bool
+	saved map[string]string
+}
+
+// rollback undoes the changes made since the log was n long.
+func (r *results) rollback(n int) {
+	n = min(n, len(r.undo))
+	for i := len(r.undo) - 1; i >= n; i-- {
+		u := r.undo[i]
+		switch u.kind {
+		case uVar:
+			if u.had {
+				u.vars[u.name] = u.val
+			} else {
+				delete(u.vars, u.name)
+			}
+		case uDyn:
+			if u.had {
+				u.dyn[u.name] = u.flag
+			} else {
+				delete(u.dyn, u.name)
+			}
+		case uClear:
+			clear(u.vars)
+			for k, v := range u.saved {
+				u.vars[k] = v
+			}
+		case uFn:
+			delete(r.fns, u.name)
+		}
+	}
+	r.undo = r.undo[:n]
+}
+
+// setVar makes name known, as value.
+func (p *parser) setVar(name, value string) {
+	old, had := p.vars[name]
+	p.res.undo = append(p.res.undo, undo{kind: uVar, name: name, val: old, had: had, vars: p.vars})
+	p.vars[name] = value
+}
+
+// delVar removes name from the known variables.
+func (p *parser) delVar(name string) {
+	if old, had := p.vars[name]; had {
+		p.res.undo = append(p.res.undo, undo{kind: uVar, name: name, val: old, had: true, vars: p.vars})
+		delete(p.vars, name)
+	}
+}
+
+// setDyn marks name unknown, or known again when on is false.
+func (p *parser) setDyn(name string, on bool) {
+	old, had := p.dyn[name]
+	if had == on && (!on || old) {
+		return // already as it is
+	}
+	p.res.undo = append(p.res.undo, undo{kind: uDyn, name: name, flag: old, had: had, dyn: p.dyn})
+	if on {
+		p.dyn[name] = true
+	} else {
+		delete(p.dyn, name)
+	}
+}
+
+// clearVars removes every known variable, but keep when it is a name.
+func (p *parser) clearVars(keep string) {
+	if len(p.vars) == 0 {
+		return
+	}
+	saved := make(map[string]string, len(p.vars))
+	for k, v := range p.vars {
+		saved[k] = v
+	}
+	p.res.undo = append(p.res.undo, undo{kind: uClear, vars: p.vars, saved: saved})
+	home, ok := p.vars[keep]
+	clear(p.vars)
+	if ok && keep != "" {
+		p.vars[keep] = home
+	}
+}
+
+// chdirOpt reads an option of env or sudo that sets the folder the command
+// runs in: -C and --chdir for env, -D and --chdir for sudo (#259), as a word of
+// its own or with its value attached. It reports the folder, how many words of
+// rest it took, and whether the option was one. takes are the options of the
+// wrapper that take a value.
+func chdirOpt(wrapper string, opt word, rest []word, takes map[string]bool) (dir word, used int, ok bool) {
+	if wrapper != "env" && wrapper != "sudo" {
+		return word{}, 0, false
+	}
+	short := "-C"
+	if wrapper == "sudo" {
+		short = "-D"
+	}
+	t := opt.text
+	value := func(attached string, hasAttached bool) (word, int, bool) {
+		switch {
+		case hasAttached:
+			if opt.dynamic || opt.glob || opt.split || strings.HasPrefix(attached, "~") {
+				return word{dynamic: true}, 0, true
+			}
+			return word{raw: attached, text: attached}, 0, true
+		case len(rest) > 0:
+			return rest[0], 1, true
+		}
+		return word{}, 0, false // an option with no value: the command fails
+	}
+	switch {
+	case strings.HasPrefix(t, "--"):
+		// getopt takes any prefix of a long option that no other one shares.
+		n, v, has := strings.Cut(t[2:], "=")
+		if n != "" && strings.HasPrefix("chdir", n) {
+			return value(v, has)
+		}
+	case len(t) > 1:
+		// A cluster of short options: the first that takes a value takes the
+		// rest of the word, or the next word.
+		for j := 1; j < len(t); j++ {
+			key := "-" + t[j:j+1]
+			if !takes[key] {
+				continue
+			}
+			if key == short {
+				return value(t[j+1:], j+1 < len(t))
+			}
+			return word{}, 0, false // another option's value, not a folder
+		}
+	}
+	return word{}, 0, false
+}
+
+// chdirInner moves the folder to where env -C or sudo -D runs its command, one
+// folder after another, each from the one before. A folder stele cannot name
+// is not known, as after a cd to one (D113): a relative path in the command
+// asks. The caller puts the folder back.
+func (p *parser) chdirInner(dirs []word) {
+	for _, w := range dirs {
+		to, ok := "", false
+		if !w.dynamic && !w.glob {
+			p.quiet = true
+			to, ok = p.resolve(w)
+			p.quiet = false
+		}
+		if ok {
+			p.dir, p.dirOK, p.alts = to, true, nil
+		} else {
+			p.dir, p.dirOK, p.alts = missingDir, false, nil
+		}
+	}
+}

@@ -186,6 +186,10 @@ type results struct {
 	src string
 	// fns are the functions the command defines (D113).
 	fns map[string]bool
+	// undo logs the changes to variables and functions since the list that a
+	// & may put back began; lists counts the lists being read (D114).
+	undo  []undo
+	lists int
 }
 
 // fold notes an environment variable a PowerShell command set, once.
