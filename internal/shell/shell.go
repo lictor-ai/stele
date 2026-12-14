@@ -111,6 +111,7 @@ func readCommand(command, cwd string, ifs bool) *results {
 	from := r.ifs
 	p := &parser{src: command, res: r, vars: map[string]string{}, dyn: map[string]bool{}, dir: clean(cwd), dirOK: cwd != ""}
 	p.list("")
+	r.finishFns(0)
 	if r.ifs && !from {
 		return readCommand(command, cwd, true)
 	}
@@ -186,6 +187,15 @@ type results struct {
 	src string
 	// fns are the functions the command defines (D113).
 	fns map[string]bool
+	// bodies are the definitions of those functions, which a call reads again
+	// (D115): defs holds each one made; muted counts the bodies being read where
+	// they are defined, whose effects are thrown away; replayed, the bytes of
+	// bodies read again.
+	bodies   map[string]*fnDef
+	defs     []*fnDef
+	muted    int
+	fnsAny   bool // unset -f of a name stele could not read: any function may be gone
+	replayed int
 	// undo logs the changes to variables and functions since the list that a
 	// & may put back began; lists counts the lists being read (D114).
 	undo     []undo
