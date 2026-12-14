@@ -152,6 +152,7 @@ func (l *psLexer) closeCond() {
 	}
 	m := len(l.conds)
 	l.closed = psClosed{valid: true, depth: l.depth, cond: l.conds[m-1]}
+	l.inElem, l.elemGroups = true, l.groups
 	l.conds = l.conds[:m-1]
 }
 
@@ -228,20 +229,6 @@ type psBranches struct {
 	endDiff bool
 	leaves  bool
 	pipe    *psPipe
-}
-
-// onlyRedirs reports whether the words of a statement are redirections only:
-// `} 2>&1 | Select-Object -First 1` pipes the block all the same.
-func onlyRedirs(toks []psTok) bool {
-	for i, t := range toks {
-		switch {
-		case t.kind == psMergeK, t.kind == psRedirK:
-		case i > 0 && toks[i-1].kind == psRedirK: // its target
-		default:
-			return false
-		}
-	}
-	return true
 }
 
 // canLeave reports whether the loop c may stop at any statement of its body.

@@ -38,6 +38,19 @@ func TestPowerShellCallBlockPiped(t *testing.T) {
 		{"& block, 2>&1", `& { cd sub; 1; cd .. } 2>&1 | Select-Object -First 1; Set-Content x y`, stkAsks},
 		{"& block, a redirection to a file", `& { cd sub; 1; cd .. } 2> err.txt | Select-Object -First 1; Set-Content x y`, stkAsks},
 		{"% block, 2>&1", `1..3 | % { cd sub; $_; cd .. } 2>&1 | Select-Object -First 1; Set-Content x y`, stkAsks},
+		// A parameter or an argument after the block does not unpipe it.
+		{"Invoke-Command, -ArgumentList", `Invoke-Command { cd sub; 1; cd .. } -ArgumentList 1 | Select-Object -First 1; Set-Content x y`, stkAsks},
+		{"% block, -OutVariable", `1..3 | % { cd sub; $_; cd .. } -OutVariable o | Select-Object -First 1; Set-Content x y`, stkAsks},
+		{"& block, a splat", `& { cd sub; 1; cd .. } @args | Select-Object -First 1; Set-Content x y`, stkAsks},
+		{"& block, an argument and a group", `& { cd sub; 1; cd .. } (1) 2>&1 | Select-Object -First 1; Set-Content x y`, stkAsks},
+		{"Invoke-Command, -ArgumentList, not piped", `Invoke-Command { cd sub; 1; cd .. } -ArgumentList 1; Set-Content x y`, stkAt("x")},
+		{"% block, -OutVariable, not piped", `1..3 | % { cd sub; $_; cd .. } -OutVariable o; Set-Content x y`, stkAt("x")},
+		{"& block, a splat, not piped", `& { cd sub; 1; cd .. } @args; Set-Content x y`, stkAt("x")},
+		{"& block, Out-Null after an argument", `Invoke-Command { cd sub; 1; cd .. } -ArgumentList 1 | Out-Null; Set-Content x y`, stkAt("x")},
+		{"a block in an earlier statement", `& { cd sub; 1; cd .. }; Get-Item . | Select -First 1; Set-Content x y`, stkAt("x")},
+		{"a block in an earlier line", "& { cd sub; 1; cd .. }\nGet-Item . | Select -First 1\nSet-Content x y", stkAt("x")},
+		{"a block, then a pipe in a group", `& { cd sub; 1; cd .. } (Get-Item . | Select -First 1); Set-Content x y`, stkAt("x")},
+
 		// A local Invoke-Command runs once, in place, as & does.
 		{"Invoke-Command, Select -First", `Invoke-Command { cd sub; 1; cd .. } | Select-Object -First 1; Set-Content x y`, stkAsks},
 		{"Invoke-Command -ScriptBlock", `Invoke-Command -ScriptBlock { cd sub; 1; cd .. } | Select-Object -First 1; Set-Content x y`, stkAsks},
