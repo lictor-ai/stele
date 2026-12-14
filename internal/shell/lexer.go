@@ -1588,10 +1588,15 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 	}
 	// A command named by a variable, and the options that decide what a command
 	// writes, are read (D116).
-	p.useDeps(words[0])
-	for _, a := range words[1:] {
-		if strings.HasPrefix(a.text, "-") {
-			p.useDepsAs(a, true)
+	p.useDepsAs(words[0], true)
+	if !readOnly[name(words[0])] {
+		for _, a := range words[1:] {
+			if strings.HasPrefix(a.text, "-") || a.text == "" && len(a.deps) > 0 {
+				if name(words[0]) == "sort" && len(a.deps) == 0 && !strings.HasPrefix(a.text, "-o") && !strings.HasPrefix(a.text, "--output") {
+					continue
+				}
+				p.useDepsAs(a, true)
+			}
 		}
 	}
 	args := words[1:]

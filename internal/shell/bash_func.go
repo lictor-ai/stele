@@ -371,6 +371,7 @@ func (p *parser) noteLocal(n string) {
 	sc.seen[n] = true
 	v, had := p.vars[n]
 	d, dh := p.dyn[n]
+	p.noteChange(n) // a local in a loop body hides what the loop read of the name: the next lap reads the global again (D116)
 	rd, rdh := p.res.readAt[n]
 	sc.locals = append(sc.locals, localVar{name: n, val: v, had: had, dyn: d, dynHad: dh, cond: len(p.frames) > sc.base, read: rd, readHad: rdh})
 	delete(p.res.readAt, n)

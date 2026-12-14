@@ -214,3 +214,12 @@ func (p *parser) dropEnd(s dropSnap) {
 		r.unknown++
 	}
 }
+
+// readOnly are the commands that write nothing whatever options they get, so a
+// variable that makes an option of theirs is not one that decides what they
+// write. sort is not listed: it writes with -o, which finishIn looks for, or by a variable.
+var readOnly = map[string]bool{
+	"echo": true, "printf": true, "head": true, "tail": true, "cut": true, "grep": true,
+	"uniq": true, "wc": true, "cat": true, "ls": true, "test": true, "[": true, "sleep": true,
+	"true": true, "false": true,
+}
