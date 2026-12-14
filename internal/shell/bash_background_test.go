@@ -163,6 +163,31 @@ func TestBashBackgroundListBounded(t *testing.T) {
 	}
 }
 
+// Clearing the variables is logged by copy, and a & puts them back: past a
+// budget of copies it is not, and the command asks, so a long command of many
+// variables and many clears followed by & costs no more than the budget (it
+// was quadratic: 6000 variables, 256 KiB of `. x &`, took over a minute).
+func TestBashBackgroundClearBounded(t *testing.T) {
+	dir := cdRoot(t)
+	var head strings.Builder
+	for i := 0; i < 6000; i++ {
+		fmt.Fprintf(&head, "A%d=1;", i)
+	}
+	for _, form := range []string{". x & ", "unset -v $n & ", "{ . x; } & "} {
+		t.Run(form, func(t *testing.T) {
+			command := head.String() + strings.Repeat(form, (maxCommand-head.Len())/len(form))
+			start := time.Now()
+			r := Read(command, dir)
+			if d := time.Since(start); d > 2*time.Second {
+				t.Errorf("took %v", d)
+			}
+			if !r.Over {
+				t.Errorf("Over = false: the clears past the budget are not logged, so it asks")
+			}
+		})
+	}
+}
+
 // env -C and sudo -D run the command in another folder (#259): what it writes is
 // placed there. The line's own redirections are opened by the shell, here, and
 // the folder here does not change.

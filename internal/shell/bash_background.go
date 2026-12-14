@@ -38,6 +38,10 @@ func (p *parser) background() {
 	p.res.rollback(m.undoAt)
 }
 
+// maxUndoWork bounds the variables copied into the log by clears, and so put
+// back by the & that follows them, in all.
+const maxUndoWork = 1 << 17
+
 // The kinds of change the log holds.
 const (
 	uVar   = iota // a variable set or removed
@@ -122,12 +126,24 @@ func (p *parser) clearVars(keep string) {
 	if len(p.vars) == 0 {
 		return
 	}
+	home, ok := p.vars[keep]
+	// Saving the variables costs one for each, and so does putting them back at
+	// a &, which may then be followed by another clear: the work of all of them is
+	// bounded. Past it the clear is not logged, so a & does not put the variables
+	// back, and the command asks.
+	if p.res.undoWork += len(p.vars); p.res.undoWork > maxUndoWork {
+		p.res.over = true
+		clear(p.vars)
+		if ok && keep != "" {
+			p.vars[keep] = home
+		}
+		return
+	}
 	saved := make(map[string]string, len(p.vars))
 	for k, v := range p.vars {
 		saved[k] = v
 	}
 	p.res.undo = append(p.res.undo, undo{kind: uClear, vars: p.vars, saved: saved})
-	home, ok := p.vars[keep]
 	clear(p.vars)
 	if ok && keep != "" {
 		p.vars[keep] = home
