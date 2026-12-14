@@ -69,6 +69,7 @@ type fnScope struct {
 	stk    []stkEnt
 	undoAt int
 	retDir bool
+	loopBase int // the loops open where the call began (D116)
 	locals []localVar
 	seen   map[string]bool
 }
@@ -79,6 +80,8 @@ type localVar struct {
 	had         bool // was a known variable
 	dyn, dynHad bool
 	cond        bool // declared where it may not run: unknown afterwards
+	read        int  // results.readAt of the name before the declaration, put back with it (D116)
+	readHad     bool
 }
 
 // muteSnap is the state where a function body began, put back when it ends.
@@ -142,6 +145,7 @@ func (r *results) setFn(name string, fd *fnDef) {
 		r.bodies = map[string]*fnDef{}
 	}
 	r.undo = append(r.undo, undo{kind: uBody, name: name, fn: r.bodies[name]})
+	r.gen++
 	r.bodies[name] = fd
 	r.defs = append(r.defs, fd)
 }
@@ -287,7 +291,7 @@ func (p *parser) callFn(fd *fnDef, inPipe bool, call []word) {
 		f.cond = p.frames[l-1].cond
 	}
 	p.bodies = append(p.bodies, body{braces: noBody})
-	p.fnScopes = append(p.fnScopes, fnScope{base: len(p.frames), dir: dir, dirOK: ok, alts: alts, old: old, stk: stk, undoAt: undoAt})
+	p.fnScopes = append(p.fnScopes, fnScope{base: len(p.frames), dir: dir, dirOK: ok, alts: alts, old: old, stk: stk, undoAt: undoAt, loopBase: len(r.loops)})
 	args := p.args
 	p.args = call
 	if fd.shifts && call != nil {
@@ -335,6 +339,7 @@ func (p *parser) callFn(fd *fnDef, inPipe bool, call []word) {
 			p.lost()
 		}
 		end := len(r.undo)
+		r.quiet++ // the changes were noted as they were made
 		for _, u := range r.undo[min(undoAt, end):end] {
 			switch u.kind {
 			case uVar, uDyn:
@@ -345,6 +350,7 @@ func (p *parser) callFn(fd *fnDef, inPipe bool, call []word) {
 				p.forgetAll()
 			}
 		}
+		r.quiet--
 	}
 }
 
@@ -365,14 +371,24 @@ func (p *parser) noteLocal(n string) {
 	sc.seen[n] = true
 	v, had := p.vars[n]
 	d, dh := p.dyn[n]
-	sc.locals = append(sc.locals, localVar{name: n, val: v, had: had, dyn: d, dynHad: dh, cond: len(p.frames) > sc.base})
+	p.noteChange(n) // a local in a loop body hides what the loop read of the name: the next lap reads the global again (D116)
+	rd, rdh := p.res.readAt[n]
+	sc.locals = append(sc.locals, localVar{name: n, val: v, had: had, dyn: d, dynHad: dh, cond: len(p.frames) > sc.base, read: rd, readHad: rdh})
+	delete(p.res.readAt, n)
 }
 
 // putLocals puts back the variables a body declared local.
 func (p *parser) putLocals(sc fnScope) {
+	p.res.quiet++ // the shell has the value it had before the call: nothing a loop reads changed
+	defer func() { p.res.quiet-- }()
 	for i := len(sc.locals) - 1; i >= 0; i-- {
 		v := sc.locals[i]
 		p.res.frames++
+		if v.readHad {
+			p.res.readAt[v.name] = v.read
+		} else {
+			delete(p.res.readAt, v.name)
+		}
 		switch {
 		case v.cond:
 			p.forget(v.name)
@@ -624,6 +640,7 @@ func (p *parser) shiftArgs(args []word, inPipe bool) {
 	if p.args == nil || len(p.fnScopes) == 0 || p.res.muted > 0 || inPipe {
 		return
 	}
+	p.res.gen++
 	n := 1
 	if len(args) > 0 {
 		v, err := strconv.Atoi(args[0].text)
@@ -649,6 +666,7 @@ func (p *parser) setArgs(args []word, inPipe bool) {
 	if p.args == nil || len(p.fnScopes) == 0 || p.res.muted > 0 || inPipe {
 		return
 	}
+	p.res.gen++
 	ops, found := []word(nil), false
 	for i := 0; i < len(args) && !found; i++ {
 		a := args[i]

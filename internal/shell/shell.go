@@ -205,6 +205,24 @@ type results struct {
 	undo     []undo
 	lists    int
 	undoWork int // variables copied into undo by clears, up to maxUndoWork
+
+	// A loop's pass reads what the one before set (D116, #195). clock numbers the
+	// reads of a known variable inside a loop and the changes to a variable;
+	// readAt maps a name to the last read of it, and lastRead is the last of any.
+	// loops are the loops open, outermost first: a change to a name read since a
+	// loop began is one that loop's next pass reads. gen counts the changes to the
+	// variables, functions and arguments, for a heredoc's body (#204). quiet is
+	// above 0 while a change is only the end of a construct forgetting what it
+	// set, which was a change when it was made. loopWork and dropWork are costs
+	// tests bound.
+	clock, lastRead int
+	readAt          map[string]int
+	strongAt        map[string]int // readAt for the reads of a command name or option
+	loops           []loopRec
+	gen             int
+	quiet           int
+	loopWork        int
+	dropWork        int
 }
 
 // fold notes an environment variable a PowerShell command set, once.
