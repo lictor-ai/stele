@@ -1005,6 +1005,9 @@ type psLoc struct {
 	dir, loc string
 	ok, lost bool
 	missing  bool // dirMissing (D106)
+	// unsure is set for a pushd that may have failed, or that follows one: a
+	// popd of it returns to a folder that is not known (D106).
+	unsure bool
 }
 
 // run reads a command's statements.
@@ -1539,7 +1542,7 @@ var psCommands = map[string]string{
 	"set-location": "cd", "cd": "cd", "sl": "cd", "chdir": "cd",
 	"push-location": "pushd", "pushd": "pushd",
 	"pop-location": "popd", "popd": "popd",
-	"invoke-webrequest": "web", "iwr": "web", "curl": "web", "wget": "web", "invoke-restmethod": "web", "irm": "web",
+	"expand-archive": "expand", "invoke-webrequest": "web", "iwr": "web", "curl": "web", "wget": "web", "invoke-restmethod": "web", "irm": "web",
 	"new-object": "object",
 	"powershell": "pwsh", "powershell.exe": "pwsh", "pwsh": "pwsh", "pwsh.exe": "pwsh",
 	"cmd": "cmd", "cmd.exe": "cmd",
@@ -1593,6 +1596,7 @@ var psParams = map[string][]string{
 	"move":   {"path", "literalpath", "destination", "filter", "include", "exclude", "credential"},
 	"rename": {"path", "literalpath", "newname", "credential"},
 	"remove": {"path", "literalpath", "filter", "include", "exclude", "stream", "credential"},
+	"expand": {"path", "literalpath", "destinationpath", "force"},
 	"cd":     {"path", "literalpath", "stackname"},
 	"pushd":  {"path", "literalpath", "stackname"},
 	"popd":   {"stackname"},
@@ -2261,7 +2265,7 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 		p.moved()
 		ps, _ := path(0)
 		if kind == "pushd" {
-			p.stack = append(p.stack, psLoc{p.dir, p.loc, p.dirOK, p.dirLost, p.dirMissing})
+			p.stack = append(p.stack, psLoc{p.dir, p.loc, p.dirOK, p.dirLost, p.dirMissing, false})
 		}
 		if len(ps) == 0 {
 			return
@@ -2284,9 +2288,11 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 		}
 		if d, ok := p.abs(v); ok {
 			if p.gone(d) {
-				// The change fails and the folder stays; pushd pushes nothing.
+				// The change fails and the folder stays, and a pushd pushes nothing,
+				// as far as the look at the disk says; it was made before the
+				// command ran, so the entry stays and a popd of it is unknown.
 				if kind == "pushd" {
-					p.stack = p.stack[:len(p.stack)-1]
+					p.stack[len(p.stack)-1].unsure = true
 				}
 				p.dirOK, p.dirMissing = false, true
 				return
@@ -2310,8 +2316,20 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 		if n := len(p.stack); n > 0 {
 			l := p.stack[n-1]
 			p.dir, p.loc, p.dirOK, p.dirLost, p.dirMissing, p.stack = l.dir, l.loc, l.ok, l.lost, l.missing, p.stack[:n-1]
+			if l.unsure {
+				// It returns to the folder before it, or to the one before that.
+				for i := range p.stack {
+					p.stack[i].unsure = true
+				}
+				p.dirOK, p.dirMissing = false, true
+			}
 		} else {
 			p.dirOK = false
+		}
+	case "expand":
+		// Expand-Archive makes the destination folder (D106).
+		if dest := p.second(named, "destinationpath", at); len(dest) > 0 {
+			p.addTok(dest[0], Create, true)
 		}
 	case "web":
 		if out := named["outfile"]; out != nil {
@@ -2568,10 +2586,10 @@ func (p *psReader) nestedText(script string, bash bool) {
 			p.res.over = true
 			return
 		}
-		rel := p.res.rel
+		wrote := p.res.wrote
 		defer func() {
-			if p.res.rel != rel {
-				p.deferred = true
+			if p.res.wrote != wrote {
+				p.deferred = true // it wrote a path: relative, or $PWD\a.go, which is the folder it is written in
 			}
 		}()
 	}
@@ -2727,6 +2745,13 @@ func (p *psReader) dotnet(head string, rest []psTok) {
 	}
 	if typ == "io.directory" || typ == "system.io.directory" {
 		switch {
+		case method == "createdirectory":
+			// [IO.Directory]::CreateDirectory(path) makes the folder (D106).
+			if len(args) > 0 {
+				p.addNet(args[0], Create)
+			} else {
+				p.res.unknown++
+			}
 		case method == "setcurrentdirectory":
 			v, ok := "", false
 			if len(args) > 0 {
@@ -3407,8 +3432,13 @@ func (p *psReader) unplaced() {
 // stele cannot read ran, when a target was not placed, or for a network path,
 // which it does not look at: the change is taken to succeed, as before (D106).
 func (p *psReader) gone(d string) bool {
-	if p.blind || p.dirLost || p.res.unknown > 0 || networkPath(d) || p.res.couldMake(d) {
+	if p.blind || p.dirLost || p.res.unknown > 0 || networkPath(d) {
 		return false
+	}
+	if made, removed := p.res.madeOrRemoved(d); made {
+		return false
+	} else if removed {
+		return true // the command removed it, or a folder above it
 	}
 	is, known := p.res.exists(d)
 	return !is || !known

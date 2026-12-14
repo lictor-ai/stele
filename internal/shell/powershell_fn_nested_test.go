@@ -4,7 +4,9 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // exp is what a read is expected to give.
@@ -64,7 +66,7 @@ func TestPowerShellNestedInBody(t *testing.T) {
 		{"cmd, a cd before the function", `cd sub; function f { cmd /c "echo x > a.go" }; f`, exp{under(filepath.Join(cwd, "sub"), "a.go"), false}, nil},
 		{"cmd, a cd back", `function f { cmd /c "echo x > a.go" }; cd sub; cd ..; f`, ask("a.go"), nil},
 		{"cmd, Pop-Location", `function f { cmd /c "echo x > a.go" }; Push-Location sub; Pop-Location; f`, ask("a.go"), nil},
-		{"cmd, an absolute path", `function f { cmd /c "echo x > ` + filepath.ToSlash(filepath.Join(other, "b.go")) + `" }; cd sub; f`, exp{under(other, "b.go"), false}, nil},
+		{"cmd, an absolute path", `function f { cmd /c "echo x > ` + filepath.ToSlash(filepath.Join(other, "b.go")) + `" }; cd sub; f`, exp{under(other, "b.go"), true}, nil}, // any write asks: stele does not tell the folder it is in from the one it names
 		{"powershell -c", `function f { powershell -c "Set-Content a.go x" }; cd sub; f`, ask("a.go"), nil},
 		{"pwsh -Command", `function f { pwsh -Command "Set-Content a.go x" }; cd sub; f`, ask("a.go"), nil},
 		{"bash -c", `function f { bash -c 'echo x > a.go' }; cd sub; f`, ask("a.go"), nil},
@@ -76,6 +78,12 @@ func TestPowerShellNestedInBody(t *testing.T) {
 		{"a script block, no cd", `$sb = { cmd /c "echo x > a.go" }; & $sb`, here("a.go"), nil},
 		{"a script block, a nested powershell", `$sb = { powershell -c "Set-Content a.go x" }; cd sub; & $sb`, ask("a.go"), nil},
 		{"a filter", `filter f { cmd /c "echo x > a.go" }; cd sub; 1 | f`, ask("a.go"), nil},
+		// A path that is the folder it is written in, $PWD, is placed as written.
+		{"bash -c, $PWD", `function f { bash -c 'echo x > "$PWD/a.go"' }; cd sub; f`, ask("a.go"), nil},
+		{"powershell -c, $PWD", `function f { powershell -c 'Set-Content $PWD\a.go x' }; cd sub; f`, ask("a.go"), nil},
+		// A nested script that moves and writes nothing is no write to ask about.
+		{"bash -c, a cd and no write", `function f { bash -c 'cd sub2 && make' }; cd sub; f`, exp{nil, false}, nil},
+		{"cmd, a read", `function f { cmd /c "type a.go" }; cd sub; f`, exp{nil, false}, nil},
 		// The body's own target is flagged the same.
 		{"the body's own target", `function f { Set-Content a.go x }; cd sub; f`, ask("a.go"), nil},
 		// A body that moves the folder: the nested script is placed in neither.
@@ -142,7 +150,7 @@ func TestPowerShellMissingFolder(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(cwd, "file.txt"), nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	for _, d := range []string{"existing", "internal", "sub"} {
+	for _, d := range []string{"existing", "internal", "sub", "A", "rmme", "rmme/sub"} {
 		if err := os.MkdirAll(filepath.Join(cwd, d), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -176,11 +184,27 @@ func TestPowerShellMissingFolder(t *testing.T) {
 		// The folder stays, but is not read as it: after a failed change a relative
 		// .NET path is the process's, and the location's cmdlets are not placed.
 		{"a missing folder, then .NET", `cd nonexist; [IO.File]::WriteAllText('a.go','x')`, exp{under(cwd, "a.go"), false}, &exp{nil, true}},
+		// A folder the command makes, by a call stele reads.
+		{"CreateDirectory", `[IO.Directory]::CreateDirectory('newd'); cd newd; Set-Content a x`, exp{[]string{filepath.Join(cwd, "newd"), filepath.Join(cwd, "newd", "a")}, false}, &exp{[]string{filepath.Join(cwd, "newd", "a")}, true}},
+		{"CreateDirectory, System.", `[System.IO.Directory]::CreateDirectory('newd'); Set-Location newd; Set-Content a x`, exp{[]string{filepath.Join(cwd, "newd"), filepath.Join(cwd, "newd", "a")}, false}, &exp{[]string{filepath.Join(cwd, "newd", "a")}, true}},
+		{"Expand-Archive", `Expand-Archive -Path a.zip -DestinationPath out; cd out; Set-Content a x`, exp{[]string{filepath.Join(cwd, "out"), filepath.Join(cwd, "out", "a")}, false}, nil},
+		{"Expand-Archive, positional", `Expand-Archive a.zip out; cd out; Set-Content a x`, exp{[]string{filepath.Join(cwd, "out"), filepath.Join(cwd, "out", "a")}, false}, nil},
+		// Scaffolding stele does not read asks: the folder is not there when it looks.
+		{"cargo new", `cargo new r; cd r; Set-Content a.go x`, none, nil},
+		{"tar", `tar -xf a.tar; cd d; Set-Content a.go x`, none, nil},
+		// A folder the command removed is not there when it changes into it.
+		{"Remove-Item, then cd", `Remove-Item rmme -Recurse; cd rmme; Set-Content a.go x`, exp{[]string{filepath.Join(cwd, "rmme")}, true}, nil},
+		{"Remove-Item above, then cd", `Remove-Item rmme -Recurse; cd rmme\sub; Set-Content a.go x`, exp{[]string{filepath.Join(cwd, "rmme")}, true}, nil},
+		{"Remove-Item, made again", `Remove-Item rmme -Recurse; mkdir rmme; cd rmme; Set-Content a x`, exp{[]string{filepath.Join(cwd, "rmme"), filepath.Join(cwd, "rmme", "a")}, false}, nil},
+		{"Remove-Item below, then cd", `Remove-Item rmme\sub -Recurse; cd rmme; Set-Content a x`, exp{[]string{filepath.Join(cwd, "rmme", "sub"), filepath.Join(cwd, "rmme", "a")}, false}, nil},
+		{"made, then removed, then cd", `mkdir rmme; Remove-Item rmme; cd rmme; Set-Content a x`, exp{[]string{filepath.Join(cwd, "rmme")}, true}, nil},
 		// A later cd to a folder that is there names the folder again.
 		{"a missing folder, then an absolute cd", `cd nonexist; cd '` + existing + `'; Set-Content a.go y`, exp{under(existing, "a.go"), false}, nil},
 		{"a missing folder, then a relative cd", `cd nonexist; cd existing; Set-Content a.go y`, none, nil},
-		{"a missing folder, then Pop-Location", `Push-Location existing; Push-Location nonexist; Pop-Location; Set-Content a.go y`, exp{under(cwd, "a.go"), false}, nil},
-		{"a missing folder, then Pop-Location twice", `Push-Location existing; Push-Location nonexist; Pop-Location; Pop-Location; Set-Content a.go y`, exp{nil, false}, nil},
+		{"a missing folder, then Pop-Location", `Push-Location existing; Push-Location nonexist; Pop-Location; Set-Content a.go y`, none, nil}, // the look may be wrong: it pops to one of two folders
+		{"a missing folder, then Pop-Location twice", `Push-Location existing; Push-Location nonexist; Pop-Location; Pop-Location; Set-Content a.go y`, none, nil},
+		{"a pushd that was made by the command", `pushd 'A'; cargo new r; pushd r; popd; Set-Content x.go 1`, none, nil},
+		{"a pushd that is there", `pushd existing; pushd ..; popd; Set-Content x.go 1`, exp{under(existing, "x.go"), false}, nil},
 		{"Push-Location, a missing folder, then Pop-Location of nothing", `Push-Location nonexist; Pop-Location; Set-Content a.go y`, none, nil},
 		// .NET: SetCurrentDirectory and CurrentDirectory = throw and the folder stays.
 		{"SetCurrentDirectory", `[IO.Directory]::SetCurrentDirectory('nonexist'); [IO.File]::WriteAllText('a.go','x')`, none, nil},
@@ -263,4 +287,44 @@ func TestPowerShellMissingFolderBudget(t *testing.T) {
 		runBoth(t, `cd '`+unc+`'; Set-Content a x`, cwd, exp{[]string{unc + `\a`}, false}, exp{[]string{unc + `\a`}, false})
 		runBoth(t, `[IO.Directory]::SetCurrentDirectory('`+unc+`'); [IO.File]::WriteAllText('a','x')`, cwd, exp{[]string{unc + `\a`}, false}, exp{[]string{unc + `\a`}, false})
 	})
+}
+
+// A look at the disk that stalls, on a network or a mapped drive, does not hold
+// the hook: it is not known, so a relative write after it asks, and it is the
+// last (D106).
+func TestPowerShellMissingFolderStalls(t *testing.T) {
+	env(t, map[string]string{})
+	cwd := t.TempDir()
+	release := make(chan struct{})
+	old, oldLimit := folderExists, lookLimit
+	var n atomic.Int32
+	folderExists = func(string) bool { n.Add(1); <-release; return true }
+	lookLimit = 20 * time.Millisecond
+	t.Cleanup(func() { close(release); folderExists, lookLimit = old, oldLimit })
+	runBoth(t, `cd a; Set-Content a.go y`, cwd, exp{nil, true}, exp{nil, true})
+	n.Store(0)
+	runBoth(t, `cd a; cd b; cd c; Set-Content a.go y`, cwd, exp{nil, true}, exp{nil, true})
+	if n.Load() != 2 { // one look a read, the first and only
+		t.Errorf("looked %d times for two reads, want 2", n.Load())
+	}
+}
+
+// On Windows the looks are kept without regard to case.
+func TestPowerShellMissingFolderCase(t *testing.T) {
+	if !windows {
+		t.Skip("file names are case-sensitive here")
+	}
+	env(t, map[string]string{})
+	cwd := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(cwd, "existing"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old := folderExists
+	n := 0
+	folderExists = func(p string) bool { n++; return old(p) }
+	t.Cleanup(func() { folderExists = old })
+	ReadPowerShell(`cd existing; cd ..; cd EXISTING; cd ..`, cwd)
+	if n != 2 {
+		t.Errorf("looked %d times, want 2", n)
+	}
 }
