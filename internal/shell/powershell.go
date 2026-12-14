@@ -319,7 +319,7 @@ func (l *psLexer) statements(inGroup bool) []psStmt {
 			l.i += 2
 		case c == '|':
 			if len(cur.toks) == 0 && l.closed.valid && l.closed.depth == l.depth && l.closed.cond.pipe != nil {
-				l.closed.cond.pipe.out = true // } | Select-Object -First 1: it may stop the block
+				l.closed.cond.pipe.out = !neverStops(s[i+1:]) // } | Select-Object -First 1: it may stop the block
 			}
 			cur.out = true
 			end(true)
@@ -2394,8 +2394,12 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 				return
 			}
 			p.dir, p.loc = d, ""
-			if (p.dirLost || p.dirMissing) && filepath.IsAbs(psPath(v)) {
-				p.dirOK, p.dirLost, p.dirMissing = true, false, false // it names the folder, as it is
+			if filepath.IsAbs(psPath(v)) {
+				// It names the folder, as it is: whatever made the location unknown is
+				// over (D112), a path stele cannot read (cd $v), a drive (cd env:), code
+				// it cannot read (D102), a folder that is not there (D106), a variable
+				// an earlier call set (D104) or a parameter (D105).
+				p.dirOK, p.dirLost, p.dirMissing, p.dirSess, p.dirParam = true, false, false, false, false
 			}
 		} else {
 			p.dirOK = false

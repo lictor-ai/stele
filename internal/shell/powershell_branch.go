@@ -35,6 +35,9 @@ type psCond struct {
 	// loop, a switch, a trap.
 	touch, over bool
 	els         bool // an else: an if with one always runs one of its blocks
+	// once is a block of & or . that runs once and to its end, unless it is piped
+	// to a command that stops it: it is then read as a try is, from pipe.out.
+	once bool
 	// pipe is set when the block is followed by a |, and leaves is set for a
 	// method's block: the body may be left at any statement, by a break or
 	// continue in a function it calls, or by a command downstream that stops it.
@@ -87,6 +90,10 @@ func (l *psLexer) classify(toks []psTok) (psCond, bool) {
 		c.touch = true
 	case w == "catch", w == "finally":
 		cont, c.touch = true, true
+	case (w == "&" || w == ".") && len(toks) == h+1:
+		// & { … } and . { … } run once, to the end, unless a command downstream
+		// stops them (#262): the block is left partway only when pipe.out is set.
+		c.touch, c.once = true, true
 	case w == "foreach-object", w == "%", w == "foreach":
 		// -Begin and -End run once, -Process once for each input.
 		if h+1 < len(toks) && oneShot(toks[len(toks)-1]) {
@@ -205,6 +212,7 @@ type psBranches struct {
 	id, block int
 	touch     bool
 	over      bool
+	once      bool // a block of & or ., which runs to its end unless it is piped to a command that stops it
 	exh       bool // an else was read: one block always runs
 	s0        psSnap
 	outs      []psSnap
@@ -221,6 +229,32 @@ type psBranches struct {
 
 // canLeave reports whether the loop c may stop at any statement of its body.
 func (c *psBranches) canLeave() bool { return c.leaves || c.pipe != nil && c.pipe.out }
+
+// neverStops reports whether the rest of a command, after a |, begins with an
+// element that never stops what feeds it and is the last of its pipeline:
+// Out-Null and Out-Default read all their input (#262). Out-Null | Select -First 1
+// is no such case, and nor is Out-Null with an argument: both ask.
+func neverStops(rest string) bool {
+	rest = strings.TrimLeft(rest, " \t\r\n")
+	j := 0
+	for j < len(rest) && (letter(rest[j]) || rest[j] == '-') {
+		j++
+	}
+	if w := strings.ToLower(rest[:j]); w != "out-null" && w != "out-default" {
+		return false
+	}
+	rest = strings.TrimLeft(rest[j:], " \t")
+	if rest == "" {
+		return true
+	}
+	switch rest[0] {
+	case ';', '\n', '\r', '}', ')':
+		return true
+	case '&':
+		return len(rest) > 1 && rest[1] == '&'
+	}
+	return false
+}
 
 // leavable is called for what may leave the body of a loop partway, without an
 // error: a call of a function or script block the command defined, which may
@@ -258,7 +292,7 @@ func (p *psReader) sync(st psStmt, conds []psCond, cont bool) {
 	for j := 0; j < n; j++ {
 		cd := conds[j]
 		if j >= len(p.chains) {
-			p.chains = append(p.chains, &psBranches{id: cd.chain, block: cd.id, touch: cd.touch, over: cd.over, s0: p.snap(), cur: p.cur, started: true, leaves: cd.leaves, pipe: cd.pipe})
+			p.chains = append(p.chains, &psBranches{id: cd.chain, block: cd.id, touch: cd.touch, over: cd.over, once: cd.once, s0: p.snap(), cur: p.cur, started: true, leaves: cd.leaves, pipe: cd.pipe})
 			continue
 		}
 		c := p.chains[j]
@@ -302,7 +336,7 @@ func leavesBlock(toks []psTok) bool {
 // statement, so every state it passed through goes on after it. A loop's body is
 // read in the state it starts in, and what goes on after it is where it ends.
 func (p *psReader) note(c *psBranches) {
-	if !c.touch || c.over && !c.canLeave() {
+	if !c.touch || (c.over || c.once) && !c.canLeave() {
 		return
 	}
 	if s := p.snap(); !s.same(c.s0) {

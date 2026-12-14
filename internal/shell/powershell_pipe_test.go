@@ -1,0 +1,74 @@
+package shell
+
+import (
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// A block run by & or . that is piped to a command that stops it early may be
+// left partway, as a ForEach-Object block is: what is after it is read in the
+// state it began in or any it passed through, and a relative path asks (D111,
+// #262). One that is not piped, or is piped to Out-Null or Out-Default as the
+// next element, which never stop what feeds them, runs to its end.
+func TestPowerShellCallBlockPiped(t *testing.T) {
+	realFolders(t)
+	cwd := stkDirs(t)
+	root := filepath.ToSlash(cwd)
+	for _, tt := range []struct {
+		name, cmd string
+		want      stkWant
+	}{
+		// Stopped downstream: it asks.
+		{"& block, Select -First", `& { cd sub; 1; cd .. } | Select-Object -First 1; Set-Content x y`, stkAsks},
+		{". block, Select -First", `. { cd sub; 1; cd .. } | Select-Object -First 1; Set-Content x y`, stkAsks},
+		{"& block, a foreach in it", `& { foreach ($d in 1,2) { cd sub; $d; cd .. } } | Select-Object -First 1; Set-Content x y`, stkAsks},
+		{"& block, assigned", `$r = & { cd sub; 1; cd .. } | Select-Object -First 1; Set-Content x y`, stkAsks},
+		{"& block, one cd", `& { cd sub } | Select-Object -First 1; Set-Content x y`, stkAsks},
+		{"& block, Select alias", `& { cd sub; 1; cd .. } | select -first 1; Set-Content x y`, stkAsks},
+		{"& block, Select on the next line", "& { cd sub; 1; cd .. } |\n  Select-Object -First 1\nSet-Content x y", stkAsks},
+		{"& block, a push and pop", `& { Push-Location sub; 1; Pop-Location } | Select-Object -First 1; Set-Content x y`, stkAsks},
+		{"& block, the .NET folder", `& { [IO.Directory]::SetCurrentDirectory('sub'); 1 } | Select-Object -First 1; [IO.File]::WriteAllText('x','y')`, stkAsks},
+		{"& block, piped to another command", `& { cd sub; 1; cd .. } | Out-String; Set-Content x y`, stkAsks},
+		{"& block, two pipes", `& { cd sub; 1; cd .. } | Write-Output | Select-Object -First 1; Set-Content x y`, stkAsks},
+		{"& block, in a block", `if ($c) { & { cd sub; 1; cd .. } | Select-Object -First 1 }; Set-Content x y`, stkAsks},
+		{"& block, a write in it", `& { cd sub; Set-Content a y; 1; cd .. } | Select-Object -First 1`, stkWant{[]string{"sub/a"}, false}},
+
+		// Out-Null and Out-Default never stop their input, as the next element.
+		{"& block, Out-Null", `& { cd sub; 1; cd .. } | Out-Null; Set-Content x y`, stkAt("x")},
+		{"& block, Out-Default", `& { cd sub; 1; cd .. } | Out-Default; Set-Content x y`, stkAt("x")},
+		{"% block, Out-Null", `Get-ChildItem -Directory | % { Push-Location $_; git pull; Pop-Location } | Out-Null; Set-Content z y`, stkAt("z")},
+		{"% block, Out-Default", `Get-ChildItem -Directory | % { Push-Location $_; git pull; Pop-Location } | Out-Default; Set-Content z y`, stkAt("z")},
+		{"% block, out-null in lower case", `Get-ChildItem -Directory | % { Push-Location $_; git pull; Pop-Location } | out-null; Set-Content z y`, stkAt("z")},
+		{"Where-Object block, Out-Null", `1..3 | ? { cd sub; $_; cd .. } | Out-Null; Set-Content z y`, stkAt("z")},
+		{"% block, Out-Null last in the command", `1..3 | % { cd sub; $_; cd .. } | Out-Null`, stkWant{}},
+		{"% block, Out-Null on a new line", "1..3 | % { cd sub; $_; cd .. } | Out-Null\nSet-Content z y", stkAt("z")},
+		{"% block, Out-Null in a block", `if ($c) { 1..3 | % { cd sub; $_; cd .. } | Out-Null }; Set-Content z y`, stkAt("z")},
+		{"% block, Out-Null with a space", `1..3 | % { cd sub; $_; cd .. } |   Out-Null  ; Set-Content z y`, stkAt("z")},
+		{"% block, Out-Null before &&", `1..3 | % { cd sub; $_; cd .. } | Out-Null && Set-Content z y`, stkAt("z")},
+		// A block that ends elsewhere than it began asks, as before.
+		{"% block, a cd, Out-Null", `1..3 | % { cd sub } | Out-Null; Set-Content z y`, stkAsks},
+
+		// Out-Null is not the next element, or is not Out-Null: it asks.
+		{"% block, Select, then Out-Null", `1..3 | % { cd sub; $_; cd .. } | Select-Object -First 1 | Out-Null; Set-Content z y`, stkAsks},
+		{"% block, Out-Null, then Select", `1..3 | % { cd sub; $_; cd .. } | Out-Null | Select-Object -First 1; Set-Content z y`, stkAsks},
+		{"% block, Out-Null with an argument", `1..3 | % { cd sub; $_; cd .. } | Out-Null -InputObject 1; Set-Content z y`, stkAsks},
+		{"% block, another command", `1..3 | % { cd sub; $_; cd .. } | Out-Nullx; Set-Content z y`, stkAsks},
+		{"% block, Out-String", `1..3 | % { cd sub; $_; cd .. } | Out-String | Select-Object -First 1; Set-Content z y`, stkAsks},
+		{"& block, Select, then Out-Null", `& { cd sub; 1; cd .. } | Select-Object -First 1 | Out-Null; Set-Content z y`, stkAsks},
+		{"& block, Out-Null, then Select", `& { cd sub; 1; cd .. } | Out-Null | Select-Object -First 1; Set-Content z y`, stkAsks},
+
+		// Not piped, or nothing that moves: nothing new asks.
+		{"& block, not piped", `& { cd sub; 1; cd .. }; Set-Content x y`, stkAt("x")},
+		{". block, not piped", `. { cd sub; 1; cd .. }; Set-Content x y`, stkAt("x")},
+		{"& block, one cd, not piped", `& { cd sub }; Set-Content x y`, stkAt("sub/x")},
+				{"& block, no cd, Select -First", `& { Write-Host a; 1 } | Select-Object -First 1; Set-Content x y`, stkAt("x")},
+		{"& block, a full path after it", `& { cd sub; 1; cd .. } | Select-Object -First 1; Set-Content {ROOT}/x y`, stkAt("x")},
+		{"& block, a full path cd after it", `& { cd sub2; 1; cd .. } | Select-Object -First 1; cd {ROOT}/sub; Set-Content x y`, stkAt("sub/x")},
+		{"& block, a write in it, not piped", `& { cd sub; Set-Content a y; cd .. }`, stkAt("sub/a")},
+		{"& block, last in its pipeline", `1 | & { cd sub; $input; cd .. }; Set-Content x y`, stkAt("x")},
+	} {
+		tt.cmd = strings.ReplaceAll(tt.cmd, "{ROOT}", root)
+		runStkCases(t, cwd, []stkCase{stkSame(tt.name, tt.cmd, tt.want)})
+	}
+}
