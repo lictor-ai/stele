@@ -870,7 +870,7 @@ type psReader struct {
 	dir   string
 	dirOK bool
 	loc   string  // the drive the command moved to when it is no disk: "env", "variable", "hklm" …; "" for files
-	stack []psLoc // Push-Location's
+	stk   psStacks // the location stacks (D108)
 	depth int     // nested shells read
 	wild  psWild  // how the command being read takes a wildcard
 	expr  bool    // the words read are an expression's, as a method's arguments: a + chain is one string
@@ -952,6 +952,7 @@ type psReader struct {
 // function, an alias, a typed variable, a drive letter and subst an earlier
 // call made are a documented gap.
 func (p *psReader) start() {
+	p.stk = newStacks(p.persist)
 	if !p.persist {
 		return
 	}
@@ -2310,8 +2311,17 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 		}
 		p.moved()
 		ps, _ := path(0)
+		name, nameOK := p.stackName(named["stackname"], given["stackname"])
+		pushed, pushOK := "", false
 		if kind == "pushd" {
-			p.stack = append(p.stack, psLoc{p.dir, p.loc, p.dirOK, p.dirLost, p.dirMissing, false})
+			pushed, pushOK = p.stk.push(name, nameOK, psLoc{p.dir, p.loc, p.dirOK, p.dirLost, p.dirMissing, false})
+		} else if given["stackname"] {
+			// Set-Location -StackName s makes s the current stack and moves
+			// nowhere; with a path it fails, and nothing changes (D108).
+			if len(ps) == 0 {
+				p.stk.current(name, nameOK)
+			}
+			return
 		}
 		if len(ps) == 0 {
 			return
@@ -2337,8 +2347,8 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 				// The change fails and the folder stays, and a pushd pushes nothing,
 				// as far as the look at the disk says; it was made before the
 				// command ran, so the entry stays and a popd of it is unknown.
-				if kind == "pushd" {
-					p.stack[len(p.stack)-1].unsure = true
+				if kind == "pushd" && pushOK {
+					p.stk.unsure(pushed)
 				}
 				p.dirOK, p.dirMissing = false, true
 				return
@@ -2359,18 +2369,24 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 			return
 		}
 		p.moved()
-		if n := len(p.stack); n > 0 {
-			l := p.stack[n-1]
-			p.dir, p.loc, p.dirOK, p.dirLost, p.dirMissing, p.stack = l.dir, l.loc, l.ok, l.lost, l.missing, p.stack[:n-1]
+		name, nameOK := p.stackName(named["stackname"], given["stackname"])
+		l, res := p.stk.pop(name, nameOK)
+		switch res {
+		case popOK:
+			p.dir, p.loc, p.dirOK, p.dirLost, p.dirMissing = l.dir, l.loc, l.ok, l.lost, l.missing
 			if l.unsure {
 				// It returns to the folder before it, or to the one before that.
-				for i := range p.stack {
-					p.stack[i].unsure = true
-				}
+				p.stk.markUnsure()
 				p.dirOK, p.dirMissing = false, true
 			}
-		} else {
-			p.dirOK = false
+		case popNone:
+			// An empty stack: the pop fails, and the location stays (D108).
+		case popSess:
+			// An earlier call may have pushed: where it returns is not known, and
+			// is one an earlier call set (D108).
+			p.dirOK, p.dirSess = false, true
+		default:
+			p.dirOK, p.dirMissing = false, true
 		}
 	case "expand":
 		// Expand-Archive makes the destination folder (D106).

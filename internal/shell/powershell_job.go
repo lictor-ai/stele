@@ -213,7 +213,7 @@ type jobFrame struct {
 	dirSess, dirParam             bool
 	netOK, netMissing, netTouched bool
 	moves, deferred, netDeferred  bool
-	stack                         []psLoc
+	stk                           psStacks
 	vars                          map[string]string
 	params                        []psFrame
 	ptaint                        map[string]bool
@@ -252,10 +252,10 @@ func (p *psReader) pushJob(j *psJob) {
 	}
 	p.jobArgs(j)
 	p.frames = append(p.frames, jobFrame{p.dir, p.loc, p.net, p.dirOK, p.dirLost, p.dirMissing, p.dirSess, p.dirParam,
-		p.netOK, p.netMissing, p.netTouched, p.moves, p.deferred, p.netDeferred, p.stack, p.vars, p.params, p.ptaint,
+		p.netOK, p.netMissing, p.netTouched, p.moves, p.deferred, p.netDeferred, p.stk, p.vars, p.params, p.ptaint,
 		p.blind, p.typedAll, p.hidden, p.pathSet, p.alias, p.drives, maps.Clone(p.set), maps.Clone(p.typed)})
 	p.cur = j
-	p.vars, p.params, p.ptaint, p.stack = map[string]string{}, nil, nil, nil
+	p.vars, p.params, p.ptaint, p.stk = map[string]string{}, nil, nil, newStacks(false) // a new process, or runspace: no location pushed, and it is known (D108)
 	p.loc, p.dirSess, p.dirParam = "", false, false
 	p.moves, p.deferred, p.netDeferred, p.netTouched = false, false, false, false
 	p.dir, p.dirOK, p.dirLost, p.dirMissing = "", false, false, true
@@ -280,7 +280,7 @@ func (p *psReader) leaveJob() {
 	touched := p.netTouched
 	p.dir, p.loc, p.net, p.dirOK, p.dirLost, p.dirMissing, p.dirSess, p.dirParam = f.dir, f.loc, f.net, f.dirOK, f.dirLost, f.dirMissing, f.dirSess, f.dirParam
 	p.netOK, p.netMissing, p.netTouched, p.moves, p.deferred, p.netDeferred = f.netOK, f.netMissing, f.netTouched, f.moves, f.deferred, f.netDeferred
-	p.stack, p.vars, p.params, p.ptaint = f.stack, f.vars, f.params, f.ptaint
+	p.stk, p.vars, p.params, p.ptaint = f.stk, f.vars, f.params, f.ptaint
 	p.cur = j.outer()
 	if j.cmd != jobThread {
 		// A new process, or another machine: what ran there is not what the

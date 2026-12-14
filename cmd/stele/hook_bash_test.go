@@ -849,3 +849,43 @@ func TestHookPowerShellJob(t *testing.T) {
 		})
 	}
 }
+
+// A named location stack is not the default one (D108): Pop-Location pops the
+// default stack, which is empty, and the location stays in sub, so the write is
+// sub/a.go, under the rule. Codex's shell reads it as that and denies; the
+// PowerShell tool, a session where an earlier call may have pushed, does not
+// know where the pop returns and asks.
+func TestHookPowerShellNamedStack(t *testing.T) {
+	root := project(t, hookRules)
+	clock(t, time.Now())
+	if err := os.MkdirAll(filepath.Join(root, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for i, c := range []struct {
+		name, command string
+		deny, ask     bool // Codex: denied, or asked
+		toolDeny      bool // the PowerShell tool: denied; else it must at least ask
+	}{
+		{"an unnamed pop of a named push", `Push-Location sub -StackName s; Pop-Location; Set-Content a.go x`, true, false, false},
+		{"the same stack popped", `Push-Location sub -StackName s; Pop-Location -StackName s; Set-Content a.go x`, true, false, true},
+		{"the stack of a name stele cannot read", `Push-Location sub -StackName $n; Pop-Location; Set-Content a.go x`, false, true, false},
+		{"a pop of nothing", `Pop-Location; Set-Content a.go x`, true, false, false},
+		{"outside the rule", `Push-Location sub -StackName s; Pop-Location; Set-Content a.txt x`, false, false, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ev := adapter.Event{Kind: adapter.PreShell, SessionID: "s1", PromptID: fmt.Sprintf("p%d", i), Cwd: root, Dialect: adapter.PowerShell, Command: c.command}
+			a := beforeBash(ev, adapter.Switches{})
+			if a.Deny != c.deny || (!c.deny && (a.Ask != "") != c.ask) {
+				t.Fatalf("Codex: deny = %v ask = %q, want deny %v ask %v: %+v", a.Deny, a.Ask, c.deny, c.ask, a)
+			}
+			o, _ := hook(t, psTool(c.command, root))
+			ask := o.HookSpecificOutput.PermissionDecision == "ask"
+			switch {
+			case c.toolDeny && !denied(o):
+				t.Fatalf("the PowerShell tool: not denied: %+v", o)
+			case strings.HasSuffix(c.command, ".go x") && !denied(o) && !ask:
+				t.Fatalf("the PowerShell tool let a write it cannot place through: %+v", o)
+			}
+		})
+	}
+}
