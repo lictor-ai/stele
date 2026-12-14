@@ -149,6 +149,11 @@ func TestBashFunctionCall(t *testing.T) {
 		{"arguments handed on", `run() { "$@"; }; wrap() { run "$@"; }; wrap cp a internal/x.go`, false, 0, []string{"internal/x.go"}},
 		{"an argument from a variable", `X=internal; run() { "$@"; }; run touch $X/x.go`, false, 0, []string{"internal/x.go"}},
 
+		// Round four of the review.
+		{"set -euo pipefail keeps the arguments", `f() { set -euo pipefail; "$@"; }; f touch internal/x.go`, false, 0, []string{"internal/x.go"}},
+		{"set -o errexit keeps the arguments", `f() { set -o errexit; "$@"; }; f touch internal/x.go`, false, 0, []string{"internal/x.go"}},
+		{"set +o nounset keeps the arguments", `f() { set +o nounset; "$@"; }; f touch internal/x.go`, false, 0, []string{"internal/x.go"}},
+		{"shift in a loop", `f() { while [ $# -gt 0 ]; do touch "$1"; shift; done; }; f internal/x.go docs/y`, true, 0, nil},
 		// Recursion is read once, then asks.
 		{"recursion", `f() { cd exists; f; }; f; echo > a`, true, 0, nil},
 		{"mutual recursion", `f() { g; }; g() { f; }; f; echo > a`, true, 0, nil},

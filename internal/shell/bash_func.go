@@ -1,6 +1,7 @@
 package shell
 
 import (
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -45,6 +46,7 @@ type fnDef struct {
 	gone       bool   // unset -f: not a function
 	called     bool   // a call read it again
 	busy       bool   // being read again: a call inside it is not read
+	shifts     bool   // a loop and a shift or set: the arguments are not the same at each lap
 	positional bool   // the body reads its arguments ($@, $*, $1): what it runs on them is the call's words
 	// What the body added where it was defined, which was dropped: kept for a
 	// function that is never called where stele can see it (finishFns).
@@ -124,6 +126,7 @@ func (p *parser) muteEnd(s muteSnap, name, text string, sub, ok bool) {
 	r.defs = r.defs[:min(s.defs, len(r.defs))]
 	p.dir, p.dirOK, p.alts, p.old, p.stk, p.flow = s.dir, s.dirOK, s.alts, s.old, s.stk, s.flow
 	fd.positional = readsArgs(text)
+	fd.shifts = loopWord.MatchString(text) && shiftWord.MatchString(text)
 	if p.maybeSkipped() {
 		fd.lost = true // defined where it may not run: a call asks
 	}
@@ -287,6 +290,14 @@ func (p *parser) callFn(fd *fnDef, inPipe bool, call []word) {
 	p.fnScopes = append(p.fnScopes, fnScope{base: len(p.frames), dir: dir, dirOK: ok, alts: alts, old: old, stk: stk, undoAt: undoAt})
 	args := p.args
 	p.args = call
+	if fd.shifts && call != nil {
+		// A loop that shifts reads a different argument at each lap, which one
+		// read of the body does not see: they are not known, and it asks.
+		p.args = nil
+		if fd.positional {
+			r.over = true
+		}
+	}
 	p.src, p.i, p.heredocs, p.funcNext, p.forNext, p.ended, p.sawReturn = fd.text, 0, nil, false, false, nil, false
 	p.list("")
 	returned := p.sawReturn
@@ -648,8 +659,8 @@ func (p *parser) setArgs(args []word, inPipe bool) {
 		case a.text == "--":
 			ops, found = args[i+1:], true
 		case len(a.text) > 1 && (a.text[0] == '-' || a.text[0] == '+'):
-			if a.text[1:] == "o" && i+1 < len(args) {
-				i++ // -o NAME
+			if strings.Contains(a.text[1:], "o") && i+1 < len(args) {
+				i++ // -o NAME, -euo NAME: the next word is its argument
 			}
 		default:
 			ops, found = args[i:], true
@@ -670,3 +681,8 @@ func (p *parser) setArgs(args []word, inPipe bool) {
 	}
 	p.args = append([]word{}, ops...)
 }
+
+var (
+	loopWord  = regexp.MustCompile(`\b(while|until|for|select)\b`)
+	shiftWord = regexp.MustCompile(`\b(shift|set)\b`)
+)
