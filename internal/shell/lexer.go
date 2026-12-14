@@ -31,6 +31,10 @@ type parser struct {
 
 	dir   string // the directory relative paths resolve against
 	dirOK bool   // false once a cd went somewhere unknown
+	quiet bool   // a cd is resolving its folder: a relative one is no target
+	// flow is a cd to a folder that is not there, read and not yet followed
+	// to where the commands after it run (D109).
+	flow cdFlow
 
 	heredocs []heredoc // pending, read at the next newline
 
@@ -492,6 +496,7 @@ func (p *parser) list(term string) {
 					p.finish(&c, prevPipe)
 					prevPipe = false
 					cases[n-1] = casePattern
+					p.afterOp(";")
 					p.branch(p.last[kCase], base)
 					continue
 				case st == caseHead:
@@ -523,11 +528,12 @@ func (p *parser) list(term string) {
 					}
 					p.funcNext = false
 				}
-				dir, ok := p.dir, p.dirOK
+				dir, ok, flow := p.dir, p.dirOK, p.flow
+				p.flow = cdFlow{}
 				p.push(kSub)
 				p.list(")")
 				p.pop()
-				p.dir, p.dirOK = dir, ok // a subshell's cd stays in it
+				p.dir, p.dirOK, p.flow = dir, ok, flow // a subshell's cd stays in it
 			case "((":
 				p.funcNext = false
 				p.skipArith(false)
@@ -548,6 +554,7 @@ func (p *parser) list(term string) {
 				prevPipe = pipe
 				l := len(p.frames)
 				top := l > base && p.frames[l-1].kind == kAndOr
+				p.flow.chain(t.op, l)
 				switch {
 				case t.op == "&&" || t.op == "||":
 					if !top {
@@ -556,6 +563,7 @@ func (p *parser) list(term string) {
 				case top && (t.op == ";" || t.op == "&" || t.op == "\n"):
 					p.pop() // the list ends
 				}
+				p.afterOp(t.op)
 			}
 		}
 	}
@@ -1197,6 +1205,9 @@ func (p *parser) expand(b *strings.Builder, w *word, name string, quoted bool) {
 	switch name {
 	case "PWD": // where the command has moved to, not where stele runs
 		if !p.dirOK || p.dyn[name] {
+			if p.missing() {
+				p.res.over = true // the folder after a cd that failed (D109)
+			}
 			w.dynamic = true
 			return
 		}
@@ -1334,11 +1345,12 @@ func (p *parser) hex(n int) int {
 // sub reads the commands of $(…), <(…) or >(…), after the opening paren.
 // They run in a subshell, so their cd does not change this directory.
 func (p *parser) sub() {
-	dir, ok := p.dir, p.dirOK
+	dir, ok, flow := p.dir, p.dirOK, p.flow
+	p.flow = cdFlow{}
 	p.push(kSub)
 	p.list(")")
 	p.pop()
-	p.dir, p.dirOK = dir, ok
+	p.dir, p.dirOK, p.flow = dir, ok, flow
 }
 
 // backtick reads `…`: its inside is a command of its own. bash leaves its
@@ -1398,6 +1410,12 @@ func (p *parser) finish(c *command, inPipe bool) {
 	case "popd":
 		if !inPipe {
 			p.dirOK = false
+		}
+	case "exit", "return":
+		// A failed cd ends here: what follows runs only if it succeeded (D109).
+		// A return outside a function is an error that goes on.
+		if !inPipe && (name(words[0]) == "exit" || len(p.bodies) > 0) {
+			p.exits()
 		}
 	case "export", "local", "declare", "readonly", "typeset":
 		p.declare(name(words[0]), args, wrapped)
@@ -1636,7 +1654,12 @@ func (p *parser) eval(args []word, inPipe bool) {
 		// and is not copied back; frames and log are, as appending may have
 		// moved them.
 		q.frames, q.last, q.log = p.frames, p.last, p.log
-		defer func() { p.dir, p.dirOK, p.frames, p.log = q.dir, q.dirOK, q.frames, q.log }()
+		defer func() {
+			p.dir, p.dirOK, p.frames, p.log = q.dir, q.dirOK, q.frames, q.log
+			if q.flow.failed && !p.flow.failed {
+				p.flow = cdFlow{failed: true, at: len(p.frames)} // a cd that failed in it
+			}
+		}()
 	} else {
 		// A pipeline's commands run in subshells: what eval sets stays there.
 		q.vars, q.dyn = maps.Clone(p.vars), maps.Clone(p.dyn)
@@ -2119,8 +2142,17 @@ func (p *parser) cd(pushd bool, args []word) {
 		p.dir = ms[0]
 		return
 	}
-	if to, ok := p.resolve(w); ok {
+	p.quiet = true
+	to, ok := p.resolve(w)
+	p.quiet = false
+	if ok {
+		if p.missing() {
+			p.dirOK = true // a folder named in full: where it is, as it is
+		}
 		p.dir = to
+		if !p.flow.failed && p.cdFails(to) {
+			p.flow = cdFlow{failed: true, at: len(p.frames)}
+		}
 	} else {
 		p.dirOK = false
 		if dropsDir(p.dir, w.text) {
@@ -2624,7 +2656,11 @@ func (p *parser) abs(w word) (string, bool) {
 	if p.dirOK {
 		dir = p.dir
 	}
-	return abs(dir, w.text, p.res)
+	path, ok := abs(dir, w.text, p.res)
+	if !ok && !p.quiet && p.missing() {
+		p.res.over = true // a relative path after a cd that failed (D109)
+	}
+	return path, ok
 }
 
 // remapped reports whether Git Bash would write the path word names under

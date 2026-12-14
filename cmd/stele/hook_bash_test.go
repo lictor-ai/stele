@@ -889,3 +889,62 @@ func TestHookPowerShellNamedStack(t *testing.T) {
 		})
 	}
 }
+
+// A cd to a folder that is not there fails in bash, which goes on in the folder
+// it was in after ; a newline or a failed || and skips what follows &&: the path
+// after the first is not the one under the folder the cd named, so the hook asks
+// rather than check that one, and what follows && is placed as it is, under the
+// folder the cd named, where a rule that covers it denies it (D109, #246).
+func TestHookBashFailedCd(t *testing.T) {
+	root := project(t, hookRules)
+	clock(t, time.Now())
+	for _, d := range []string{"internal", "docs"} {
+		if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, c := range []struct {
+		name, command string
+		deny, ask     bool
+	}{
+		{"cd, a missing folder", `cd nonexist; echo x > internal/x.go`, false, true},
+		{"a newline", "cd nonexist\necho x > internal/x.go", false, true},
+		{"or, that goes on", `cd nonexist || echo no; echo x > internal/x.go`, false, true},
+		{"bash -c", `bash -c 'cd nonexist; echo x > internal/x.go'`, false, true},
+		{"a subshell", `(cd nonexist; echo x > internal/x.go)`, false, true},
+		{"and: skipped, outside the rule", `cd nonexist && echo x > a.txt`, false, false},
+		{"and: skipped", `cd nonexist && echo x > internal/x.go`, true, false},
+		{"or exit", `cd nonexist || exit; echo x > internal/x.go`, true, false},
+		{"or a group that exits", `cd nonexist || { echo no; exit 1; }; echo x > internal/x.go`, true, false},
+		{"a missing folder, no write", `cd nonexist`, false, false},
+		{"a missing folder, then a full path", `cd nonexist; echo x > '` + filepath.ToSlash(filepath.Join(root, "internal", "x.go")) + `'`, true, false},
+		{"cd, a folder that is there", `cd internal; echo x > x.go`, true, false},
+		{"cd, a folder that is there, outside the rule", `cd docs; echo x > x.txt`, false, false},
+		{"mkdir, then cd", `mkdir build; cd build; echo x > a`, false, false},
+		{"mkdir -p and cd", `mkdir -p build && cd build && echo x > a`, false, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ev := adapter.Event{Kind: adapter.PreShell, SessionID: "s1", PromptID: fmt.Sprintf("p%d", i), Cwd: root, Command: c.command}
+			a := beforeBash(ev, adapter.Switches{})
+			if a.Deny != c.deny {
+				t.Fatalf("deny = %v, want %v: %+v", a.Deny, c.deny, a)
+			}
+			if !c.deny && (a.Ask != "") != c.ask {
+				t.Fatalf("ask = %q, want an ask: %v", a.Ask, c.ask)
+			}
+		})
+		// Claude Code's Bash tool, through the hook itself.
+		t.Run(c.name+", the Bash tool", func(t *testing.T) {
+			o, _ := hook(t, bash(c.command, root, fmt.Sprintf("q%d", i), ""))
+			if got := denied(o); got != c.deny {
+				t.Fatalf("deny = %v, want %v: %+v", got, c.deny, o)
+			}
+			if !c.deny && c.ask && o.HookSpecificOutput.PermissionDecision != "ask" {
+				t.Fatalf("no ask: %+v", o)
+			}
+			if !c.deny && !c.ask && o.HookSpecificOutput.PermissionDecision == "ask" {
+				t.Fatalf("asked: %+v", o)
+			}
+		})
+	}
+}

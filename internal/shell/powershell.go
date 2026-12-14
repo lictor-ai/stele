@@ -3520,7 +3520,7 @@ func (p *psReader) gone(d string) bool {
 	if p.res.gaveUp() {
 		return true
 	}
-	if p.blind || p.dirLost || p.res.unknown > 0 || networkPath(d) {
+	if networkPath(d) {
 		return false
 	}
 	if made, removed := p.res.madeOrRemoved(d); made {
