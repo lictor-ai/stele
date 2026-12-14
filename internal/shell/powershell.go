@@ -167,6 +167,9 @@ type psStmt struct {
 	// async is set in a block that runs when an event fires, a breakpoint hits
 	// or a method is called: Register-*, -Action. It is no folder's but its own.
 	async bool
+	// top is set for the first statement of a command: a param(…) there is the
+	// command's own parameter block (D105).
+	top bool
 }
 
 // psLexer splits a command into statements.
@@ -882,7 +885,13 @@ type psReader struct {
 	// depends on such a value, dirSess once a cd went to one.
 	persist, pend, dirSess bool
 	touched, tainted       map[string]bool
-	params                 []psFrame
+	// params are the parameters of the functions, script blocks and param(…)
+	// blocks being read (D105). pendParam is set while the path being read
+	// depends on one, dirParam once a cd went to one: such a path is not
+	// placed, and asks, in a new process and in a session.
+	params              []psFrame
+	pendParam, dirParam bool
+	ptaint              map[string]bool // variables assigned a value taken from a parameter
 }
 
 // start is the state of a process older than the command (D104). Code stele
@@ -922,14 +931,17 @@ func (p *psReader) sessVar(name string) bool {
 // tokSess reports whether a token names a variable an earlier call may have
 // set, in a string, a member access, an index, a cast, a splat, or a group.
 func (p *psReader) tokSess(t psTok) bool {
-	if !p.persist {
-		return false
-	}
+	return p.persist && p.tokVar(t, p.sessVar)
+}
+
+// tokVar reports whether a token names a variable that is, in a string, a
+// member access, an index, a cast, a splat, or a group.
+func (p *psReader) tokVar(t psTok, is func(name string) bool) bool {
 	switch t.kind {
 	case psGroupK:
 		for _, st := range t.group {
 			for _, u := range st.toks {
-				if p.tokSess(u) {
+				if p.tokVar(u, is) {
 					return true
 				}
 			}
@@ -938,16 +950,16 @@ func (p *psReader) tokSess(t psTok) bool {
 	case psWordK:
 		parts := strings.Split(t.text, "\x00")
 		for i := 1; i < len(parts); i += 2 {
-			if p.sessVar(strings.ToLower(parts[i])) {
+			if is(strings.ToLower(parts[i])) {
 				return true
 			}
 		}
 		if n, ok := strings.CutPrefix(t.text, "@"); ok && !t.quoted && n != "" && !strings.ContainsAny(n, "(){}@") {
-			return p.sessVar(strings.ToLower(n)) // @p: a splat
+			return is(strings.ToLower(n)) // @p: a splat
 		}
 		for _, st := range t.subs {
 			for _, u := range st.toks {
-				if p.tokSess(u) {
+				if p.tokVar(u, is) {
 					return true
 				}
 			}
@@ -992,7 +1004,10 @@ type psLoc struct {
 // run reads a command's statements.
 func (p *psReader) run(command string) {
 	l := &psLexer{s: command}
+	first := true
 	for _, st := range l.statements(false) {
+		st.top = first
+		first = first && attrsOnly(st.toks) // [CmdletBinding()] on a line of its own
 		p.statement(st)
 	}
 }
@@ -1052,6 +1067,9 @@ func (p *psReader) lookup(name string) (string, bool) {
 		return "", false // read where it is written, run where it is called
 	}
 	lower := strings.ToLower(name)
+	if p.isParam(lower) {
+		return "", false // a parameter, not the outer variable of its name (D105)
+	}
 	if p.typed[unscoped(lower)] || p.set[lower] || (p.set[allEnv] && strings.HasPrefix(lower, "env:")) {
 		return "", false
 	}
@@ -1606,6 +1624,15 @@ func (p *psReader) read(st psStmt) {
 	for n := len(p.params); n > 0 && st.depth < p.params[n-1].depth; n-- {
 		p.params = p.params[:n-1] // the body the parameters belong to is over
 	}
+	if i := paramAt(st.toks); i >= 0 {
+		// param($o) Set-Content $o x: what follows the group is the next
+		// statement, read as one (D105).
+		p.bindParams(st, st.toks[i+1])
+		if len(st.toks) > i+2 {
+			p.read(psStmt{toks: st.toks[i+2:], depth: st.depth, piped: st.piped})
+		}
+		return
+	}
 	// Redirections first: they write whatever the command is.
 	var words []psTok
 	for i := 0; i < len(st.toks); i++ {
@@ -1714,6 +1741,20 @@ func (p *psReader) read(st psStmt) {
 				delete(p.tainted, name)
 				delete(p.tainted, unscoped(name))
 			}
+			// A value taken from a parameter is one too: $d = $o.
+			dparam := words[1].text != "=" && p.isParam(name)
+			for _, u := range rhs {
+				dparam = dparam || p.tokParam(u)
+			}
+			if dparam {
+				if p.ptaint == nil {
+					p.ptaint = map[string]bool{}
+				}
+				p.ptaint[name], p.ptaint[unscoped(name)] = true, true
+			} else {
+				delete(p.ptaint, name)
+				delete(p.ptaint, unscoped(name))
+			}
 			p.fileVar(words[0])
 			if len(rhs) == 0 && st.blk {
 				// $s = { … }: the block runs where it is called.
@@ -1728,6 +1769,7 @@ func (p *psReader) read(st psStmt) {
 			if v, ok := p.concat(rhs); ok && words[1].text == "=" && st.depth == 0 && !strings.Contains(name, ":") && !st.out && !p.typed[unscoped(name)] && !p.typedAll && !psImplicit[name] {
 				if _, cmd := psCommands[strings.ToLower(v)]; !cmd || rhs[0].quoted {
 					p.vars[name] = v
+					p.unparam(name)
 					return
 				}
 			}
@@ -1770,21 +1812,13 @@ func (p *psReader) read(st psStmt) {
 		}
 		return
 	}
-	if l := strings.ToLower(name); p.persist && (l == "function" || l == "filter" || l == "param") && !head.quoted {
-		// function f($p) { … }, param($p): the variables are bound when it is
-		// called, not set by an earlier call.
-		// They are known inside that body only: the outer variable is not
-		// touched.
-		d := st.depth
-		if l != "param" {
-			d++
-		}
-		if n := len(p.params); n == 0 || p.params[n-1].depth != d {
-			p.params = append(p.params, psFrame{depth: d, names: map[string]bool{}})
-		}
+	if l := strings.ToLower(name); (l == "function" || l == "filter") && !head.quoted {
+		// function f($p) { … }: the variables are bound when it is called, not
+		// set by an earlier call, nor the outer variable of that name. They
+		// are known inside that body only (D104, D105).
 		for _, w := range words[1:] {
 			if w.kind == psGroupK {
-				p.paramNames(w, p.params[len(p.params)-1].names)
+				p.frame(st.depth+1, w, nil)
 			}
 		}
 	}
@@ -2073,6 +2107,9 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 						if p.tokSess(d) || p.tokSess(n) {
 							p.res.sessOver |= sessSet
 						}
+						if p.tokParam(d) || p.tokParam(n) {
+							p.res.over = true
+						}
 						p.res.unknown++
 						continue
 					}
@@ -2167,6 +2204,9 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 					if p.tokSess(src) || p.tokSess(n) {
 						p.res.sessOver |= sessSet
 					}
+					if p.tokParam(src) || p.tokParam(n) {
+						p.res.over = true
+					}
 					p.res.unknown++
 					if _, drive, _, prov := psProvider(sv); sok && prov {
 						p.setItem(drive, "") // Rename-Item env:A ('B'+$x): an item stele cannot name
@@ -2207,6 +2247,7 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 		if !ok {
 			p.dirOK = false
 			p.dirSess = p.dirSess || p.tokSess(ps[0])
+			p.dirParam = p.tokParam(ps[0])
 			return
 		}
 		if _, drive, _, ok := psProvider(v); ok {
@@ -2311,6 +2352,9 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 						} else {
 							if p.persist && p.tokSess(w) {
 								p.res.sessOver |= sessSet // "echo x > $o": an earlier call may have set it
+							}
+							if p.tokParam(w) {
+								p.res.over = true // a parameter gives it (D105)
 							}
 							p.res.unknown++
 							return
@@ -2464,13 +2508,13 @@ func (p *psReader) nested(script []psTok, bash bool) {
 		p.res.unknown++
 		return
 	}
-	p.pend = p.tokSess(script[0])
+	p.pend, p.pendParam = p.tokSess(script[0]), p.tokParam(script[0])
 	v, ok := p.value(script[0])
 	if !ok {
 		p.unplaced()
 		return
 	}
-	p.pend = false
+	p.pend, p.pendParam = false, false
 	p.nestedText(v, bash)
 }
 
@@ -2732,6 +2776,7 @@ func (p *psReader) addAll(ts []psTok, k Kind, literal bool) {
 // literal. Any other group is an expression: unknown.
 func (p *psReader) addTok(t psTok, k Kind, literal bool) {
 	p.pend = p.tokSess(t)
+	p.pendParam = p.tokParam(t)
 	if t.kind == psGroupK {
 		if !t.array {
 			p.unplaced()
@@ -2755,6 +2800,7 @@ func (p *psReader) addTok(t psTok, k Kind, literal bool) {
 		p.unplaced()
 		return
 	}
+	p.pendParam = false // it is a string: a default of a parameter, or one set after it
 	if v == "" {
 		return
 	}
@@ -3256,6 +3302,9 @@ func (p *psReader) abs(v string) (string, bool) {
 		if !known && !p.useNet && p.dirSess {
 			p.pend = true // the folder is one an earlier call may have set
 		}
+		if !known && !p.useNet && p.dirParam {
+			p.pendParam = true // the folder is one a parameter gives
+		}
 		return "", false // (in an event's action, no folder is the one it runs in)
 	}
 	if p.later > 0 {
@@ -3290,7 +3339,10 @@ func (p *psReader) unplaced() {
 	if p.persist && p.pend {
 		p.res.sessOver |= sessSet // a path written that an earlier call may have set
 	}
-	p.pend = false
+	if p.pendParam {
+		p.res.over = true // a path a parameter gives: not the one written, and not read in full (D105)
+	}
+	p.pend, p.pendParam = false, false
 }
 
 // moved notes a change of the folder: a relative path a body wrote was
@@ -3319,6 +3371,171 @@ var psItemDrive = map[string]bool{"env": true, "variable": true, "function": tru
 type psFrame struct {
 	depth int
 	names map[string]bool
+}
+
+// attrsOnly reports whether a statement is attributes alone, [CmdletBinding()]:
+// the param(…) after it is still the first statement's.
+func attrsOnly(toks []psTok) bool {
+	attr := false
+	for _, t := range toks {
+		switch {
+		case t.kind == psGroupK:
+		case t.kind == psWordK && !t.quoted && strings.HasPrefix(t.text, "["):
+			attr = true
+		case t.kind == psWordK && !t.quoted && strings.HasPrefix(t.text, "]"):
+		default:
+			return false
+		}
+	}
+	return attr
+}
+
+// paramAt is the index of the param word, whose group follows, in the words of
+// a statement that starts with param(…), or attributes before it:
+// [CmdletBinding()]param($o). It is -1 for any other statement.
+func paramAt(words []psTok) int {
+	for i, w := range words {
+		if w.kind == psWordK && !w.quoted && !w.dynamic {
+			if l := strings.ToLower(w.text); (l == "param" || strings.HasSuffix(l, "]param")) && i+1 < len(words) && words[i+1].kind == psGroupK {
+				return i
+			}
+		}
+		if w.kind != psGroupK && !(w.kind == psWordK && strings.HasPrefix(w.text, "[")) {
+			return -1
+		}
+	}
+	return -1
+}
+
+// frame adds the variables a parameter group names to the frame of the body
+// at depth, a new one when there is none yet. A name in skip is not added: at
+// the top level, a parameter with a default that is a string is that string.
+func (p *psReader) frame(depth int, g psTok, skip map[string]string) {
+	n := len(p.params)
+	if n == 0 || p.params[n-1].depth != depth {
+		p.params = append(p.params, psFrame{depth: depth, names: map[string]bool{}})
+		n++
+	}
+	for name := range p.groupNames(g) {
+		if _, ok := skip[name]; !ok {
+			p.params[n-1].names[name] = true
+		}
+	}
+}
+
+// groupNames are the variables a parameter group names, but for the ones of a
+// drive: $env:TEMP in a default is no parameter.
+func (p *psReader) groupNames(g psTok) map[string]bool {
+	names := map[string]bool{}
+	p.paramNames(g, names)
+	for name := range names {
+		if strings.Contains(name, ":") {
+			delete(names, name)
+		}
+	}
+	return names
+}
+
+// bindParams reads a param(…) block (D105). Inside a function or a script
+// block it names the parameters its body is called with. As the first
+// statement of a command, it is the command's own: nothing is passed, so a
+// parameter is its default, or $null, which is no file. stele places a default
+// that is a string and takes any other as a value it cannot place, and a
+// target made of it asks. A param(…) that is not the first statement is no
+// parameter block, PowerShell fails it, and the variable keeps its value
+// (checked in Windows PowerShell 5.1).
+func (p *psReader) bindParams(st psStmt, g psTok) {
+	if st.depth > 0 {
+		p.frame(st.depth, g, nil)
+		return
+	}
+	if !st.top {
+		// The variable keeps the value it had, which the group's own
+		// assignments made unknown: a target made of it asks.
+		for name := range p.groupNames(g) {
+			if p.ptaint == nil {
+				p.ptaint = map[string]bool{}
+			}
+			p.ptaint[name] = true
+		}
+		return
+	}
+	defs := paramDefaults(g)
+	for name, v := range defs {
+		if psImplicit[name] || p.typed[name] || p.typedAll || p.blind {
+			delete(defs, name)
+			continue
+		}
+		p.vars[name] = v
+	}
+	p.frame(0, g, defs)
+}
+
+// paramDefaults are the parameters of a param(…) group whose default is a
+// string written whole: param($o = 'a.go'). A group with a type or an
+// attribute in it has none: [int]$n = '01' is 1.
+func paramDefaults(g psTok) map[string]string {
+	var toks []psTok
+	for _, st := range g.group {
+		toks = append(toks, st.toks...)
+	}
+	for _, t := range toks {
+		if t.kind != psWordK || strings.HasPrefix(t.text, "[") {
+			return nil
+		}
+	}
+	out := map[string]string{}
+	for i := 0; i+2 < len(toks); i++ {
+		name, ok := varName(toks[i])
+		d := toks[i+2]
+		if !ok || toks[i+1].quoted || toks[i+1].text != "=" || !d.lit || d.dynamic || strings.Contains(d.text, "\x00") {
+			continue
+		}
+		if i+3 < len(toks) {
+			// 'a', $p is the next parameter; 'a', 'b' is an array, 'a' + 'b' a sum.
+			if next := toks[i+3]; !d.comma || next.kind != psWordK || !strings.HasPrefix(next.text, "\x00") {
+				continue
+			}
+		} else if d.comma {
+			continue
+		}
+		out[name] = d.text
+	}
+	return out
+}
+
+// isParam reports whether the variable name, lower case, is a parameter of
+// the function or script block being read, or one of the command's own with no
+// default string: its value is not one stele knows. $args is a function's.
+func (p *psReader) isParam(name string) bool {
+	if (name == "args" && p.later > 0) || p.ptaint[name] || p.ptaint[unscoped(name)] {
+		return true
+	}
+	for _, f := range p.params {
+		if f.names[name] {
+			return true
+		}
+	}
+	return false
+}
+
+// unparam notes that the command at the top level sets the variable: it is no
+// longer what the command's own parameter block bound.
+func (p *psReader) unparam(name string) {
+	for _, f := range p.params {
+		if f.depth == 0 {
+			delete(f.names, unscoped(name))
+		}
+	}
+}
+
+// tokParam reports whether a token names a parameter: its value is whatever
+// the function or script block is called with (D105).
+func (p *psReader) tokParam(t psTok) bool {
+	if len(p.params) == 0 && len(p.ptaint) == 0 && p.later == 0 {
+		return false
+	}
+	return p.tokVar(t, p.isParam)
 }
 
 // paramNames adds the variables a parameter group names, lower case.

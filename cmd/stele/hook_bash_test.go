@@ -708,3 +708,40 @@ func TestHookPowerShellTool(t *testing.T) {
 		t.Errorf("a relative .NET path after SetCurrentDirectory: %+v", o)
 	}
 }
+
+// A script block that starts with param(…) is read as a function's body is
+// (D105): a literal path it writes is denied by the rule that covers it, and a
+// path a parameter gives is not the one written, so the hook asks. Codex's
+// shell and Claude Code's PowerShell tool alike.
+func TestHookPowerShellParamBlock(t *testing.T) {
+	root := project(t, hookRules)
+	clock(t, time.Now())
+	for i, c := range []struct {
+		name, command string
+		deny, ask     bool
+	}{
+		{"a script block, a literal", `$sb = { param($o) Set-Content internal/secret.go x }; & $sb a.txt`, true, false},
+		{"a script block, a parameter", `$sb = { param($o) Set-Content $o x }; & $sb a.go`, false, true},
+		{"Invoke-Command, a literal", `Invoke-Command -ScriptBlock { param($p) Set-Content internal/secret.go x } -ArgumentList a.txt`, true, false},
+		{"Invoke-Command, a parameter", `Invoke-Command -ScriptBlock { param($p) Set-Content $p x } -ArgumentList a.go`, false, true},
+		{"a function, a literal", `function f($o) { Set-Content internal/secret.go x }; f a.txt`, true, false},
+		{"a function, a parameter", `function f($o) { Set-Content $o x }; f a.go`, false, true},
+		{"param() first, a literal", `param($o) Set-Content internal/secret.go x`, true, false},
+		{"param() first, a parameter", `param($o) Set-Content $o x`, false, true},
+		{"a script block, nothing written by a parameter", `$sb = { param($o) Write-Host $o; Set-Content notes.txt x }; & $sb a.go`, false, false},
+		{"a function, nothing written by a parameter", `function f($o) { Write-Host $o }; f a.go`, false, false},
+	} {
+		for _, persistent := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/persistent=%v", c.name, persistent), func(t *testing.T) {
+				ev := adapter.Event{Kind: adapter.PreShell, SessionID: "s1", PromptID: fmt.Sprintf("p%d-%v", i, persistent), Cwd: root, Dialect: adapter.PowerShell, Persistent: persistent, Command: c.command}
+				a := beforeBash(ev, adapter.Switches{})
+				if a.Deny != c.deny {
+					t.Fatalf("deny = %v, want %v: %+v", a.Deny, c.deny, a)
+				}
+				if !c.deny && (a.Ask != "") != c.ask {
+					t.Fatalf("ask = %q, want an ask: %v", a.Ask, c.ask)
+				}
+			})
+		}
+	}
+}
