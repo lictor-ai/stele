@@ -585,6 +585,15 @@ func (p *psReader) invokeCommand(args []psTok) {
 	for _, a := range args {
 		if a.kind == psWordK && a.param {
 			if name, _, _, ok := psParam(a.text, psJobParams[jobInvoke]); ok && psRemote[name] {
+				// A block kept in a variable was read where it was written, which is
+				// not where it runs, as for Start-Job $sb (D107).
+				if p.deferred || p.netDeferred {
+					for _, w := range args {
+						if p.holdsBlock(w) {
+							p.res.over = true
+						}
+					}
+				}
 				return
 			}
 		}

@@ -338,6 +338,13 @@ func TestPowerShellJobRemote(t *testing.T) {
 		{"the caller's relative path after, -AsJob", `Invoke-Command -ComputerName srv -AsJob -ScriptBlock { Get-Process }; Set-Content b.go x`, jobWant{[]string{"{C}/b.go"}, false}, nil},
 		{"the caller's path after, a credential", `Invoke-Command -ComputerName srv -Credential $c -ScriptBlock { Get-Process }; Set-Content b.go x`, jobWant{[]string{"{C}/b.go"}, false}, nil},
 		{"the caller's variable after code it cannot read", `Invoke-Command -ComputerName srv { Import-Module X }; $o = 'a.go'; Set-Content $o x`, jobWant{[]string{"{C}/a.go"}, false}, nil},
+		// A block kept in a variable was placed where it was written, not where it runs.
+		{"a remote block in a variable, -ScriptBlock", `$sb = { Set-Content a.go x }; Invoke-Command -ComputerName s -ScriptBlock $sb`, jobWant{[]string{"{C}/a.go"}, true}, nil},
+		{"a remote block in a variable, positional", `$sb = { Set-Content a.go x }; Invoke-Command -ComputerName s $sb`, jobWant{[]string{"{C}/a.go"}, true}, nil},
+		{"a remote block in a variable, -Session", `$sb = { Set-Content a.go x }; Invoke-Command -Session $s -ScriptBlock $sb`, jobWant{[]string{"{C}/a.go"}, true}, nil},
+		{"a remote block in a variable, absolute", `$sb = { Set-Content {A}/a.go x }; Invoke-Command -ComputerName s -ScriptBlock $sb`, jobWant{[]string{"{A}/a.go"}, false}, nil},
+		{"a remote block in a variable, writes nothing", `$sb = { Get-Date }; Invoke-Command -ComputerName s -ScriptBlock $sb; Set-Content b.go x`, jobWant{[]string{"{C}/b.go"}, false}, nil},
+		{"a remote block in an unknown variable", `Invoke-Command -ComputerName s -ScriptBlock $sb; Set-Content b.go x`, jobWant{[]string{"{C}/b.go"}, false}, nil},
 		{"a local block in a variable is code stele cannot read", `Invoke-Command -ScriptBlock $sb; Set-Content b.go x`, asks, nil},
 		{"a local script is code stele cannot read", `Invoke-Command -FilePath s.ps1; Set-Content b.go x`, asks, nil},
 		{"a local block, arguments", `Invoke-Command -ScriptBlock { Get-Date } -ArgumentList 1,2; Set-Content b.go x`, jobWant{[]string{"{C}/b.go"}, false}, nil},

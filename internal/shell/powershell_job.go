@@ -370,6 +370,21 @@ func (p *psReader) netUnknown() {
 	p.netOK, p.netMissing = false, true
 }
 
+// holdsBlock reports whether a word names a variable that holds a script block
+// the command wrote.
+func (p *psReader) holdsBlock(a psTok) bool {
+	if a.kind != psWordK || a.param {
+		return false
+	}
+	parts := strings.Split(a.text, "\x00")
+	for k := 1; k < len(parts); k += 2 {
+		if p.blocks[unscoped(strings.ToLower(parts[k]))] {
+			return true
+		}
+	}
+	return false
+}
+
 // startJob reads a statement that starts a job with no block written after
 // it: -FilePath, -DefinitionName, -ScriptBlock $sb, or no script at all. A
 // block kept in a variable was read where it was written, and what it wrote
@@ -388,12 +403,7 @@ func (p *psReader) startJob(st psStmt, words []psTok) {
 			}
 			continue
 		}
-		parts := strings.Split(a.text, "\x00")
-		for k := 1; k < len(parts); k += 2 {
-			if p.blocks[unscoped(strings.ToLower(parts[k]))] {
-				known = true
-			}
-		}
+		known = known || p.holdsBlock(a)
 	}
 	switch {
 	case !known:
