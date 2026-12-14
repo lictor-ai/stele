@@ -77,8 +77,11 @@ func TestPowerShellSession(t *testing.T) {
 		{"a subexpression in a string", `Set-Content "$($o)\a.go" x`, nil, true},
 		{"+=", `$o += '\sub'; Set-Content $o y`, nil, true},
 		{"a function body, called", `function f { Set-Content $o x }; f`, nil, true},
-		{"a function with a parameter", `function f($p) { Set-Content $p x }; f a`, nil, false},
-		{"a parameter, inside the body", `function f { param($p); Set-Content $p x }; f a`, nil, false},
+		// A parameter is no earlier call's variable, but the path it gives is
+		// not the one written: it asks for its own cause (D105).
+		{"a function with a parameter", `function f($p) { Set-Content $p x }; f a`, nil, true},
+		{"a parameter, inside the body", `function f { param($p); Set-Content $p x }; f a`, nil, true},
+		{"a parameter, not written", `function f($p) { Write-Host $p }; f a`, nil, false},
 		{"a parameter is not the outer variable", `function f($o) { Write-Host $o }; Set-Content $o x`, nil, true},
 		{"a param() is not the outer variable", `function f { param($o); Write-Host $o }; Set-Content $o x`, nil, true},
 		{"a parameter, after its body", `function f($p) { Write-Host $p }; Set-Content $p x`, nil, true},
