@@ -510,6 +510,44 @@ func TestHookBashOverNoAsk(t *testing.T) {
 	}
 }
 
+// 14a. Brace expansion is read, as bash does it, before the files a command
+// writes are decided: a rule on **/*.go stops tee {a,b}.go. A form stele cannot
+// read, or one bash refuses, asks; /dev/null never does (D117, #205, #268).
+func TestHookBashWordExpansion(t *testing.T) {
+	root := project(t, hookRules)
+	clock(t, time.Now())
+	ev := adapter.Event{Kind: adapter.PreShell, SessionID: "s1", PromptID: "p1", Cwd: root}
+	for _, c := range []struct {
+		command   string
+		ask, deny bool
+	}{
+		{"echo x | tee {a,b}.go", false, true},
+		{"echo x | tee {x,a}.go", false, true},
+		{"echo x | tee {x,y}.txt", false, false},
+		{"echo x | tee f{1..3}.go", false, true},
+		{"echo x > $\"a\".go", false, true},
+		{"x=~/a; echo x > $x", false, false},
+		{"touch {1..100000}", true, false},
+		{"echo x > {a,b}.go", true, false},
+		{"true;; echo x > a.go", true, false},
+		{"echo x > ~root/a", true, false},
+		{"echo x > /dev/null", false, false},
+		{"echo x > /dev/stderr", false, false},
+	} {
+		t.Run(c.command, func(t *testing.T) {
+			e := ev
+			e.Command = c.command
+			a := beforeBash(e, adapter.Switches{})
+			if a.Deny != c.deny {
+				t.Fatalf("deny = %v, want %v: %+v", a.Deny, c.deny, a)
+			}
+			if !c.deny && (a.Ask != "") != c.ask {
+				t.Errorf("ask = %q, want an ask: %v", a.Ask, c.ask)
+			}
+		})
+	}
+}
+
 // 15. PowerShell code stele cannot read (#228, D102): code that cannot move
 // the folder keeps it, so a write after it is still denied; code that may
 // move it makes a relative write after it ask, and a command that writes

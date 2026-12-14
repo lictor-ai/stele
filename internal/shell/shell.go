@@ -223,6 +223,10 @@ type results struct {
 	quiet           int
 	loopWork        int
 	dropWork        int
+
+	// Brace expansion (D117): the words and bytes brace expansion wrote, in all, and
+	// the work it did, a cost tests bound.
+	braced, braceBytes, braceWork int
 }
 
 // fold notes an environment variable a PowerShell command set, once.

@@ -221,6 +221,17 @@ type word struct {
 	// deps are the known variables, in a loop, whose value the word holds: read
 	// when the word is used as a path or a value (D116).
 	deps []string
+	// lit are the unquoted ~ : { } and , the word wrote itself, while it is read
+	// (D117). braced is set when bash expands braces in it: alts are the words it
+	// stands for, as written (none when they are all empty), and the word itself
+	// stays as it is, for where bash does not expand braces: an assignment.
+	lit    []lit
+	braced bool
+	alts   []word
+	nameAt []int // where a { follows an unbraced variable name: text indexes
+	// tilde is set when the word starts with a ~ stele cannot place: ~user, ~N, or
+	// ~+ with the folder not known. Used as a path, it is Over.
+	tilde bool
 }
 
 // plain reports whether the word is written as its text: no quote, no
@@ -561,6 +572,14 @@ func (p *parser) list(term string) {
 				}
 			}
 			p.funcNext = false
+			if t.w.braced && !(t.w.assign != "" && c.assigns == len(c.words)) {
+				// bash expands the braces into words, but not those of an assignment
+				// that comes before the command (D117).
+				for _, a := range t.w.alts {
+					c.add(a)
+				}
+				continue
+			}
 			c.add(t.w)
 		case tRedir:
 			if p.post.on {
@@ -661,6 +680,14 @@ func (p *parser) list(term string) {
 					return
 				}
 				c.reset() // a case pattern, such as a)
+			case ";;", ";&", ";;&":
+				// Outside a case's arm this is a syntax error: bash runs nothing
+				// of the line, and stele does not read it as two commands (D117).
+				// Commands of lines before it ran, and the ones of its own line that
+				// were read are asked for, as it is not known which ran.
+				p.res.over = true
+				p.err = true
+				return
 			default:
 				pipe := t.op == "|" || t.op == "|&"
 				if pipe && afterDef {
@@ -921,12 +948,21 @@ func (p *parser) redirect(fd string) token {
 		return t // no word: nothing to write
 	}
 	t.w, t.hasWord = p.readWord(), true
+	if t.w.braced && strings.Contains(t.op, ">") {
+		// A redirection to several words is an ambiguous redirect, which runs
+		// nothing; stele asks rather than guess (D117).
+		p.res.over = true
+		t.w.dynamic = true
+	}
 	if t.op == "<<" || t.op == "<<-" {
 		// The delimiter is not expanded: <<$X ends at a line $X, and is
 		// unquoted.
 		delim, quoted := t.w.raw, strings.ContainsAny(t.w.raw, `'"\`)
 		if quoted {
-			delim = t.w.text
+			delim = unquoteDelim(t.w.raw)
+			if strings.Contains(t.w.raw, "$'") {
+				delim = t.w.text
+			}
 			if t.w.dynamic && strings.Contains(t.w.raw, "$'") {
 				// $'…' with an escape stele cannot decode: where the
 				// heredoc ends is not known, nor what runs after it.
@@ -938,6 +974,43 @@ func (p *parser) redirect(fd string) token {
 			pre: p.post.on, gen: p.res.gen, dir: p.dir, dirOK: p.dirOK, alts: p.alts, since: p.since})
 	}
 	return t
+}
+
+// unquoteDelim is a heredoc's delimiter as written with its quotes removed and
+// nothing expanded: <<"$X" ends at a line $X (D117).
+func unquoteDelim(raw string) string {
+	var b strings.Builder
+	for i := 0; i < len(raw); i++ {
+		switch c := raw[i]; c {
+		case '\\':
+			if i+1 < len(raw) {
+				i++
+				b.WriteByte(raw[i])
+			}
+		case '\'':
+			j := strings.IndexByte(raw[i+1:], '\'')
+			if j < 0 {
+				j = len(raw) - i - 1
+			}
+			b.WriteString(raw[i+1 : i+1+j])
+			i += j + 1
+		case '"':
+			for i++; i < len(raw) && raw[i] != '"'; i++ {
+				if raw[i] == '\\' && i+1 < len(raw) && strings.IndexByte("$`\"\\", raw[i+1]) >= 0 {
+					i++
+				}
+				b.WriteByte(raw[i])
+			}
+		case '$':
+			if i+1 < len(raw) && raw[i+1] == '"' { // $"…" is "…"
+				continue
+			}
+			b.WriteByte(c)
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
 }
 
 // readHeredocs reads the bodies of the heredocs pending at a newline. A body
@@ -1112,7 +1185,12 @@ func (p *parser) readWord() word {
 			p.i++
 			p.doubleQuoted(&b, &w, drop)
 		case '$':
+			unbraced := p.i+1 < len(p.src) && nameStart(p.src[p.i+1])
 			p.dollar(&b, &w, false, drop)
+			if unbraced && p.i < len(p.src) && p.src[p.i] == '{' {
+				// $x{a,b} is $xa and $xb: noted for brace expansion (D117).
+				w.nameAt = append(w.nameAt, b.Len())
+			}
 		case '`':
 			p.backtick(&w)
 		case '*', '?', '[':
@@ -1120,6 +1198,9 @@ func (p *parser) readWord() word {
 			b.WriteByte(c)
 			p.i++
 		default:
+			if strings.IndexByte(litChars, c) >= 0 {
+				w.lit = append(w.lit, lit{b.Len(), p.i - start, c})
+			}
 			b.WriteByte(c)
 			p.i++
 		}
@@ -1129,65 +1210,16 @@ func (p *parser) readWord() word {
 		raw.WriteString(p.src[from:p.i])
 		w.raw = raw.String()
 	}
-	if end, partial := assignEnd(w.raw); end > 0 {
-		w.assign, w.partial = w.raw[:nameLen(w.raw)], partial
-		if !partial {
-			w.value = w.text[end+1:]
-		}
-	}
-	// ~ or ~/… is the home directory; ~user/… is not known. bash globs
-	// none of the home's characters.
-	if strings.HasPrefix(w.raw, "~") {
-		if dirTilde(w.raw) {
-			// ~+ is $PWD, and ~- is $OLDPWD: where the command is, or where the last cd
-			// came from, when stele knows (D113).
-			v, ok := p.dirOK && !p.missing() && len(p.alts) == 0 && !p.setHere("PWD"), true
-			folder := p.dir
-			if w.raw[1] == '-' {
-				folder, v = p.back()
-			}
-			if v && ok && p.res.expand(len(folder)) {
-				var h strings.Builder
-				h.WriteString(folder)
-				rest := w.quoted
-				w.quoted = nil
-				w.quote(&h, 0, windows)
-				for _, i := range rest {
-					w.quoted = append(w.quoted, i+len(folder)-2)
-				}
-				w.text = folder + w.text[2:]
-			} else {
-				w.dynamic = true
-			}
-		} else if home := p.home(); home != "" && (w.raw == "~" || w.raw[1] == '/') && p.res.expand(len(home)) {
-			p.dep(&w, "HOME")
-			var h strings.Builder
-			h.WriteString(home)
-			rest := w.quoted
-			w.quoted = nil
-			w.quote(&h, 0, windows)
-			for _, i := range rest {
-				w.quoted = append(w.quoted, i+len(home)-1)
-			}
-			w.text = home + w.text[1:]
+	// Brace expansion comes first, as in bash: the words the braces stand for are
+	// finished each as a word of its own (D117).
+	if len(w.lit) > 0 {
+		if dropped && slices.ContainsFunc(w.lit, func(l lit) bool { return l.c == '{' || l.c == '}' }) {
+			p.braceOver(&w) // a line continuation moved the characters: not read
 		} else {
-			w.dynamic = true
+			p.expandBraces(&w)
 		}
 	}
-	if w.split && w.assign == "" {
-		w.dynamic = true
-	}
-	if w.glob && len(w.quoted) > 0 {
-		pat := []byte(w.text)
-		for _, i := range w.quoted {
-			if windows && pat[i] == '\\' {
-				w.blind = true
-			}
-			pat[i] = byte(strings.IndexByte(quotable, pat[i]) + 1)
-		}
-		w.pat = string(pat)
-	}
-	w.quoted = nil
+	p.tail(&w)
 	return w
 }
 
@@ -1301,6 +1333,11 @@ func (p *parser) dollar(b *strings.Builder, w *word, quoted bool, drop func()) {
 		n := b.Len()
 		p.ansiC(b, w)
 		w.quote(b, n, false)
+	case c == '"' && !quoted:
+		// $"…" is a string translated by the locale: read as "…", which is what
+		// the C locale makes of it (D117).
+		p.i++
+		p.doubleQuoted(b, w, drop)
 	case nameStart(c):
 		p.expand(b, w, p.readName(), quoted)
 	case strings.IndexByte("0123456789@*#?$!-", c) >= 0:
@@ -2980,7 +3017,13 @@ func (p *parser) add(w word, k Kind) {
 		matches, ok := p.glob(w)
 		if !ok {
 			p.res.unknown++ // past a budget or not resolved: what it matches is not known
+			p.res.over = true
 			return
+		}
+		// A shell whose matching stele does not follow (nullglob, failglob, dotglob,
+		// noglob…) may match other names, or none and write nothing (D117).
+		if p.res.globOpts() {
+			p.res.over = true
 		}
 		if len(matches) > 0 {
 			for _, m := range matches {
@@ -2992,9 +3035,25 @@ func (p *parser) add(w word, k Kind) {
 	path, ok := p.resolve(w)
 	if !ok {
 		p.res.unknown++
+		// A glob that matched nothing is written as it is, which Git Bash names
+		// another way (#207), and a path starting with / that is no drive is in a
+		// mount stele does not know, /tmp or /usr: where it is, is not known (D117).
+		if !w.dynamic && (w.glob || unplacedAbs(w.text)) {
+			p.res.over = true
+		}
 		return
 	}
 	p.res.add(path, k)
+}
+
+// unplacedAbs reports whether path is one Git Bash resolves in its mount table, or
+// a form of Windows stele does not place: a path starting with a slash that is no
+// drive (/tmp, /usr, //server), or with a backslash, or C:x.
+func unplacedAbs(path string) bool {
+	if !windows || path == "" {
+		return false
+	}
+	return path[0] == '/' || path[0] == '\\' || len(path) >= 2 && path[1] == ':'
 }
 
 // resolve returns w's absolute path. A path Git Bash would write under
@@ -3013,7 +3072,7 @@ func (p *parser) resolve(w word) (string, bool) {
 func (p *parser) abs(w word) (string, bool) {
 	p.useDeps(w)
 	if w.dynamic {
-		if !p.quiet && stackTilde(w.raw) {
+		if !p.quiet && (w.tilde || stackTilde(w.raw)) {
 			p.res.over = true // ~+, ~-, ~N: $PWD, $OLDPWD, the stack, not placed (D113)
 		}
 		return "", false
