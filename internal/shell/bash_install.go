@@ -36,10 +36,10 @@ func copyArgs(args []word, o wrapOpt, strict bool) (r copyOpts) {
 		case t == "--":
 			r.ops = append(r.ops, args[i+1:]...)
 			return r
+		case a.split || !a.dynamic && !strings.HasPrefix(a.raw, "-") && strings.HasPrefix(t, "-") && t != "-":
+			r.opaque = true // OPTS='-t d'; cp $OPTS s d: a known value that is options or several words
+			r.ops = append(r.ops, a)
 		case a.dynamic || !strings.HasPrefix(t, "-") || t == "-":
-			if a.split || a.dynamic && wholeExpansion(a.raw) {
-				r.opaque = true // OPTS='-t d'; cp $OPTS s d
-			}
 			r.ops = append(r.ops, a)
 		case strings.HasPrefix(t, "--"):
 			n, v, has := strings.Cut(t[2:], "=")
@@ -208,20 +208,4 @@ func (p *parser) dd(args []word) {
 			p.add(w, Copy)
 		}
 	}
-}
-
-// wholeExpansion reports whether raw is one unquoted expansion and nothing
-// else: $X, ${X}, $(…) or `…`. Its value may be options, or several words.
-func wholeExpansion(raw string) bool {
-	switch {
-	case strings.HasPrefix(raw, "$("):
-		return strings.HasSuffix(raw, ")") && !strings.HasPrefix(raw, "$((")
-	case strings.HasPrefix(raw, "`"):
-		return len(raw) > 1 && strings.HasSuffix(raw, "`")
-	case strings.HasPrefix(raw, "${"):
-		return strings.HasSuffix(raw, "}") && nameLen(raw[2:]) == len(raw)-3
-	case strings.HasPrefix(raw, "$"):
-		return nameLen(raw[1:]) == len(raw)-1 && len(raw) > 1
-	}
-	return false
 }

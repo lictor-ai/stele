@@ -369,8 +369,23 @@ func TestBashCopyTargetDirectory(t *testing.T) {
 
 // Review of #289: what a heredoc, a compound and the copy commands left out.
 func TestBashHeredocReview(t *testing.T) {
-	runHdCases(t, []string{"${X:=v} in arithmetic, not in a heredoc", "a variable that holds no options"}, []trapCase{
+	runHdCases(t, []string{"${X:=v} in arithmetic, not in a heredoc", "a variable that holds no options", "mv in a loop", "a variable destination", "mv of a made name"}, []trapCase{
 		{"${X:=v} in arithmetic, not in a heredoc", "X=; : $(( ${X:=2} )); echo > f$X", false, nil},
+		{"bind is a builtin", "X=1; bind <<E\n$((X=2))\nE\necho > f$X", true, nil},
+		{"fc is a builtin", "X=1; fc <<E\n$((X=2))\nE\necho > f$X", true, nil},
+		{"compopt is a builtin", "X=1; compopt <<E\n$((X=2))\nE\necho > f$X", true, nil},
+		{"logout is a builtin", "X=1; logout <<E\n$((X=2))\nE\necho > f$X", true, nil},
+		{"suspend is a builtin", "X=1; suspend <<E\n$((X=2))\nE\necho > f$X", true, nil},
+		{"a name in a variable, copying", "for f in a b; do cp $f out/; done", false, []string{"out"}},
+		{"a variable and a folder", "cp $f dst/", false, []string{"dst"}},
+		{"braced", "cp ${f} dst/", false, []string{"dst"}},
+		{"mv of a made name", "tmp=$(mktemp); mv $tmp out.txt", false, []string{"out.txt"}},
+		{"a substitution", "cp $(ls *.go) out/", false, []string{"out"}},
+		{"backticks", "cp `cat list` out/", false, []string{"out"}},
+		{"mv in a loop", "for f in a b; do mv $f $f.bak; done", false, nil},
+		{"a variable destination", "cp a $DEST", false, nil},
+		{"install of a variable", "install -m 755 $BIN bin/", false, []string{"bin"}},
+		{"a known value with a space", "F='a b'; cp $F c", true, nil},
 		{"an option in a variable, install", "OPTS='-t exists'; install $OPTS s d", true, nil},
 		{"an option in a variable, cp", "OPTS='-t exists'; cp $OPTS s d", true, nil},
 		{"an option in a variable, mv", "OPTS='-t exists'; mv $OPTS s d", true, nil},
