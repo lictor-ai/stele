@@ -197,7 +197,7 @@ func (p *parser) errexitArgs(args []word, inPipe bool) {
 // trapVar is the text bash puts in a trap string in place of $name: the value
 // stele knows, or `$!` for a variable that only ever held a number.
 func (p *parser) trapVar(name string) (string, bool) {
-	if p.dyn[name] && p.dyn[numeric+name] && !p.dyn[allVars] && !p.dyn[sticky+name] && !p.dyn[nameref+name] {
+	if p.dyn[name] && p.dyn[numeric+name] && len(p.res.loops) == 0 && !p.dyn[allVars] && !p.dyn[sticky+name] && !p.dyn[nameref+name] {
 		return "$!", true
 	}
 	var b strings.Builder

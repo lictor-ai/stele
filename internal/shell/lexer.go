@@ -1880,6 +1880,7 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 		// The action runs later, as eval does: one built by an expansion may set
 		// IFS (#224). A string stele reads (trapString) is read as it is.
 		for _, a := range args {
+			p.useDeps(a)
 			if _, ok := p.dynTrapText(a); a.dynamic && !ok {
 				p.res.ifs = true
 				p.forget("IFS") // a DEBUG or ERR trap runs between the commands after it (D120)
@@ -2471,7 +2472,7 @@ func (p *parser) assign(w word) {
 	}
 	if w.dynamic || w.partial || p.piped || p.dyn[sticky+w.assign] || p.dyn[nameref+w.assign] {
 		p.forget(w.assign)
-		if !w.partial && !p.piped && !p.dyn[sticky+w.assign] && !p.dyn[nameref+w.assign] && numberValue(w) {
+		if !w.partial && !p.piped && !p.dyn[sticky+w.assign] && !p.dyn[nameref+w.assign] && !p.maybeSkipped() && p.res.muted == 0 && numberValue(w) {
 			p.setDyn(numeric+w.assign, true) // PID=$!: unknown, but a number
 		}
 		return

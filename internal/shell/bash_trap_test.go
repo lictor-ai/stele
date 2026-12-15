@@ -306,3 +306,20 @@ func TestBashTrapHomeFixed(t *testing.T) {
 		}
 	}
 }
+
+// A variable is a number only where the assignment from $! surely ran.
+func TestBashTrapNumberMaybe(t *testing.T) {
+	pre := "printf 'x; echo > pwn' > exists/file; PID=$(cat exists/file); "
+	runTrapCases(t, []trapCase{
+		{"in an if", pre + `if false; then PID=$!; fi; trap "echo $PID" EXIT`, true, nil},
+		{"after &&", pre + `false && PID=$!; trap "echo $PID" EXIT`, true, nil},
+		{"after ||", pre + `true || PID=$!; trap "echo $PID" EXIT`, true, nil},
+		{"in a while", pre + `while false; do PID=$!; done; trap "echo $PID" EXIT`, true, nil},
+		{"in a case", pre + `case y in x) PID=$!;; esac; trap "echo $PID" EXIT`, true, nil},
+		{"in a loop, set again after", `sleep 0 & PID=$!; for i in 1 2; do trap "echo $PID" EXIT; PID=$(cat exists/file); done`, true, nil},
+		{"the pid file preamble", `PID=$(cat .pid 2>/dev/null); if [ -z "$PID" ]; then sleep 0 & PID=$!; fi; trap "kill $PID" EXIT`, true, nil},
+		{"set before, changed in a branch", `sleep 0 & PID=$!; if c; then PID=$(cat f); fi; trap "kill $PID" EXIT`, true, nil},
+		{"set before, kept by a branch", `sleep 0 & PID=$!; if c; then echo hi; fi; trap "kill $PID" EXIT`, false, nil},
+		{"set before a loop, read in it", `sleep 0 & PID=$!; for i in 1 2; do trap "kill $PID" EXIT; done`, true, nil},
+	})
+}
