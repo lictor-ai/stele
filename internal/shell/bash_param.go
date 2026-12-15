@@ -287,7 +287,10 @@ func (r *results) noteTouched(n string, eval bool) {
 	if eval {
 		k = 2
 	}
-	r.touched[n] = max(r.touched[n], k)
+	if old := r.touched[n]; k > old {
+		r.undo = append(r.undo, undo{kind: uTouch, name: n, n: old})
+		r.touched[n] = k
+	}
 }
 
 // keepNamed drops from saved the variables the command cmd keeps as the prefix

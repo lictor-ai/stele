@@ -51,6 +51,7 @@ const (
 	uBody         // the text of a function's body set (D115)
 	uAny          // fnsAny set (D115)
 	uTrap         // the function trap runs at EXIT set; name is the one before it
+	uTouch        // a prefix-assigned variable noted as kept: val is not used, n is the count before
 )
 
 // undo is one change to the variables or the functions, with what it replaced.
@@ -64,6 +65,7 @@ type undo struct {
 	dyn   map[string]bool
 	saved map[string]string
 	fn    *fnDef // uBody: the definition it replaced, if any
+	n     int    // uTouch: the count before
 }
 
 // rollback undoes the changes made since the log was n long.
@@ -97,6 +99,12 @@ func (r *results) rollback(n int) {
 		case uTrap:
 			r.exitTrap = u.name
 			r.over = true // it was set where stele does not follow: in a subshell, a pipeline or the background
+		case uTouch:
+			if u.n == 0 {
+				delete(r.touched, u.name)
+			} else {
+				r.touched[u.name] = u.n
+			}
 		case uAny:
 			r.fnsAny = false
 		case uBody:
