@@ -1,7 +1,6 @@
 package shell
 
 import (
-	"slices"
 	"strconv"
 	"strings"
 )
@@ -59,7 +58,7 @@ func (p *parser) positional(b *strings.Builder, w *word, n int, quoted bool) {
 		return
 	}
 	w.deps = append(w.deps, a.deps...)
-	w.expanded(b, v, quoted, false, p.splitsFor(w, v))
+	w.expanded(b, v, quoted, false, p.splitsFor(w, v, quoted))
 }
 
 // argCount writes $#.
@@ -115,7 +114,7 @@ func (p *parser) braced(b *strings.Builder, w *word, name string, quoted bool) b
 				}
 			}
 			d := op[1:]
-			w.expanded(b, d, quoted, false, p.splitsFor(w, d))
+			w.expanded(b, d, quoted, false, p.splitsFor(w, d, quoted))
 			return true
 		}
 		w.dynamic, w.param = true, true
@@ -186,6 +185,10 @@ func (p *parser) prefixAssign(w word) prefixVar {
 	d, dh := p.dyn[w.assign]
 	s := prefixVar{name: w.assign, val: v, had: had, dyn: d, dynHad: dh}
 	p.res.pending = append(p.res.pending, w.assign)
+	if p.res.pendingN == nil {
+		p.res.pendingN = map[string]int{}
+	}
+	p.res.pendingN[w.assign]++
 	p.res.quiet++ // a change only the command reads: nothing a loop read changed
 	p.prefixing = true
 	p.assign(w)
@@ -205,8 +208,12 @@ func (p *parser) putPrefix(vs []prefixVar) {
 	for i := len(vs) - 1; i >= 0; i-- {
 		v := vs[i]
 		p.res.frames++
-		if p.res.touched[v.name] {
-			p.forget(v.name) // exported or made global by what ran: its value is not the old one nor known
+		switch p.res.touched[v.name] {
+		case 1:
+			continue // a function made it global or exported it: it keeps the value it has after the body
+		case 2:
+			p.forget(v.name) // an eval did: the value is not known, and what it writes is not read
+			p.askHere()
 			continue
 		}
 		if v.had {
@@ -267,31 +274,65 @@ func (p *parser) zeroWord(b *strings.Builder, w *word, quoted bool) {
 		w.dynamic = true
 		return
 	}
-	w.expanded(b, v, quoted, false, p.splitsFor(w, v))
+	w.expanded(b, v, quoted, false, p.splitsFor(w, v, quoted))
 }
 
-// noteTouched notes that a command made the prefix-assigned variable n global or
-// exported it.
-func (r *results) noteTouched(n string) {
+// noteTouched notes that a body or an eval made the prefix-assigned variable n
+// global or exported it.
+func (r *results) noteTouched(n string, eval bool) {
 	if r.touched == nil {
-		r.touched = map[string]bool{}
+		r.touched = map[string]int{}
 	}
-	r.touched[n] = true
+	k := 1
+	if eval {
+		k = 2
+	}
+	r.touched[n] = max(r.touched[n], k)
 }
 
-// keepNamed drops from saved the variables that args name, as export X,
-// export X=c, declare -x X and readonly X do: they keep the value the prefix
-// gave, or the one they set.
-func keepNamed(saved []prefixVar, args []word) []prefixVar {
+// keepNamed drops from saved the variables the command cmd keeps as the prefix
+// assignment set them, or sets itself: export X (not export -n), export X=c,
+// readonly X and declare or typeset with an x or r option. declare X, declare -g X,
+// declare -p X and local X put the old value back, as bash does.
+func keepNamed(cmd string, saved []prefixVar, args []word) []prefixVar {
 	if len(saved) == 0 {
+		return saved
+	}
+	names := map[string]bool{}
+	opts, rx, n := true, false, false
+	for _, a := range args {
+		t := a.text
+		if opts && !a.dynamic && a.assign == "" && len(t) > 1 && (t[0] == '-' || t[0] == '+') {
+			if t == "--" {
+				opts = false
+			} else if t[0] == '-' {
+				rx = rx || strings.ContainsAny(t[1:], "xr")
+				n = n || strings.Contains(t[1:], "n")
+			}
+			continue
+		}
+		opts = false
+		if a.assign != "" {
+			names[a.assign] = true
+		} else if !a.dynamic {
+			names[t] = true
+		}
+	}
+	keeps := false
+	switch cmd {
+	case "export":
+		keeps = !n
+	case "readonly":
+		keeps = true
+	case "declare", "typeset":
+		keeps = rx
+	}
+	if !keeps {
 		return saved
 	}
 	var out []prefixVar
 	for _, v := range saved {
-		named := slices.ContainsFunc(args, func(a word) bool {
-			return a.assign == v.name || !a.dynamic && a.text == v.name
-		})
-		if !named {
+		if !names[v.name] {
 			out = append(out, v)
 		}
 	}

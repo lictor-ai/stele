@@ -64,6 +64,7 @@ type parser struct {
 	fnScopes  []fnScope
 	sawReturn bool
 	args      []word // the arguments of the function being read again, or of the command, nil when not known (D120)
+	inEval    bool   // the script is an eval's (D120)
 	zero      *word  // $0: the name word of bash -c SCRIPT NAME, nil when not known (D120)
 	prefixing bool   // a prefix assignment is being made, for the command that follows it (D120)
 	loopArgs  bool   // the command has a loop and a shift or set: its own arguments are not the same at each lap
@@ -1458,7 +1459,7 @@ func (p *parser) expand(b *strings.Builder, w *word, name string, quoted bool) {
 			w.dynamic = true
 			return
 		}
-		w.expanded(b, v, quoted, windows && !ok, p.splitsFor(w, v))
+		w.expanded(b, v, quoted, windows && !ok, p.splitsFor(w, v, quoted))
 		return
 	case "OLDPWD":
 		w.dynamic = true
@@ -1500,7 +1501,7 @@ func (p *parser) expand(b *strings.Builder, w *word, name string, quoted bool) {
 		return
 	}
 	p.dep(w, name)
-	w.expanded(b, v, quoted, stand, p.splitsFor(w, v))
+	w.expanded(b, v, quoted, stand, p.splitsFor(w, v, quoted))
 }
 
 // splits reports whether bash may split the value v of an unquoted expansion
@@ -1509,8 +1510,8 @@ func (p *parser) expand(b *strings.Builder, w *word, name string, quoted bool) {
 // prefix assignment put it back, and what stele cannot follow makes it unknown
 // (D120). A loop that sets it after an expansion read it asks (D116); where the
 // environment may set it, it is not known.
-func (p *parser) splitsFor(w *word, v string) bool {
-	if p.res.ifs {
+func (p *parser) splitsFor(w *word, v string, quoted bool) bool {
+	if p.res.ifs && !quoted {
 		p.dep(w, "IFS") // a loop that sets IFS after reading it here is read again (D116)
 	}
 	return p.splits(v)
@@ -1689,7 +1690,10 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 	defer func() {
 		p.putPrefix(wr.saved)
 		for _, n := range p.res.pending[pbase:] {
-			delete(p.res.touched, n)
+			if p.res.pendingN[n]--; p.res.pendingN[n] <= 0 {
+				delete(p.res.pendingN, n)
+				delete(p.res.touched, n)
+			}
 		}
 		p.res.pending = p.res.pending[:pbase]
 	}()
@@ -1703,7 +1707,7 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 	}
 	switch name(words[0]) {
 	case "export", "readonly", "declare", "typeset", "local":
-		wr.saved = keepNamed(wr.saved, words[1:]) // it names the variable: what it keeps or sets is not put back (D120)
+		wr.saved = keepNamed(name(words[0]), wr.saved, words[1:]) // it names the variable: what it keeps or sets is not put back (D120)
 	}
 	if hidesWriter(words[0], words[1:]) {
 		p.askHere() // $CMD x.go, "$@", $1: it may be cp, tee or touch (D120)
@@ -1756,7 +1760,7 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 		// A call reads the body again here (D115). command and builtin skip
 		// functions, as do the others that run a program.
 		if fd, ok := p.callable(words[0]); ok && !wrapped {
-			if fd != nil && fd.loopID != 0 && fd.positional && slices.ContainsFunc(args, func(a word) bool { return a.dynamic }) {
+			if fd != nil && fd.loopID != 0 && fd.ask && slices.ContainsFunc(args, func(a word) bool { return a.dynamic }) {
 				fd = &fnDef{lost: true} // a loop's variable passed to a function defined in the loop: what it writes is not read (D120)
 			}
 			p.callFn(fd, inPipe, args)
@@ -1987,9 +1991,9 @@ func readBash(res *results, script, dir string, dirOK bool, depth int, dyn, fold
 		return false
 	}
 	res.bashEnv()
-	pending := res.pending
-	res.pending = nil // a shell of its own: the prefix assignments are not its variables
-	defer func() { res.pending = pending }()
+	pending, pendingN := res.pending, res.pendingN
+	res.pending, res.pendingN = nil, nil // a shell of its own: the prefix assignments are not its variables
+	defer func() { res.pending, res.pendingN = pending, pendingN }()
 	// A PowerShell command around it that set BASH_ENV, or an environment
 	// variable it could not name, as Set-Item "env:$n", or named as no
 	// variable is, has set res.ifs (#224): results.fold notes it as the
@@ -2074,7 +2078,7 @@ func (p *parser) eval(args []word, inPipe bool) {
 		return
 	}
 	p.res.readIFS(b.String())
-	q := &parser{src: b.String(), res: p.res, vars: p.vars, dyn: p.dyn, fold: p.fold, dir: p.dir, dirOK: p.dirOK, alts: p.alts, depth: p.depth, since: p.since, args: p.args, zero: p.zero, loopArgs: p.loopArgs}
+	q := &parser{src: b.String(), res: p.res, vars: p.vars, dyn: p.dyn, fold: p.fold, dir: p.dir, dirOK: p.dirOK, alts: p.alts, depth: p.depth, since: p.since, args: p.args, zero: p.zero, loopArgs: p.loopArgs, inEval: true}
 	if !inPipe {
 		// What it assigns in a body here is unknown at the body's end. Its
 		// list closes every frame it opens, so q.last ends as p.last began
@@ -2715,11 +2719,11 @@ func (p *parser) declare(cmd string, args []word, wrapped bool) {
 				n = t
 			}
 		}
-			if n != "" && local {
-				p.noteLocal(n) // a function's own variable: put back when it ends (D115)
-			}
-		if n != "" && !local && p.res.muted == 0 && slices.Contains(p.res.pending, n) {
-			p.res.noteTouched(n) // a prefix assignment's variable, made global or exported: not put back (D120)
+		if n != "" && local {
+			p.noteLocal(n) // a function's own variable: put back when it ends (D115)
+		}
+		if n != "" && !local && p.res.muted == 0 && p.res.pendingN[n] > 0 && (len(p.fnScopes) > 0 || p.inEval) {
+			p.res.noteTouched(n, p.inEval) // a prefix assignment's variable, made global or exported by a body or an eval (D120)
 		}
 		switch {
 		case a.assign == "" && (a.dynamic || !a.plain()):

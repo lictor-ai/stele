@@ -2,6 +2,7 @@ package shell
 
 import (
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -262,10 +263,23 @@ func TestPositionalParametersRound2(t *testing.T) {
 		{"readonly keeps the value", `X=a; X=b readonly X; echo > $X/f`, false, []string{"b/f"}, false},
 		{"declare -x keeps the value", `X=a; X=b declare -x X; echo > $X/f`, false, []string{"b/f"}, false},
 		{"command export keeps the value", `X=a; X=b command export X; echo > $X/f`, false, []string{"b/f"}, false},
-		{"a function that exports", `f() { export X; }; X=a; X=b f; echo > $X/f`, false, nil, false},
-		{"a function that exports a value", `f() { export X=c; }; X=a; X=b f; echo > $X/f`, false, nil, false},
-		{"a function that declares global", `f() { declare -g X=c; }; X=a; X=b f; echo > $X/f`, false, nil, false},
-		{"an eval that exports", `X=a; X=b eval 'export X'; echo > $X/f`, false, nil, false},
+		{"a function that exports", `f() { export X; }; X=a; X=b f; echo > $X/f`, false, []string{"b/f"}, false},
+		{"a function that exports a value", `f() { export X=c; }; X=a; X=b f; echo > $X/f`, false, []string{"c/f"}, false},
+		{"a function that declares global", `f() { declare -g X=c; }; X=a; X=b f; echo > $X/f`, false, []string{"c/f"}, false},
+		{"a function that sets then exports", `f() { X=c; export X; }; X=a; X=b f; echo > $X/f`, false, []string{"c/f"}, false},
+		{"a function that sets only", `f() { X=c; }; X=a; X=b f; echo > $X/f`, false, []string{"a/f"}, false},
+		{"nested calls that export", `g() { export X=c; }; f() { g; }; X=a; X=b f; echo > $X/f`, false, []string{"c/f"}, false},
+		{"an eval that exports asks", `X=a; X=b eval 'export X'; echo > $X/f`, true, nil, false},
+		{"an eval that declares global asks", `X=a; X=b eval 'declare -g X=c'; echo > $X/f`, true, nil, false},
+		{"declare puts the old value back", `X=a; X=b declare X; echo > $X/f`, false, []string{"a/f"}, false},
+		{"typeset puts the old value back", `X=a; X=b typeset X; echo > $X/f`, false, []string{"a/f"}, false},
+		{"declare -g puts the old value back", `X=a; X=b declare -g X; echo > $X/f`, false, []string{"a/f"}, false},
+		{"declare -p puts the old value back", `X=a; X=b declare -p X; echo > $X/f`, false, []string{"a/f"}, false},
+		{"export -n puts the old value back", `X=a; X=b export -n X; echo > $X/f`, false, []string{"a/f"}, false},
+		{"declare -r keeps", `X=a; X=b declare -r X; echo > $X/f`, false, []string{"b/f"}, false},
+		{"local at top level", `X=a; X=b local X; echo > $X/f`, false, []string{"a/f"}, false},
+		{"IFS set after a quoted read", `OUT=a; while c; do echo > "$OUT/f"; IFS=/; done`, false, []string{"a/f"}, false},
+		{"a loop variable that is no parameter write", `for f in *.go; do r() { gofmt -l "$1"; }; r "$f"; done`, false, nil, false},
 		{"a function that only reads", `f() { echo > $X/g; }; X=a; X=b f; echo > $X/f`, false, []string{"b/g", "a/f"}, false},
 		{"IFS read in a loop", `OUT=log.txt; while IFS= read -r l; do echo "$l" >> $OUT; done < in.txt`, false, []string{"log.txt"}, false},
 		{"IFS set in the loop after the read", `OUT=a/b; while c; do echo > $OUT; IFS=/; done`, true, nil, false},
@@ -304,5 +318,19 @@ func TestArgumentCopiesBounded(t *testing.T) {
 		if r.Unknown > 1<<20 {
 			t.Errorf("%s: Unknown = %d", name, r.Unknown)
 		}
+	}
+}
+
+// Many prefix assignments and many operands are read in linear time.
+func TestPrefixBookkeepingLinear(t *testing.T) {
+	var b strings.Builder
+	for i := 0; i < 15000; i++ {
+		b.WriteString("X" + strconv.Itoa(i) + "=a ")
+	}
+	b.WriteString("export" + strings.Repeat(" q", 50000))
+	start := time.Now()
+	Read(b.String(), t.TempDir())
+	if d := time.Since(start); d > 5*time.Second {
+		t.Errorf("took %v", d)
 	}
 }
