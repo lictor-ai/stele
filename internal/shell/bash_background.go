@@ -19,6 +19,7 @@ type listMark struct {
 	stk    []stkEnt
 	flow   cdFlow
 	undoAt int
+	aq     int // the aliases waiting for a line's end (D121)
 }
 
 // markList notes the state as a list starts. A list that no other list holds
@@ -27,13 +28,15 @@ func (p *parser) markList() {
 	if p.res.lists == 1 && len(p.frames) == 0 {
 		p.res.undo = p.res.undo[:0]
 	}
-	p.mk = listMark{p.dir, p.dirOK, p.alts, p.old, p.stk, p.flow, len(p.res.undo)}
+	p.mk = listMark{p.dir, p.dirOK, p.alts, p.old, p.stk, p.flow, len(p.res.undo), len(p.res.aliasQ)}
 }
 
 // background puts the state back to where the list that ends in & started: it
 // ran in a subshell.
 func (p *parser) background() {
 	m := p.mk
+	p.subTraps(m.undoAt) // what it set runs where it ends: read there (D121)
+	p.res.aliasQ = p.res.aliasQ[:min(m.aq, len(p.res.aliasQ))]
 	p.dir, p.dirOK, p.alts, p.old, p.stk, p.flow = m.dir, m.dirOK, m.alts, m.old, m.stk, m.flow
 	p.res.rollback(m.undoAt)
 }
@@ -50,7 +53,10 @@ const (
 	uFn           // a function defined
 	uBody         // the text of a function's body set (D115)
 	uAny          // fnsAny set (D115)
-	uTrap         // the function trap runs at EXIT set; name is the one before it
+	uTrap         // the EXIT trap set; name is the one before it
+	uTrapRead     // a uTrap read where its subshell ended: put back as it was, and no ask (D121)
+	uSig          // a trap for another signal set: n is the length of results.sigTraps before it
+	uSigRead      // a uSig that was read where its subshell ended
 	uTouch        // a prefix-assigned variable noted as kept: val is not used, n is the count before
 )
 
@@ -99,6 +105,11 @@ func (r *results) rollback(n int) {
 		case uTrap:
 			r.exitTrap = u.name
 			r.over = true // it was set where stele does not follow: in a subshell, a pipeline or the background
+		case uTrapRead:
+			r.exitTrap = u.name
+		case uSig:
+			r.sigTraps = r.sigTraps[:min(u.n, len(r.sigTraps))]
+			r.over = true
 		case uTouch:
 			if u.n == 0 {
 				delete(r.touched, u.name)
@@ -139,6 +150,9 @@ func (p *parser) delVar(name string) {
 
 // setDyn marks name unknown, or known again when on is false.
 func (p *parser) setDyn(name string, on bool) {
+	if name != "" && name[0] != numeric[0] && p.dyn[numeric+name] {
+		p.setDyn(numeric+name, false) // what it was set from is no longer what it holds
+	}
 	old, had := p.dyn[name]
 	if had == on && (!on || old) {
 		return // already as it is

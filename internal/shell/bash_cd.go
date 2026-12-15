@@ -29,6 +29,9 @@ type cdFlow struct {
 	// the commands were in and not others: only they go on after an exit.
 	went  []string
 	split bool
+	// pre is the folder before the cd, the one the shell is in when it fails.
+	pre   string
+	preOK bool
 }
 
 // missing reports whether the folder is not known because a cd failed.
@@ -38,6 +41,7 @@ func (p *parser) missing() bool { return !p.dirOK && (p.dir == missingDir || len
 
 // lost makes the folder not known, as after a failed cd.
 func (p *parser) lost() {
+	p.res.moves++
 	p.dir, p.dirOK, p.alts, p.old, p.stk = missingDir, false, nil, oldDir{}, nil
 }
 
