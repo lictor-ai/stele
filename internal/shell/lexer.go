@@ -63,6 +63,7 @@ type parser struct {
 	fnDepth   int
 	fnScopes  []fnScope
 	sawReturn bool
+	retAbove  bool // a return was read before the call of the function being read, in a caller
 	args      []word // the arguments of the function being read again, or of the command, nil when not known (D120)
 	inEval    bool   // the script is an eval's (D120)
 	zero      *word  // $0: the name word of bash -c SCRIPT NAME, nil when not known (D120)
@@ -2472,7 +2473,7 @@ func (p *parser) assign(w word) {
 	}
 	if w.dynamic || w.partial || p.piped || p.dyn[sticky+w.assign] || p.dyn[nameref+w.assign] {
 		p.forget(w.assign)
-		if !w.partial && !p.piped && !p.dyn[sticky+w.assign] && !p.dyn[nameref+w.assign] && !p.maybeSkipped() && !p.sawReturn && p.res.muted == 0 && numberValue(w) {
+		if !w.partial && !p.piped && !p.dyn[sticky+w.assign] && !p.dyn[nameref+w.assign] && !p.maybeSkipped() && !p.sawReturn && !p.retAbove && p.res.muted == 0 && numberValue(w) {
 			p.setDyn(numeric+w.assign, true) // PID=$!: unknown, but a number
 		}
 		return

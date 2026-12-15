@@ -333,6 +333,10 @@ func TestBashTrapNumberReturn(t *testing.T) {
 		{"case return", pre + `f() { case $PID in ?*) return;; esac; sleep 0 & PID=$!; }; f; trap "echo $PID" EXIT`, true, nil},
 		{"return first", pre + `f() { return; sleep 0 & PID=$!; }; f; trap "echo $PID" EXIT`, true, nil},
 		{"eval return", pre + `f() { eval 'return'; sleep 0 & PID=$!; }; f; trap "echo $PID" EXIT`, true, nil},
+		{"a caller returned before the call", pre + `f() { [ -n "$PID" ] && return; g; }; g() { sleep 0 & PID=$!; }; f; trap "echo $PID" EXIT`, true, nil},
+		{"two callers up", pre + `f() { [ -n "$PID" ] && return; g; }; g() { h; }; h() { sleep 0 & PID=$!; }; f; trap "echo $PID" EXIT`, true, nil},
+		{"a callee returned, not a caller", `g() { return; }; f() { g; sleep 0 & PID=$!; }; f; trap "kill $PID" EXIT`, false, nil},
+		{"a call before a return", `g() { sleep 0 & PID=$!; }; f() { g; return; }; f; trap "kill $PID" EXIT`, false, nil},
 		{"no return", `start() { ./server & PID=$!; }; start; trap "kill $PID" EXIT`, false, nil},
 		{"a return after it", `start() { ./server & PID=$!; return; }; start; trap "kill $PID" EXIT`, false, nil},
 	})

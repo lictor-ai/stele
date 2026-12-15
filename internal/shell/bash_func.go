@@ -307,6 +307,8 @@ func (p *parser) callFn(fd *fnDef, inPipe bool, call []word) {
 	undoAt := len(r.undo)
 	src, i, hd, funcNext, forNext, ended, ret := p.src, p.i, p.heredocs, p.funcNext, p.forNext, p.ended, p.sawReturn
 	nBodies := len(p.bodies)
+	retAbove := p.retAbove
+	p.retAbove = ret || retAbove // a return in a caller before this call may have skipped it
 
 	fd.busy = true
 	p.fnDepth++
@@ -337,6 +339,7 @@ func (p *parser) callFn(fd *fnDef, inPipe bool, call []word) {
 	failed := p.err
 	p.src, p.i, p.heredocs, p.funcNext, p.forNext, p.ended, p.sawReturn = src, i, hd, funcNext, forNext, ended, ret
 	p.err = false
+	p.retAbove = retAbove
 	p.pop()
 	p.bodies = p.bodies[:nBodies]
 	sc := p.fnScopes[len(p.fnScopes)-1]
