@@ -106,18 +106,28 @@ func Read(command, cwd string) Result {
 // IFS as set midway, it is read again with IFS set from the start, with
 // budgets of its own, so a command costs at most twice its reading (#224).
 func readCommand(command, cwd string, ifs bool) *results {
-	r := &results{seen: map[string]int{}, ifs: ifs, src: command}
+	return readCommandEnv(command, cwd, ifs, false)
+}
+
+// readCommandEnv is readCommand with env set when IFS may come from outside the
+// command from the start (BASH_ENV), as a read again does after one noted it midway.
+func readCommandEnv(command, cwd string, ifs, env bool) *results {
+	r := &results{seen: map[string]int{}, ifs: ifs, ifsEnv: env, src: command}
 	r.bashEnv()
 	r.readIFS(command)
-	from := r.ifs
-	p := &parser{src: command, res: r, vars: map[string]string{}, dyn: map[string]bool{}, dir: clean(cwd), dirOK: cwd != ""}
+	from, fromEnv := r.ifs, r.ifsEnv
+	p := &parser{src: command, res: r, vars: map[string]string{}, dyn: map[string]bool{}, dir: clean(cwd), dirOK: cwd != "", args: []word{}}
+	p.loopArgs = loopWord.MatchString(command) && shiftWord.MatchString(command)
+	if p.loopArgs {
+		p.args = nil // a loop that shifts reads another argument at each lap (D120)
+	}
 	p.list("")
 	if n := r.exitTrap; n != "" && r.fns[n] {
 		p.callFn(r.bodies[n], false, nil) // the trap runs at the end: in the state there
 	}
 	r.finishFns(0)
-	if r.ifs && !from {
-		return readCommand(command, cwd, true)
+	if r.ifs && !from || r.ifsEnv && !fromEnv {
+		return readCommandEnv(command, cwd, true, r.ifsEnv)
 	}
 	return r
 }
@@ -154,6 +164,7 @@ type results struct {
 	nested   int // bytes of nested scripts read, each read counted readCost more
 	grown    int // bytes variables expanded to; maxExpand+1 once spent
 	arith    int // bytes arithmetic was scanned for assignments, a cost tests bound
+	frameIDs int // frames opened, to number them (D120)
 	frames   int // bodies opened and closed, and their assignments forgotten: a cost tests bound
 	conts    int // bytes of line continuations looked past, a cost tests bound
 	cleaned  int // bytes of paths cleaned, a cost tests bound
@@ -178,6 +189,11 @@ type results struct {
 	// ifs is set once a bash script read names IFS: an assignment to it
 	// changes how bash splits every unquoted expansion after it (#224).
 	ifs bool
+	// ifsEnv is set when IFS may be set from outside the command or where stele
+	// does not follow: BASH_ENV, which a bash -c sources first, or a name no
+	// variable has. Every unquoted expansion may then split. Otherwise the
+	// parser follows IFS as it does a variable, and a subshell puts it back (D120).
+	ifsEnv bool
 	// folded are the environment variables a PowerShell command set, lower
 	// case, unknown in a bash it runs; "\x00" stands for all. foldIFS is set
 	// once one is BASH_ENV, which a bash -c sources first and which may set
@@ -201,6 +217,11 @@ type results struct {
 	bodies   map[string]*fnDef
 	defs     []*fnDef
 	muted    int
+	pending  []string        // the variables of the prefix assignments of the commands being read (D120)
+	pendingN map[string]int  // how many of them name each variable
+	touched  map[string]int  // of those, the ones a command made global or exported: 1 in a function, 2 in an eval (D120)
+	argWork  int  // words of arguments copied by "$@" and set --, in all, up to maxArgWork (D120)
+	mutedAsk bool // a body read where it is defined wrote to or ran a word made of its arguments (D120)
 	exitTrap string   // the function trap runs at the end, read again there
 	fnsAny   bool // unset -f of a name stele could not read: any function may be gone
 	replayed int
@@ -266,6 +287,9 @@ func (r *results) readIFS(script string) {
 	if s := joinLines(script); strings.Contains(s, "+B") || strings.Contains(s, "braceexpand") {
 		r.noBrace = true
 	}
+	if !r.ifsEnv && strings.Contains(joinLines(script), "BASH_ENV") {
+		r.ifsEnv = true
+	}
 	if r.ifs && r.globOpt {
 		return
 	}
@@ -288,7 +312,7 @@ func (r *results) bashEnv() {
 		r.globOpt = true
 	}
 	if r.env("BASH_ENV") != "" {
-		r.ifs = true
+		r.ifs, r.ifsEnv = true, true
 	}
 	if v := r.env("SHELLOPTS"); v != "" && !strings.Contains(v, "braceexpand") {
 		r.noBrace = true

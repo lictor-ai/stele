@@ -557,7 +557,7 @@ func TestTargetsVarsSetByCommand(t *testing.T) {
 		{command: "X=a; declare X=$(cmd); echo > $X/b", unknown: 1},
 		{command: "X=a; export X=`cmd`; echo > $X/b", unknown: 1},
 		{command: "X=a; local X; echo > $X/b", unknown: 1},
-		{command: "X=a; typeset X; echo > $X/b", unknown: 1},
+		{command: "X=a; typeset X; echo > $X/b", want: []Target{at("a/b", R)}}, // no value given: it stays (D120)
 		{command: "declare -u X=c; echo > $X/b", unknown: 1},
 		{command: "declare -i X; X=1+1; echo > $X/b", unknown: 1},
 		{command: "local -l X; X=C; echo > $X/b", unknown: 1},
@@ -667,7 +667,8 @@ func TestTargetsVarsSetConditionally(t *testing.T) {
 		// A background list runs in a subshell: X is still a (D114).
 		{command: "X=a; X=b & echo > $X/f", want: []Target{at("a/f", R)}},
 		// An assignment before a command is for that command only.
-		{command: "X=a; X=b true; echo > $X/f", unknown: 1},
+		// bash keeps the old value after it (D120).
+		{command: "X=a; X=b true; echo > $X/f", want: []Target{at("a/f", R)}},
 		{command: "X=a; X=b env Y=c true; echo > $Y/f", unknown: 1},
 		// After && or ||, a command may not run.
 		{command: "true || X=b; echo > $X/f", unknown: 1},

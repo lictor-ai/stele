@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 )
 
 // In bash a quoted * ? [ or ], or one after a backslash, is a character, not
@@ -95,7 +96,7 @@ func TestTargetsQuotedGlob(t *testing.T) {
 			want = append(want, Target{Path: filepath.Join(dir, f), Kind: Remove})
 		}
 		got, unknown := Targets(tt.command, dir)
-		if diff := cmp.Diff(want, got); diff != "" {
+		if diff := cmp.Diff(want, got, cmpopts.EquateEmpty()); diff != "" {
 			t.Errorf("Targets(%q) (-want +got):\n%s", tt.command, diff)
 		}
 		if unknown != tt.unknown {
@@ -138,7 +139,7 @@ func TestTargetsGlobInDirectory(t *testing.T) {
 			want = append(want, Target{Path: filepath.Join(root, filepath.FromSlash(f)), Kind: Remove})
 		}
 		got, unknown := Targets(tt.command, cwd)
-		if diff := cmp.Diff(want, got); diff != "" {
+		if diff := cmp.Diff(want, got, cmpopts.EquateEmpty()); diff != "" {
 			t.Errorf("Targets(%q) (-want +got):\n%s", tt.command, diff)
 		}
 		if unknown != 0 {
@@ -170,9 +171,12 @@ func TestTargetsSplitExpansion(t *testing.T) {
 		{command: "X='a\tb'; rm $X; X='a\nb'; rm $X", unknown: 2},
 		{command: "X=$'a\tb'; rm $X", unknown: 1},
 		{command: `IFS=x; X=axb; rm $X`, unknown: 1},
-		{command: `X=a; IFS=x; rm $X`, unknown: 1},
-		{command: `X=a; bash -c 'IFS=x'; rm $X`, unknown: 1},
-		{command: `X=a; rm $X; IFS=x`, unknown: 1},
+		// IFS is followed as a variable is (D120): a value with none of its
+		// characters is not split, and what is set in another shell or after
+		// the use does not reach it.
+		{command: `X=a; IFS=x; rm $X`, want: []string{"a"}},
+		{command: `X=a; bash -c 'IFS=x'; rm $X`, want: []string{"a"}},
+		{command: `X=a; rm $X; IFS=x`, want: []string{"a"}},
 		// IFS named across a line continuation, or by a name an expansion
 		// builds: bash still splits on x.
 		{command: "I\\\nFS=x; Y=axb; rm $Y", unknown: 1},
@@ -193,10 +197,11 @@ func TestTargetsSplitExpansion(t *testing.T) {
 		{command: `X=IF; getopts a: ${X}S; Y=axb; rm $Y`, unknown: 1},
 		// IFS set later in the text but before the expansion runs: in a
 		// loop's next turn, or by a function called first.
-		{command: `for i in 1 2; do Y=axb; rm $Y; X=IF; declare ${X}S=x; done`, unknown: 1},
-		{command: `while true; do Y=axb; rm $Y; X=IF; declare ${X}S=x; done`, unknown: 1},
+		// The first pass is read exactly and the loop asks: the next pass splits (D116, D120).
+		{command: `for i in 1 2; do Y=axb; rm $Y; X=IF; declare ${X}S=x; done`, want: []string{"axb"}, unknown: 1},
+		{command: `while true; do Y=axb; rm $Y; X=IF; declare ${X}S=x; done`, want: []string{"axb"}, unknown: 1},
 		{command: `g() { Y=axb; rm $Y; }; f() { declare -g ${X}S=x; }; X=IF; f; g`, unknown: 1},
-		{command: `Y=axb; bash -c 'rm $0' $Y; X=IF; read ${X}S`, unknown: 1},
+		{command: `Y=axb; bash -c 'rm $0' $Y; X=IF; read ${X}S`, want: []string{"axb"}}, // $0 is read, and the shell it runs in has its own IFS
 		// A trap's action runs later, as eval does.
 		{command: `X=IF; trap "${X}S=x" DEBUG; Y=axb; rm $Y`, unknown: 1},
 		{command: "X=IF; trap `echo ${X}S=x` DEBUG; Y=axb; rm $Y", unknown: 1},
@@ -233,7 +238,7 @@ func TestTargetsSplitExpansion(t *testing.T) {
 		if tt.command == `X='a b'; cp a $X` {
 			want, got = nil, nil // cp's targets aside: only the unknown counts
 		}
-		if diff := cmp.Diff(want, got); diff != "" {
+		if diff := cmp.Diff(want, got, cmpopts.EquateEmpty()); diff != "" {
 			t.Errorf("Targets(%q) (-want +got):\n%s", tt.command, diff)
 		}
 		if unknown != tt.unknown {
@@ -256,7 +261,7 @@ func TestTargetsGlobMarkInDirectory(t *testing.T) {
 func TestPowerShellBashLateIFS(t *testing.T) {
 	dir := t.TempDir()
 	command := `bash -c 'for i in 1 2; do Y=axb; rm $Y; X=IF; declare ${X}S=x; done'`
-	if got, unknown := PowerShellTargets(command, dir); len(got) != 0 || unknown != 1 {
+	if got, unknown := PowerShellTargets(command, dir); len(got) != 1 || unknown != 1 { // the first pass, exact: the loop asks
 		t.Errorf("PowerShellTargets(%q) = %v, unknown %d; want none, unknown 1", command, got, unknown)
 	}
 }

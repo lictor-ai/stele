@@ -63,7 +63,11 @@ type parser struct {
 	fnDepth   int
 	fnScopes  []fnScope
 	sawReturn bool
-	args      []word // the arguments of the function being read again, nil when not known
+	args      []word // the arguments of the function being read again, or of the command, nil when not known (D120)
+	inEval    bool   // the script is an eval's (D120)
+	zero      *word  // $0: the name word of bash -c SCRIPT NAME, nil when not known (D120)
+	prefixing bool   // a prefix assignment is being made, for the command that follows it (D120)
+	loopArgs  bool   // the command has a loop and a shift or set: its own arguments are not the same at each lap
 	defEnd    bool // a function's definition was just read: a redirection after it is run by each call (D115)
 
 	// frames are the bodies open that may not run, or run in a subshell:
@@ -123,6 +127,7 @@ const (
 // frame is a body being read. Its assignments are recorded in names, in the
 // innermost frame that may not run: cond, an index plus one.
 type frame struct {
+	id   int // the number of the frame among those opened, to tell it from another at the same depth (D120)
 	kind int
 	head bool // a while or until whose do is still to come
 	fn   bool // a function's body: its cd is undone at its end
@@ -237,6 +242,10 @@ type word struct {
 	tilde bool
 	// synth is set for a word read from an env -S string, not from the command's text (D119).
 	synth bool
+	// param is set when the word holds a positional parameter ($1, $@, ${10}) whose
+	// value stele does not know: used as a write target, a command or a script, it
+	// is a write stele did not see, so the read asks (D120).
+	param bool
 }
 
 // plain reports whether the word is written as its text: no quote, no
@@ -307,15 +316,15 @@ func (w *word) quote(b *strings.Builder, n int, stand bool) {
 // expanded writes v, a variable's value, to b. Quoted, its characters match
 // themselves in a glob; unquoted, bash globs its * ? and [, reads a
 // backslash as an escape, unless stand is set as for quote, and splits the
-// word on IFS: ifs is set when the command names IFS.
-func (w *word) expanded(b *strings.Builder, v string, quoted, stand, ifs bool) {
+// word on IFS: split is set when bash may split v (parser.splits).
+func (w *word) expanded(b *strings.Builder, v string, quoted, stand, split bool) {
 	n := b.Len()
 	b.WriteString(v)
 	switch {
 	case quoted:
 		w.quote(b, n, stand)
 	default:
-		if ifs || strings.ContainsAny(v, " \t\n") {
+		if split {
 			w.split = true
 		}
 		if strings.ContainsAny(v, "*?[") {
@@ -651,7 +660,7 @@ func (p *parser) list(term string) {
 					p.funcNext = false
 					fnBody, fnSnap, fnStart = true, p.muteStart(), p.i
 				}
-				dir, ok, alts, flow, stk := p.dir, p.dirOK, p.alts, p.flow, p.stk
+				dir, ok, alts, flow, stk, args := p.dir, p.dirOK, p.alts, p.flow, p.stk, p.args
 				p.flow = cdFlow{}
 				undoAt := len(p.res.undo)
 				p.push(kSub)
@@ -660,7 +669,7 @@ func (p *parser) list(term string) {
 				if !fnBody { // a function body is rolled back by muteEnd
 					p.res.rollback(undoAt) // a subshell's variables and functions are its own (D115)
 				}
-				p.dir, p.dirOK, p.alts, p.flow, p.stk = dir, ok, alts, flow, stk // a subshell's cd stays in it
+				p.dir, p.dirOK, p.alts, p.flow, p.stk, p.args = dir, ok, alts, flow, stk, args // a subshell's cd and shift stay in it
 				if fnBody {
 					// f() ( … ): read where it is called, not here (D115).
 					found := !p.err && p.i > fnStart && p.src[p.i-1] == ')'
@@ -1341,7 +1350,9 @@ func (p *parser) dollar(b *strings.Builder, w *word, quoted bool, drop func()) {
 		// quotes: with both, which name it assigns is not known.
 		unsure := strings.Contains(name, "\\\n") && strings.IndexByte(name, '\'') >= 0
 		name = joinLines(name)
-		if n := nameLen(name); n == len(name) && name != "" {
+		if p.braced(b, w, name, quoted) {
+			// a positional parameter: read as such (D120)
+		} else if n := nameLen(name); n == len(name) && name != "" {
 			p.expand(b, w, name, quoted)
 		} else {
 			// ${X=v} and ${X:=v} assign X; ${a[i++]} and ${s:i=1} are
@@ -1363,7 +1374,19 @@ func (p *parser) dollar(b *strings.Builder, w *word, quoted bool, drop func()) {
 		p.doubleQuoted(b, w, drop)
 	case nameStart(c):
 		p.expand(b, w, p.readName(), quoted)
-	case strings.IndexByte("0123456789@*#?$!-", c) >= 0:
+	case c >= '1' && c <= '9':
+		p.i++
+		p.positional(b, w, int(c-'0'), quoted)
+	case c == '@' || c == '*':
+		p.i++
+		w.dynamic, w.param = true, true // "$@" and $@ as a word of its own are read by expandArgs
+	case c == '#':
+		p.i++
+		p.argCount(b, w)
+	case c == '0':
+		p.i++
+		p.zeroWord(b, w, quoted)
+	case strings.IndexByte("?$!-", c) >= 0:
 		p.i++
 		w.dynamic = true
 	default:
@@ -1436,13 +1459,16 @@ func (p *parser) expand(b *strings.Builder, w *word, name string, quoted bool) {
 			w.dynamic = true
 			return
 		}
-		w.expanded(b, v, quoted, windows && !ok, p.res.ifs)
+		w.expanded(b, v, quoted, windows && !ok, p.splitsFor(w, v, quoted))
 		return
 	case "OLDPWD":
 		w.dynamic = true
 		return
 	}
+	// A variable stele does not know is read all the same: a loop's next pass reads
+	// what is set to it later, as one it knows (D116, D120).
 	if p.dyn[name] {
+		p.dep(w, name)
 		w.dynamic = true
 		return
 	}
@@ -1453,6 +1479,7 @@ func (p *parser) expand(b *strings.Builder, w *word, name string, quoted bool) {
 			if p.res.sess && p.fold["\x00"] {
 				p.res.sessOver |= sessSet // an earlier call may have set it (D104)
 			}
+			p.dep(w, name)
 			w.dynamic = true
 			return
 		}
@@ -1466,12 +1493,44 @@ func (p *parser) expand(b *strings.Builder, w *word, name string, quoted bool) {
 		// Git Bash writes the home it gets with slashes.
 		stand = windows && name == "HOME"
 	}
+	if !ok {
+		p.dep(w, name) // not set, or empty, in the environment
+	}
 	if !ok || !p.res.expand(len(v)) {
 		w.dynamic = true
 		return
 	}
 	p.dep(w, name)
-	w.expanded(b, v, quoted, stand, p.res.ifs)
+	w.expanded(b, v, quoted, stand, p.splitsFor(w, v, quoted))
+}
+
+// splits reports whether bash may split the value v of an unquoted expansion
+// into fields: v holds a character of IFS, or IFS is not known. IFS is followed
+// as a variable is: an assignment sets it, a subshell, a function's local and a
+// prefix assignment put it back, and what stele cannot follow makes it unknown
+// (D120). A loop that sets it after an expansion read it asks (D116); where the
+// environment may set it, it is not known.
+func (p *parser) splitsFor(w *word, v string, quoted bool) bool {
+	if p.res.ifs && !quoted {
+		p.dep(w, "IFS") // a loop that sets IFS after reading it here is read again (D116)
+	}
+	return p.splits(v)
+}
+
+// splits is splitsFor with no word to note the read in.
+func (p *parser) splits(v string) bool {
+	r := p.res
+	if r.ifsEnv || p.dyn["IFS"] {
+		return true
+	}
+	ifs, ok := p.vars["IFS"]
+	if !ok {
+		if p.dyn[allVars] || p.dyn[sourced] {
+			return true
+		}
+		ifs = " \t\n"
+	}
+	return strings.ContainsAny(v, ifs)
 }
 
 // ansiC reads $'…', after the $, decoding its escapes as bash 5.2 does
@@ -1559,14 +1618,14 @@ func (p *parser) hex(n int) int {
 // sub reads the commands of $(…), <(…) or >(…), after the opening paren.
 // They run in a subshell, so their cd does not change this directory.
 func (p *parser) sub() {
-	dir, ok, alts, flow, stk := p.dir, p.dirOK, p.alts, p.flow, p.stk
+	dir, ok, alts, flow, stk, args := p.dir, p.dirOK, p.alts, p.flow, p.stk, p.args
 	p.flow = cdFlow{}
 	undoAt := len(p.res.undo)
 	p.push(kSub)
 	p.list(")")
 	p.pop()
-	p.res.rollback(undoAt) // a subshell's variables and functions are its own (D115)
-	p.dir, p.dirOK, p.alts, p.flow, p.stk = dir, ok, alts, flow, stk
+	p.res.rollback(undoAt)                                                         // a subshell's variables and functions are its own (D115)
+	p.dir, p.dirOK, p.alts, p.flow, p.stk, p.args = dir, ok, alts, flow, stk, args // and its arguments (D120)
 }
 
 // backtick reads `…`: its inside is a command of its own. bash leaves its
@@ -1587,7 +1646,7 @@ func (p *parser) backtick(w *word) {
 		case c == '`':
 			p.i = j + 1
 			w.dynamic = true
-			q := &parser{src: inner.String(), res: p.res, vars: p.vars, dyn: p.dyn, fold: p.fold, dir: p.dir, dirOK: p.dirOK, alts: p.alts, depth: p.depth, since: p.since}
+			q := &parser{src: inner.String(), res: p.res, vars: p.vars, dyn: p.dyn, fold: p.fold, dir: p.dir, dirOK: p.dirOK, alts: p.alts, depth: p.depth, since: p.since, args: p.args, zero: p.zero}
 			undoAt := len(p.res.undo)
 			q.push(kSub)
 			q.list("")
@@ -1626,11 +1685,32 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 	for _, r := range c.redirs {
 		p.redirTarget(r)
 	}
+	pbase := len(p.res.pending)
 	words, wr := p.unwrap(c.words)
+	defer func() {
+		p.putPrefix(wr.saved)
+		for _, n := range p.res.pending[pbase:] {
+			if p.res.pendingN[n]--; p.res.pendingN[n] <= 0 {
+				delete(p.res.pendingN, n)
+				delete(p.res.touched, n)
+			}
+		}
+		p.res.pending = p.res.pending[:pbase]
+	}()
 	wrapped, chdirs := wr.wrapped, wr.chdirs
 	words = p.expandArgs(words)
+	for len(words) > 0 && words[0].text == "" && !words[0].dynamic && emptyExpansion(words[0].raw) {
+		words = words[1:] // an unquoted $X that is empty is no word: the next is the command (D120)
+	}
 	if len(words) == 0 {
 		return
+	}
+	switch name(words[0]) {
+	case "export", "readonly", "declare", "typeset", "local":
+		wr.saved = keepNamed(name(words[0]), wr.saved, words[1:]) // it names the variable: what it keeps or sets is not put back (D120)
+	}
+	if hidesWriter(words[0], words[1:]) {
+		p.askHere() // $CMD x.go, "$@", $1: it may be cp, tee or touch (D120)
 	}
 	if len(wr.chroots) > 0 {
 		old := p.res.chroot
@@ -1680,6 +1760,9 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 		// A call reads the body again here (D115). command and builtin skip
 		// functions, as do the others that run a program.
 		if fd, ok := p.callable(words[0]); ok && !wrapped {
+			if fd != nil && fd.loopID != 0 && fd.ask && slices.ContainsFunc(args, func(a word) bool { return a.dynamic }) {
+				fd = &fnDef{lost: true} // a loop's variable passed to a function defined in the loop: what it writes is not read (D120)
+			}
 			p.callFn(fd, inPipe, args)
 			if fd != nil && !fd.positional {
 				return
@@ -1759,6 +1842,7 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 		p.clearVars("HOME")
 		p.setDyn(sourced, true)
 		p.res.ifs = p.res.ifs || p.res.muted == 0 // the script may set IFS (#224); a body being defined is read again at a call
+		p.args = nil                              // and shift or set the arguments (D120)
 		if !words[0].dynamic {
 			p.res.setFnsAny() // and define or remove functions (D115)
 		}
@@ -1772,6 +1856,9 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 		for _, a := range args {
 			if a.dynamic || strings.ContainsAny(a.raw, "$`") {
 				p.res.ifs = true
+				p.forget("IFS") // a DEBUG or ERR trap runs between the commands after it (D120)
+			} else if strings.Contains(a.text, "IFS") {
+				p.forget("IFS")
 			}
 		}
 		p.trapFns(args, inPipe)
@@ -1808,7 +1895,11 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 	case "bash", "sh", "zsh", "dash", "ksh":
 		p.shellOptions(args)
 		if i, ok := shellScript(args); ok {
-			p.nestedShell(args[i])
+			var rest []word // $0, then the arguments, after the script
+			if i+1 < len(args) {
+				rest = args[i+1:]
+			}
+			p.nestedShell(args[i], rest)
 		}
 	case "eval":
 		p.eval(args, inPipe)
@@ -1868,10 +1959,11 @@ func shellScript(args []word) (i int, found bool) {
 // unknown there, since stele does not know whether it was exported. A string
 // it cannot read whole counts as unknown. Its depth adds to this one's, so
 // shells in shells stop at maxDepth.
-func (p *parser) nestedShell(s word) {
+func (p *parser) nestedShell(s word, rest []word) {
 	p.useDeps(s)
 	if s.dynamic || s.glob {
 		p.res.unknown++
+		p.unread(s)
 		return
 	}
 	dyn := map[string]bool{}
@@ -1881,7 +1973,7 @@ func (p *parser) nestedShell(s word) {
 	for k := range p.dyn {
 		dyn[k] = true
 	}
-	if !readBash(p.res, s.text, p.dir, p.dirOK, p.depth, dyn, p.fold) {
+	if !readBash(p.res, s.text, p.dir, p.dirOK, p.depth, dyn, p.fold, argsAfter(rest), zeroOf(rest)) {
 		p.res.unknown++
 	}
 }
@@ -1890,7 +1982,7 @@ func (p *parser) nestedShell(s word) {
 // reports whether it read the script whole, within the nesting budget. dyn
 // are the variables unknown in it; fold, the environment variables a
 // PowerShell command set, in lower case, unknown in any case.
-func readBash(res *results, script, dir string, dirOK bool, depth int, dyn, fold map[string]bool) bool {
+func readBash(res *results, script, dir string, dirOK bool, depth int, dyn, fold map[string]bool, args []word, zero *word) bool {
 	if !res.reread(len(script)) {
 		return false
 	}
@@ -1899,13 +1991,20 @@ func readBash(res *results, script, dir string, dirOK bool, depth int, dyn, fold
 		return false
 	}
 	res.bashEnv()
+	pending, pendingN := res.pending, res.pendingN
+	res.pending, res.pendingN = nil, nil // a shell of its own: the prefix assignments are not its variables
+	defer func() { res.pending, res.pendingN = pending, pendingN }()
 	// A PowerShell command around it that set BASH_ENV, or an environment
 	// variable it could not name, as Set-Item "env:$n", or named as no
 	// variable is, has set res.ifs (#224): results.fold notes it as the
 	// command sets it, not at each read, which costs the variables set times
 	// the scripts read.
 	res.readIFS(script)
-	q := &parser{src: script, res: res, vars: map[string]string{}, dyn: dyn, fold: fold, dir: dir, dirOK: dirOK, depth: depth}
+	q := &parser{src: script, res: res, vars: map[string]string{}, dyn: dyn, fold: fold, dir: dir, dirOK: dirOK, depth: depth, args: args, zero: zero}
+	q.loopArgs = loopWord.MatchString(script) && shiftWord.MatchString(script)
+	if q.loopArgs {
+		q.args = nil // a loop that shifts reads another argument at each lap (D120)
+	}
 	// A shell of its own has the functions the command defines in it only if
 	// they were exported, which stele does not follow: a call in it is not one
 	// of them, and those not called keep the targets they had (D115).
@@ -1944,6 +2043,10 @@ func (p *parser) eval(args []word, inPipe bool) {
 			p.res.setFnsAny() // it may define or remove a function (D115)
 			if !inPipe {
 				p.forgetAll() // it may set any variable
+				p.args = nil  // and shift or set the arguments (D120)
+			}
+			for _, x := range args {
+				p.unread(x)
 			}
 			return
 		}
@@ -1975,7 +2078,7 @@ func (p *parser) eval(args []word, inPipe bool) {
 		return
 	}
 	p.res.readIFS(b.String())
-	q := &parser{src: b.String(), res: p.res, vars: p.vars, dyn: p.dyn, fold: p.fold, dir: p.dir, dirOK: p.dirOK, alts: p.alts, depth: p.depth, since: p.since}
+	q := &parser{src: b.String(), res: p.res, vars: p.vars, dyn: p.dyn, fold: p.fold, dir: p.dir, dirOK: p.dirOK, alts: p.alts, depth: p.depth, since: p.since, args: p.args, zero: p.zero, loopArgs: p.loopArgs, inEval: true}
 	if !inPipe {
 		// What it assigns in a body here is unknown at the body's end. Its
 		// list closes every frame it opens, so q.last ends as p.last began
@@ -1993,6 +2096,9 @@ func (p *parser) eval(args []word, inPipe bool) {
 		q.vars, q.dyn = maps.Clone(p.vars), maps.Clone(p.dyn)
 	}
 	q.list("")
+	if !inPipe {
+		p.args = q.args // eval shift, eval 'set -- x': the arguments of this shell (D120)
+	}
 	if q.sawReturn {
 		p.noteReturn() // eval return ends the function (D115)
 	}
@@ -2005,14 +2111,13 @@ func (p *parser) eval(args []word, inPipe bool) {
 // records, and wrappers such as sudo or env with their options. wrapped
 // reports a wrapper.
 func (p *parser) unwrap(words []word) (_ []word, wr wrapping) {
-	var assigned []word // the NAME=value words before the command
-	split := 0          // env -S strings read, which put words in front of the rest
-	fresh := true       // nothing stands before the word: where time is the keyword
+	var saved []prefixVar // the variables before the NAME=value words that stand before the command
+	alone := lone(words)  // all of them are assignments: no command follows
+	split := 0            // env -S strings read, which put words in front of the rest
+	fresh := true         // nothing stands before the word: where time is the keyword
 	end := func(ws []word) ([]word, wrapping) {
-		// X=v cmd: X is v for cmd only.
-		for _, a := range assigned {
-			p.forget(a.assign)
-		}
+		// X=v cmd: X is v for cmd only, and is as it was after it (D120).
+		wr.saved = saved
 		return ws, wr
 	}
 	for len(words) > 0 {
@@ -2021,8 +2126,11 @@ func (p *parser) unwrap(words []word) (_ []word, wr wrapping) {
 		case w.synth && strings.Contains(w.text, "="):
 			words = words[1:] // NAME=value from an env -S string: env's own, not the shell's
 		case w.assign != "":
-			p.assign(w)
-			assigned = append(assigned, w)
+			if alone {
+				p.assign(w) // no command follows: the shell's own variable
+			} else {
+				saved = append(saved, p.prefixAssign(w))
+			}
 			words = words[1:]
 			fresh = false
 		case name(w) == "xargs":
@@ -2135,8 +2243,7 @@ func (p *parser) unwrap(words []word) (_ []word, wr wrapping) {
 				// env takes every word with an = as a variable, whatever its name.
 				for len(words) > 0 && !words[0].dynamic && strings.Contains(words[0].text, "=") {
 					if a := words[0]; a.assign != "" {
-						p.assign(a)
-						assigned = append(assigned, a)
+						saved = append(saved, p.prefixAssign(a))
 					}
 					words = words[1:]
 				}
@@ -2159,6 +2266,16 @@ func (p *parser) unwrap(words []word) (_ []word, wr wrapping) {
 	return words, wr
 }
 
+// lone reports whether the words are all assignments: no command follows them.
+func lone(words []word) bool {
+	for _, w := range words {
+		if w.assign == "" && !w.synth {
+			return false
+		}
+	}
+	return true
+}
+
 // wrapping is what unwrap read before a command's name.
 type wrapping struct {
 	wrapped bool // a wrapper stood before it
@@ -2166,9 +2283,10 @@ type wrapping struct {
 	// as env, sudo or nohup do: a cd, set or export in it is no builtin of this
 	// shell and moves nothing here (D119). command, builtin and time keep it.
 	external bool
-	chdirs   []word // env -C and sudo -D (D114)
-	chroots  []word // sudo -R and --chroot (D119)
-	outs     []word // the file external time -o writes (D119)
+	chdirs   []word      // env -C and sudo -D (D114)
+	chroots  []word      // sudo -R and --chroot (D119)
+	outs     []word      // the file external time -o writes (D119)
+	saved    []prefixVar // the variables before the prefix assignments, put back after the command (D120)
 }
 
 // maxSplit caps the env -S strings read in one command.
@@ -2278,6 +2396,21 @@ func (p *parser) assign(w word) {
 	if w.assign == "IFS" {
 		p.res.ifs = true
 	}
+	if p.prefixing {
+		// for the command only: not logged for a group or a branch to forget at its end
+		if w.dynamic || w.partial || p.piped || p.dyn[sticky+w.assign] || p.dyn[nameref+w.assign] {
+			p.forget(w.assign)
+			return
+		}
+		p.setVar(w.assign, w.value)
+		p.setDyn(w.assign, false)
+		p.res.seq++
+		if p.res.setAt == nil {
+			p.res.setAt = map[string]int{}
+		}
+		p.res.setAt[w.assign] = p.res.seq
+		return
+	}
 	if w.dynamic || w.partial || p.piped || p.dyn[sticky+w.assign] || p.dyn[nameref+w.assign] {
 		p.forget(w.assign)
 		return
@@ -2302,7 +2435,8 @@ func (p *parser) assign(w word) {
 func (p *parser) push(k int) {
 	p.res.frames++
 	l := len(p.frames)
-	f := frame{undoAt: len(p.res.undo), kind: k, cond: l + 1, prev: p.last[k], dir: p.dir, dirOK: p.dirOK, alts: p.alts, begin: dstate{p.dir, p.dirOK, p.alts},
+	p.res.frameIDs++
+	f := frame{id: p.res.frameIDs, undoAt: len(p.res.undo), kind: k, cond: l + 1, prev: p.last[k], dir: p.dir, dirOK: p.dirOK, alts: p.alts, begin: dstate{p.dir, p.dirOK, p.alts},
 		outer: p.mk, hasOuter: k != kAndOr}
 	if k == kGroup {
 		f.cond = 0
@@ -2588,6 +2722,9 @@ func (p *parser) declare(cmd string, args []word, wrapped bool) {
 		if n != "" && local {
 			p.noteLocal(n) // a function's own variable: put back when it ends (D115)
 		}
+		if n != "" && !local && p.res.muted == 0 && p.res.pendingN[n] > 0 && (len(p.fnScopes) > 0 || p.inEval) {
+			p.res.noteTouched(n, p.inEval) // a prefix assignment's variable, made global or exported by a body or an eval (D120)
+		}
 		switch {
 		case a.assign == "" && (a.dynamic || !a.plain()):
 			p.forgetAll() // declare $spec or IF$X: any variable
@@ -2611,6 +2748,9 @@ func (p *parser) declare(cmd string, args []word, wrapped bool) {
 		case a.assign != "":
 			p.assign(a)
 		case cmd == "local" || cmd == "declare" || cmd == "typeset":
+			if _, known := p.vars[n]; known && cmd != "local" && len(p.fnScopes) == 0 {
+				continue // declare -x X on a variable the shell has: its value stays (D120)
+			}
 			p.forget(n)
 		}
 	}
@@ -3280,6 +3420,7 @@ func (p *parser) add(w word, k Kind) {
 	path, ok := p.resolve(w)
 	if !ok {
 		p.res.unknown++
+		p.unread(w)
 		// A glob that matched nothing is written as it is, which Git Bash names
 		// another way (#207), and a path starting with / that is no drive is in a
 		// mount stele does not know, /tmp or /usr: where it is, is not known (D117).
@@ -3292,6 +3433,28 @@ func (p *parser) add(w word, k Kind) {
 		return
 	}
 	p.res.add(path, k)
+}
+
+// unread asks, as Result.Over, when the word w, a write target or the command
+// that writes, is not read because of something stele knows bash resolves: a
+// positional parameter whose value it does not know, or an unquoted expansion
+// bash splits into fields, which stele does not follow (D120). A word that holds
+// a variable nothing sets, or a substitution, stays unknown as before (D101).
+func (p *parser) unread(w word) {
+	if w.param || w.split {
+		p.askHere()
+	}
+}
+
+// askHere sets Over, but for a function body being read where it is defined: it
+// is read again at each call, where it asks if it still must, and one never
+// called keeps the question (fnDef.ask, finishFns).
+func (p *parser) askHere() {
+	if p.res.muted > 0 {
+		p.res.mutedAsk = true
+		return
+	}
+	p.res.over = true
 }
 
 // unplacedAbs reports whether path is one Git Bash resolves in its mount table, or

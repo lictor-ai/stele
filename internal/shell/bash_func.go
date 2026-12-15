@@ -48,6 +48,8 @@ type fnDef struct {
 	busy       bool   // being read again: a call inside it is not read
 	shifts     bool   // a loop and a shift or set: the arguments are not the same at each lap
 	positional bool   // the body reads its arguments ($@, $*, $1): what it runs on them is the call's words
+	loopID     int    // defined in the body of the loop with this frame id: a call inside that loop follows the definition, one outside may not (D120)
+	ask        bool   // read where it was defined, it writes to or runs a word made of its arguments: a call is read again with them, but one never called asks (D120)
 	// What the body added where it was defined, which was dropped: kept for a
 	// function that is never called where stele can see it (finishFns).
 	targets []Target
@@ -96,6 +98,8 @@ type muteSnap struct {
 	old                          oldDir
 	stk                          []stkEnt
 	flow                         cdFlow
+	args                         []word // the arguments at the definition: not known in the body, read where it is defined
+	ask                          bool   // results.mutedAsk before it
 }
 
 // muteStart notes the state before a function body is read where it is
@@ -103,8 +107,10 @@ type muteSnap struct {
 func (p *parser) muteStart() muteSnap {
 	r := p.res
 	r.muted++
-	return muteSnap{defs: len(r.defs), out: len(r.out), wrote: r.wrote, unknown: r.unknown, touches: len(r.touches), touchFull: r.touchFull,
-		undoAt: len(r.undo), dir: p.dir, dirOK: p.dirOK, alts: p.alts, old: p.old, stk: p.stk, flow: p.flow}
+	s := muteSnap{defs: len(r.defs), out: len(r.out), wrote: r.wrote, unknown: r.unknown, touches: len(r.touches), touchFull: r.touchFull,
+		undoAt: len(r.undo), dir: p.dir, dirOK: p.dirOK, alts: p.alts, old: p.old, stk: p.stk, flow: p.flow, args: p.args, ask: r.mutedAsk}
+	p.args, r.mutedAsk = nil, false // the body runs with the arguments of its call
+	return s
 }
 
 // muteEnd ends the read of the body of the function name, found where text is:
@@ -114,7 +120,8 @@ func (p *parser) muteStart() muteSnap {
 func (p *parser) muteEnd(s muteSnap, name, text string, sub, ok bool) {
 	r := p.res
 	r.muted--
-	fd := &fnDef{text: text, sub: sub, lost: !ok, unknown: r.unknown - s.unknown}
+	fd := &fnDef{text: text, sub: sub, lost: !ok, unknown: r.unknown - s.unknown, ask: r.mutedAsk}
+	p.args, r.mutedAsk = s.args, s.ask
 	fd.at = s.out
 	fd.targets = append(fd.targets, r.out[min(s.out, len(r.out)):]...)
 	for _, t := range r.out[min(s.out, len(r.out)):] {
@@ -131,7 +138,11 @@ func (p *parser) muteEnd(s muteSnap, name, text string, sub, ok bool) {
 	fd.positional = readsArgs(text)
 	fd.shifts = loopWord.MatchString(text) && shiftWord.MatchString(text)
 	if p.maybeSkipped() {
-		fd.lost = true // defined where it may not run: a call asks
+		if f := p.frames[p.frames[len(p.frames)-1].cond-1]; f.kind == kLoop && !f.head {
+			fd.loopID = f.id // runs at each pass, before a call after it in the same pass
+		} else {
+			fd.lost = true // defined where it may not run: a call asks
+		}
 	}
 	fd.nested = append(fd.nested, nested...)
 	if name != "" {
@@ -177,6 +188,9 @@ func (r *results) finishFns(from int) {
 		}
 		fd.called = true
 		r.unknown += fd.unknown
+		if fd.ask {
+			r.over = true // it writes to or runs its arguments, and was never called where they are known (D120)
+		}
 		var add []Target
 		for _, t := range fd.targets {
 			if _, ok := r.seen[t.Path]; ok || slices.ContainsFunc(add, func(a Target) bool { return a.Path == t.Path }) {
@@ -208,12 +222,24 @@ func (p *parser) callable(w word) (*fnDef, bool) {
 	}
 	fd := p.res.bodies[w.text]
 	switch {
+	case fd != nil && fd.loopID != 0 && !p.inLoop(fd.loopID):
+		return &fnDef{lost: true}, true // defined in a loop, called outside it: the loop may not have run
 	case fd != nil && fd.gone:
 		return nil, false
 	case p.res.fnsAny:
 		return nil, true // unset -f of a name stele cannot read: it may be this one
 	}
 	return fd, true
+}
+
+// inLoop reports whether the loop whose frame has the number id is still open.
+func (p *parser) inLoop(id int) bool {
+	for i := len(p.frames) - 1; i >= 0; i-- {
+		if p.frames[i].id == id {
+			return true
+		}
+	}
+	return false
 }
 
 // unsetFn is unset -f of the name w. It removes the function when the command
@@ -517,7 +543,7 @@ func (r *results) setFnsAny() {
 // runs cp, and wrap() { run "$@"; } passes them on. Words it cannot place stay
 // as they are.
 func (p *parser) expandArgs(words []word) []word {
-	if p.args == nil || len(p.fnScopes) == 0 {
+	if p.args == nil {
 		return words
 	}
 	var out []word
@@ -545,11 +571,16 @@ func (p *parser) argWord(w word) ([]word, bool) {
 	if !w.dynamic {
 		return nil, false
 	}
+	// An argument that is a glob or unknown goes on as the word it was: where
+	// it is used, it is read as it was where it was written (D120).
 	literal := func(a word, quoted bool) bool {
-		return !a.glob && !a.dynamic && (quoted || !strings.ContainsAny(a.text, " \t\n"))
+		return a.dynamic || a.glob || quoted || !p.splits(a.text)
 	}
 	switch w.raw {
 	case `"$@"`, `"${@}"`:
+		if !p.chargeArgs(len(p.args)) {
+			return nil, false
+		}
 		for _, a := range p.args {
 			if !literal(a, true) {
 				return nil, false
@@ -557,6 +588,9 @@ func (p *parser) argWord(w word) ([]word, bool) {
 		}
 		return p.args, true
 	case `$@`, `$*`, `${@}`, `${*}`:
+		if !p.chargeArgs(len(p.args)) {
+			return nil, false
+		}
 		for _, a := range p.args {
 			if !literal(a, false) {
 				return nil, false
@@ -637,7 +671,7 @@ func (r *results) setExitTrap(n string) {
 // their first N. In a branch, a pipeline or with an N stele cannot read they are
 // not known any more.
 func (p *parser) shiftArgs(args []word, inPipe bool) {
-	if p.args == nil || len(p.fnScopes) == 0 || p.res.muted > 0 || inPipe {
+	if p.args == nil || p.res.muted > 0 || inPipe {
 		return
 	}
 	p.res.gen++
@@ -650,7 +684,7 @@ func (p *parser) shiftArgs(args []word, inPipe bool) {
 		}
 		n = v
 	}
-	if len(p.frames) > p.fnScopes[len(p.fnScopes)-1].base {
+	if len(p.frames) > p.argBase() {
 		p.args = nil
 		return
 	}
@@ -663,7 +697,7 @@ func (p *parser) shiftArgs(args []word, inPipe bool) {
 // setArgs is set -- WORDS, or set WORDS, in a function: the arguments are those
 // words when stele can read them, and not known otherwise.
 func (p *parser) setArgs(args []word, inPipe bool) {
-	if p.args == nil || len(p.fnScopes) == 0 || p.res.muted > 0 || inPipe {
+	if p.args == nil || p.res.muted > 0 || inPipe {
 		return
 	}
 	p.res.gen++
@@ -676,6 +710,10 @@ func (p *parser) setArgs(args []word, inPipe bool) {
 			return
 		case a.text == "--":
 			ops, found = args[i+1:], true
+		case a.text == "-" && i+1 < len(args):
+			ops, found = args[i+1:], true // a lone - before words acts as --; alone it changes nothing
+		case a.text == "-" || a.text == "+":
+			// an option
 		case len(a.text) > 1 && (a.text[0] == '-' || a.text[0] == '+'):
 			if strings.Contains(a.text[1:], "o") && i+1 < len(args) {
 				i++ // -o NAME, -euo NAME: the next word is its argument
@@ -687,7 +725,7 @@ func (p *parser) setArgs(args []word, inPipe bool) {
 	if !found {
 		return
 	}
-	if len(p.frames) > p.fnScopes[len(p.fnScopes)-1].base {
+	if len(p.frames) > p.argBase() {
 		p.args = nil
 		return
 	}
@@ -696,6 +734,9 @@ func (p *parser) setArgs(args []word, inPipe bool) {
 			p.args = nil
 			return
 		}
+	}
+	if !p.chargeArgs(len(ops)) {
+		return
 	}
 	p.args = append([]word{}, ops...)
 }
