@@ -10,13 +10,13 @@
 // It follows cd, simple NAME=value variables and globs, and reads the literal
 // string of bash -c, sh -c, zsh -c, dash -c, ksh -c and eval as commands: one
 // it cannot read whole counts as unknown.
-// Scripts, generators, xargs, find -exec and targets it cannot
+// Scripts, generators, find -exec and targets it cannot
 // resolve are not seen: Targets counts the last kind as unknown. A command it
 // cannot parse is read up to the error: nothing after it runs when bash agrees,
 // and it hides only what follows a form stele does not know when bash does not.
 // (( is always read as arithmetic up to its )): what subshells written that way
 // write is not seen, and with no )) nothing after it is. shopt options are not
-// followed.
+// followed. xargs is Over when its command writes its arguments (D119).
 package shell
 
 import (
@@ -140,6 +140,9 @@ type results struct {
 	// a budget of depth, nested scripts, expansion or copied directories. A
 	// word whose value is unknown does not set it (#229, D101).
 	over bool
+	// chroot is the root folder sudo -R gives the command being read, as a
+	// path outside it, or chrootUnnamed (D119).
+	chroot string
 	// sess is set for a command run in a session that lives between commands
 	// (D104); sessOver holds the causes it added to over: sessNet, sessSet.
 	sess     bool
