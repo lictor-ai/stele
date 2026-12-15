@@ -93,13 +93,15 @@ func trapSignals(sigs []word) (exit bool, names []string) {
 }
 
 // dynTrapText is the text of a trap action in double quotes that holds only
-// plain variable references, some of them unknown: `trap "kill $PID" EXIT`. bash
-// puts the values in the string and then reads it; the known ones are put in
-// here, and the others stay as `$NAME`, read at the end where the string runs, as
-// the single-quoted form is. That is the string whatever those values are, but for
-// a value that holds a metacharacter or a command (`$TMP` is a path, `$PID` a number).
-// An action that begins with an expansion, or holds a substitution, a backtick,
-// a backslash, a positional parameter or an inner quote is not.
+// plain variable references: `trap "kill $PID" EXIT`. bash puts the values in
+// the string when the trap is set, then reads the result as commands, so a value
+// that holds a metacharacter or a command is code. The values stele knows are put
+// in here; `$!`, `$$`, `$?` and `$#` are numbers and stay; a variable that was
+// only ever set from one of them (`PID=$!`) is a number and is written `$!`. Any
+// other unknown variable makes the string unreadable: it is never left to be read
+// at the end, where it may be another value. An action that begins with an
+// expansion, or holds a substitution, a backtick, a backslash, a positional
+// parameter or an inner quote is not readable either.
 func (p *parser) dynTrapText(a word) (string, bool) {
 	raw := a.raw
 	if !a.dynamic || a.glob || a.param || a.split || len(raw) < 3 || raw[0] != '"' || raw[len(raw)-1] != '"' {
@@ -134,12 +136,11 @@ func (p *parser) dynTrapText(a word) (string, bool) {
 				return "", false
 			}
 			j += k
-			i0, i1 := i, j+1
-			if v, ok := p.vars[name]; ok && !p.dyn[name] && !p.dyn[allVars] {
-				b.WriteString(v)
-			} else {
-				b.WriteString(in[i0:i1])
+			v, ok := p.trapVar(name)
+			if !ok {
+				return "", false
 			}
+			b.WriteString(v)
 			i = j
 			continue
 		default:
@@ -147,14 +148,63 @@ func (p *parser) dynTrapText(a word) (string, bool) {
 			if k == 0 {
 				return "", false
 			}
-			name := in[j : j+k]
-			if v, ok := p.vars[name]; ok && !p.dyn[name] && !p.dyn[allVars] {
-				b.WriteString(v)
-			} else {
-				b.WriteString(in[i : j+k])
+			v, ok := p.trapVar(in[j : j+k])
+			if !ok {
+				return "", false
 			}
+			b.WriteString(v)
 			i = j + k - 1
 		}
+	}
+	return b.String(), true
+}
+
+// errexitArgs follows set -e and set +e, -o errexit and +o errexit where they
+// surely run in the shell itself: errexit is on from the start of a script that
+// names it (readIFS), and turned off by a set +e, back on by the next set -e.
+func (p *parser) errexitArgs(args []word, inPipe bool) {
+	r := p.res
+	if inPipe || r.muted > 0 || r.probing > 0 || p.maybeSkipped() || p.shellStart() >= 0 {
+		return
+	}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a.dynamic || a.glob {
+			return
+		}
+		t := a.text
+		switch {
+		case t == "--":
+			return
+		case len(t) > 1 && (t[0] == '-' || t[0] == '+'):
+			on := t[0] == '-'
+			if strings.Contains(t[1:], "o") && !strings.Contains(t[1:], "e") && i+1 < len(args) {
+				i++
+				if args[i].text == "errexit" {
+					r.errexit = on
+				}
+				continue
+			}
+			if strings.Contains(t[1:], "e") && !strings.Contains(t[1:], "o") {
+				r.errexit = on
+			}
+		default:
+			return
+		}
+	}
+}
+
+// trapVar is the text bash puts in a trap string in place of $name: the value
+// stele knows, or `$!` for a variable that only ever held a number.
+func (p *parser) trapVar(name string) (string, bool) {
+	if p.dyn[name] && p.dyn[numeric+name] && !p.dyn[allVars] && !p.dyn[sticky+name] && !p.dyn[nameref+name] {
+		return "$!", true
+	}
+	var b strings.Builder
+	var w word
+	p.expand(&b, &w, name, true)
+	if w.dynamic || strings.ContainsAny(b.String(), "\\") {
+		return "", false // a value with a backslash (a Windows path) is read as an escape there
 	}
 	return b.String(), true
 }
@@ -251,13 +301,15 @@ func (p *parser) stateFree(text string, set []touch) bool {
 	s := p.probeStart()
 	vars, dyn := p.vars, p.dyn
 	over, unknown, gen, moves := r.over, r.unknown, r.gen, r.moves
+	fixed := p.res.fixedHome
+	p.res.fixedHome = p.home() // the home folder is the same where the folder is not, unless the command set it
 	p.vars, p.dyn = map[string]string{}, map[string]bool{allVars: true}
 	p.dir, p.dirOK, p.alts = missingDir, false, nil
 	t0 := len(r.touches)
 	p.readSig(text)
 	now := slices.Clone(r.touches[min(t0, len(r.touches)):])
 	full := r.touchFull
-	p.vars, p.dyn = vars, dyn
+	p.vars, p.dyn, p.res.fixedHome = vars, dyn, fixed
 	p.probeEnd(s)
 	r.gen, r.moves = gen, moves
 	r.over, r.unknown = over, unknown

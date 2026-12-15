@@ -150,6 +150,9 @@ func (p *parser) delVar(name string) {
 
 // setDyn marks name unknown, or known again when on is false.
 func (p *parser) setDyn(name string, on bool) {
+	if name != "" && name[0] != numeric[0] && p.dyn[numeric+name] {
+		p.setDyn(numeric+name, false) // what it was set from is no longer what it holds
+	}
 	old, had := p.dyn[name]
 	if had == on && (!on || old) {
 		return // already as it is

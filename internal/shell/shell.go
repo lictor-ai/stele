@@ -241,6 +241,7 @@ type results struct {
 	probing    int             // probes of an alias being read: they define nothing
 	probeFx    bool            // one defined something
 	errexit    bool            // the command may stop at a failing command: set -e (D121)
+	fixedHome  string          // $HOME as stele knows it while a state free read puts the variables out (D121)
 	sigRead    int             // strings of traps for signals being read: an exit in them is not the shell's
 	aliasBusy  map[string]bool // the aliases being read for a probe, which their own value does not expand
 	fnsAny   bool // unset -f of a name stele could not read: any function may be gone

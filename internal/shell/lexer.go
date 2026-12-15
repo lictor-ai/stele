@@ -1874,6 +1874,7 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 	case "shift":
 		p.shiftArgs(args, inPipe)
 	case "set":
+		p.errexitArgs(args, inPipe)
 		p.setArgs(args, inPipe)
 	case "trap":
 		// The action runs later, as eval does: one built by an expansion may set
@@ -2470,6 +2471,9 @@ func (p *parser) assign(w word) {
 	}
 	if w.dynamic || w.partial || p.piped || p.dyn[sticky+w.assign] || p.dyn[nameref+w.assign] {
 		p.forget(w.assign)
+		if !w.partial && !p.piped && !p.dyn[sticky+w.assign] && !p.dyn[nameref+w.assign] && numberValue(w) {
+			p.setDyn(numeric+w.assign, true) // PID=$!: unknown, but a number
+		}
 		return
 	}
 	p.setVar(w.assign, w.value)
@@ -2486,6 +2490,17 @@ func (p *parser) assign(w word) {
 		f := &p.frames[p.frames[l-1].cond-1]
 		f.names = append(f.names, w.assign)
 	}
+}
+
+// numberValue reports whether the assignment w sets a variable to $!, $, $? or
+// $# alone, which are numbers.
+func numberValue(w word) bool {
+	i := strings.IndexByte(w.raw, '=')
+	if i < 0 {
+		return false
+	}
+	v := strings.Trim(w.raw[i+1:], "\"")
+	return v == "$!" || v == "$$" || v == "$?" || v == "$#"
 }
 
 // push opens a frame of kind k.
@@ -2631,6 +2646,7 @@ const (
 	sticky  = "\x01" // + NAME: declare -i, -l or -u changes what NAME is set to
 	nameref = "\x02" // + NAME: declare -n: setting NAME sets another variable
 	sourced = "\x03" // every variable not in vars but HOME is unknown
+	numeric = "\x04" // + NAME: NAME is unknown, but only ever a number ($!, $$, $?, $#)
 )
 
 // forget makes variable name unknown from here on: a command such as unset,
@@ -3938,6 +3954,9 @@ func relative(pattern string) bool {
 // home is the home directory ~ stands for, or "" when the command set it:
 // HOME, or USERPROFILE on Windows where HOME is unset (#181).
 func (p *parser) home() string {
+	if p.res.fixedHome != "" {
+		return p.res.fixedHome
+	}
 	if p.setHere("HOME") {
 		return ""
 	}

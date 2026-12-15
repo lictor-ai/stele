@@ -216,6 +216,10 @@ func TestBashTrapExit(t *testing.T) {
 		{"a cd that succeeded, then exit", `trap 'rm -rf build' EXIT; cd exists || exit 1; make`, false, []string{"exists/build"}},
 		{"set -e", `set -e; trap 'echo > t' EXIT; cd exists; false; cd ..`, true, nil},
 		{"set -e, an absolute path", `set -e; trap 'rm -rf {ROOT}/z' EXIT; cd exists; make`, false, []string{"z"}},
+		{"set -e then set +e", `set -e; set +e; trap 'echo > t' EXIT; cd exists; false; cd ..`, false, []string{"t"}},
+		{"set -e, set +e, set -e", `set -e; set +e; set -e; trap 'echo > t' EXIT; cd exists; false; cd ..`, true, nil},
+		{"set +o errexit", `set -o errexit; set +o errexit; trap 'echo > t' EXIT; cd exists; cd ..`, false, []string{"t"}},
+		{"set +e in a subshell", `set -e; (set +e); trap 'echo > t' EXIT; cd exists; false; cd ..`, true, nil},
 		{"set -o errexit", `set -o errexit; trap 'echo > t' EXIT; cd exists`, true, nil},
 		{"bash -e", `bash -e -c "trap 'echo > t' EXIT; cd exists"`, true, []string{"exists/t", "t"}},
 		{"a trap for another signal and one for EXIT", `trap 'echo > t' EXIT; trap 'exit 1' INT TERM; cd exists; make`, false, []string{"exists/t"}},
@@ -249,8 +253,20 @@ func TestBashTrapDoubleQuoted(t *testing.T) {
 	}{
 		{"a pid", `./server & PID=$!; trap "kill $PID" EXIT; curl localhost`, false, 0},
 		{"$$", `trap "rm -f /tmp/x.$$" EXIT; make`, false, 1},
-		{"a variable of an unknown value", `TMP=$(mktemp -d); trap "rm -rf $TMP" EXIT; go build -o "$TMP/bin" .`, false, 1},
-		{"in braces", `D=$(f); trap "rm -rf ${D}/x" EXIT`, false, 1},
+		{"a variable of an unknown value", `TMP=$(mktemp -d); trap "rm -rf $TMP" EXIT; go build -o "$TMP/bin" .`, true, 0},
+		{"a number set from $!", `./server & PID=$!; trap "kill $PID" EXIT; curl localhost`, false, 0},
+		{"a number set from $$", `P=$$; trap "kill $P" EXIT`, false, 0},
+		{"a number then reset", `PID=$!; PID=$(f); trap "kill $PID" EXIT`, true, 0},
+		{"a number then read", `PID=$!; read PID; trap "kill $PID" EXIT`, true, 0},
+		{"a number in a subshell only", `(PID=$!); trap "kill $PID" EXIT`, true, 0},
+		{"a number in a function that sets it again", `PID=$!; f() { PID=$(g); }; f; trap "kill $PID" EXIT`, true, 0},
+		{"one from a file", `X=$(cat exists/file); trap "echo $X" EXIT`, true, 0},
+		{"one from read", `read X; trap "echo $X" EXIT`, true, 0},
+		{"one from a file, for a signal", `X=$(cat exists/file); trap "echo $X" INT`, true, 0},
+		{"one twice", `X=$(cat f); trap "echo $X; $X" EXIT`, true, 0},
+		{"one in quotes", `X=$(cat f); trap "rm -f '$X'" EXIT`, true, 0},
+		{"one that is set after", `X=$(echo docs); trap "echo > $X/t" EXIT; X=exists`, true, 0},
+		{"in braces", `D=$(f); trap "rm -rf ${D}/x" EXIT`, true, 0},
 		{"the whole action is a variable", `trap "$CMD" EXIT`, true, 0},
 		{"it begins with one", `trap "${CMD} x" EXIT`, true, 0},
 		{"a substitution", `trap "rm $(f)" EXIT`, true, 0},
@@ -267,6 +283,26 @@ func TestBashTrapDoubleQuoted(t *testing.T) {
 	// The known variables are put in where it is set.
 	runTrapCases(t, []trapCase{
 		{"a known one is read there", `X=docs; trap "echo > $X/t; rm \$X" EXIT; X=exists`, false, []string{"docs/t", "exists"}}, // an escaped one is read at the end
-		{"a known one and an unknown one", `X=docs; trap "echo > $X/t $U" EXIT; X=exists`, false, []string{"docs/t"}},
+		{"a known one and an unknown one", `X=docs; trap "echo > $X/t $U" EXIT; X=exists`, true, nil},
+		{"a known one is put in where it is set", `X=docs; trap "echo > $X/t" EXIT; X=exists`, false, []string{"docs/t"}},
+		{"a known one with a command in it", `X='x; echo > pwn'; trap "echo $X" EXIT`, false, []string{"pwn"}},
 	})
+}
+
+func TestBashTrapHomeFixed(t *testing.T) {
+	realFolders(t)
+	dir := cdRoot(t)
+	// The home folder is the same wherever the command is, unless it sets HOME.
+	for _, tt := range []struct {
+		command string
+		over    bool
+	}{
+		{`trap 'echo > ~/t' ERR; cd exists`, false},
+		{`trap 'echo > ~/t' ERR; HOME=/x; false`, true},
+		{`trap 'echo > ~/t' ERR; cd exists; HOME=docs`, true},
+	} {
+		if r := Read(tt.command, dir); r.Over != tt.over {
+			t.Errorf("%s: Over = %v, want %v", tt.command, r.Over, tt.over)
+		}
+	}
 }

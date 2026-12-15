@@ -483,13 +483,13 @@ func (p *parser) aliasHarmless(name string, d *aliasDef, rest string) bool {
 	}
 	key := ""
 	if len(d.val)+len(rest) < 512 {
-		key = strings.Join([]string{d.val, rest, p.dir, strconv.FormatBool(p.dirOK), strings.Join(p.alts, "\x00"), strconv.Itoa(r.gen), strconv.Itoa(len(r.fns)), strconv.FormatBool(r.fnsAny), strconv.Itoa(r.moves)}, "\x01")
+		key = strings.Join([]string{name, d.val, rest, p.dir, strconv.FormatBool(p.dirOK), strings.Join(p.alts, "\x00"), strconv.Itoa(r.gen), strconv.Itoa(len(r.fns)), strconv.FormatBool(r.fnsAny), strconv.Itoa(r.moves)}, "\x01")
 		if v, ok := r.aliasMemo[key]; ok {
 			return v
 		}
 	}
 	text := d.val + rest
-	r.nested += len(text) + 16 // charged by its length: a probe of an alias is small, and often again
+	r.nested += 2*(len(text)+16) + len(name) // charged by its length: a probe of an alias is small, and often again
 	if r.nested > maxNested {
 		r.over = true
 		return false
@@ -500,29 +500,59 @@ func (p *parser) aliasHarmless(name string, d *aliasDef, rest string) bool {
 	r.aliasBusy[name] = true
 	r.aliasDepth++
 	r.probing++
-	s := p.probeStart()
-	over, gen, exit, sigs, q := r.over, r.gen, r.exitTrap, len(r.sigTraps), len(r.aliasQ)
 	ifs, ifsEnv, globOpt, noBrace, errexit, fx := r.ifs, r.ifsEnv, r.globOpt, r.noBrace, r.errexit, r.probeFx
-	r.probeFx = false
 	moves := r.moves
-	pr := p.evalBuilt(text, true)
-	effects := pr == nil || pr.err || r.over != over || r.gen != gen || r.exitTrap != exit || len(r.sigTraps) != sigs || len(r.aliasQ) != q || r.probeFx ||
-		r.wrote != s.wrote || r.unknown != s.unknown || r.mutedAsk != s.ask || r.touchFull != s.touchFull ||
-		pr.dir != p.dir || pr.dirOK != p.dirOK || !slices.Equal(pr.alts, p.alts)
-	p.probeEnd(s)
-	r.gen, r.moves = gen, moves // nothing changed
-	r.over = over
+	// The use as written, without the alias, and as the alias reads it: what the
+	// words and redirections of the use do by themselves is not the alias's.
+	as := p.probeRead(name + rest)
+	was := p.probeRead(text)
+	r.moves = moves
 	r.ifs, r.ifsEnv, r.globOpt, r.noBrace, r.errexit, r.probeFx = ifs, ifsEnv, globOpt, noBrace, errexit, fx
 	r.probing--
 	delete(r.aliasBusy, name)
 	r.aliasDepth--
+	harmless := !as.bad() && !was.bad() && as.same(was)
 	if key != "" && len(r.aliasMemo) < 256 {
 		if r.aliasMemo == nil {
 			r.aliasMemo = map[string]bool{}
 		}
-		r.aliasMemo[key] = !effects
+		r.aliasMemo[key] = harmless
 	}
-	return !effects
+	return harmless
+}
+
+// probeEffect is what a throwaway read of a text did.
+type probeEffect struct {
+	changed        bool // an ask, a variable, function, trap or alias, a folder, or a text that does not parse
+	wrote, unknown int
+	ask            bool
+	touches        []touch
+}
+
+// bad reports a change a harmless alias does not make.
+func (e probeEffect) bad() bool { return e.changed }
+
+// same reports that both reads wrote the same files and asked the same.
+func (e probeEffect) same(o probeEffect) bool {
+	return e.wrote == o.wrote && e.unknown == o.unknown && e.ask == o.ask && slices.Equal(e.touches, o.touches)
+}
+
+// probeRead reads text as eval does, in this state, and puts everything back.
+func (p *parser) probeRead(text string) probeEffect {
+	r := p.res
+	s := p.probeStart()
+	over, gen, exit, sigs, q := r.over, r.gen, r.exitTrap, len(r.sigTraps), len(r.aliasQ)
+	fx := r.probeFx
+	r.probeFx = false
+	pr := p.evalBuilt(text, true)
+	e := probeEffect{wrote: r.wrote - s.wrote, unknown: r.unknown - s.unknown, ask: r.mutedAsk != s.ask}
+	e.changed = pr == nil || pr.err || r.over != over || r.gen != gen || r.exitTrap != exit || len(r.sigTraps) != sigs || len(r.aliasQ) != q || r.probeFx ||
+		r.touchFull != s.touchFull || pr.dir != p.dir || pr.dirOK != p.dirOK || !slices.Equal(pr.alts, p.alts)
+	e.touches = slices.Clone(r.touches[min(s.touches, len(r.touches)):])
+	p.probeEnd(s)
+	r.over, r.gen = over, gen
+	r.probeFx = fx
+	return e
 }
 
 // probeStart notes the state before a read that is thrown away.
