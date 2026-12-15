@@ -12,6 +12,7 @@ type copyOpts struct {
 	short   string   // the short options, in a cluster or not
 	long    []string // the long options, in full
 	bad     bool     // an option stele does not know
+	opaque  bool     // a word that may hold options: an unquoted $X that is not known, or one bash splits
 }
 
 // installOpts are the options of install: those that take a value, and the
@@ -23,7 +24,7 @@ var installOpts = wrapOpt{
 }
 
 // cpOpts are those of cp, mv and ln that take a value: -S SUFFIX and -t DIR.
-var cpOpts = wrapOpt{val: "St", lval: []string{"suffix", "target-directory"}}
+var cpOpts = wrapOpt{val: "St", lval: []string{"suffix", "target-directory"}, lflag: []string{"no-target-directory"}}
 
 // copyArgs reads the arguments of a command that copies, against the options o
 // lists. With strict set an option not in o is bad; otherwise it is a flag.
@@ -36,6 +37,9 @@ func copyArgs(args []word, o wrapOpt, strict bool) (r copyOpts) {
 			r.ops = append(r.ops, args[i+1:]...)
 			return r
 		case a.dynamic || !strings.HasPrefix(t, "-") || t == "-":
+			if a.split || a.dynamic && wholeExpansion(a.raw) {
+				r.opaque = true // OPTS='-t d'; cp $OPTS s d
+			}
 			r.ops = append(r.ops, a)
 		case strings.HasPrefix(t, "--"):
 			n, v, has := strings.Cut(t[2:], "=")
@@ -125,7 +129,7 @@ func (p *parser) install(args []word) {
 		p.useDeps(a)
 	}
 	r := copyArgs(args, installOpts, true)
-	if r.bad {
+	if r.bad || r.opaque {
 		p.res.unknown++
 		p.askHere() // where the operands start is not known
 		return
@@ -204,4 +208,20 @@ func (p *parser) dd(args []word) {
 			p.add(w, Copy)
 		}
 	}
+}
+
+// wholeExpansion reports whether raw is one unquoted expansion and nothing
+// else: $X, ${X}, $(…) or `…`. Its value may be options, or several words.
+func wholeExpansion(raw string) bool {
+	switch {
+	case strings.HasPrefix(raw, "$("):
+		return strings.HasSuffix(raw, ")") && !strings.HasPrefix(raw, "$((")
+	case strings.HasPrefix(raw, "`"):
+		return len(raw) > 1 && strings.HasSuffix(raw, "`")
+	case strings.HasPrefix(raw, "${"):
+		return strings.HasSuffix(raw, "}") && nameLen(raw[2:]) == len(raw)-3
+	case strings.HasPrefix(raw, "$"):
+		return nameLen(raw[1:]) == len(raw)-1 && len(raw) > 1
+	}
+	return false
 }

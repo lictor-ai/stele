@@ -241,7 +241,14 @@ func TestBashHeredocBodyAssigns(t *testing.T) {
 		{"$((X++))", "X=1; : <<E\n$((X++))\nE\necho > f$X", true, nil},
 		{"$((X+=2))", "X=1; : <<E\n$((X+=2))\nE\necho > f$X", true, nil},
 		{"read", "X=1; read r <<E\n$((X=2))\nE\necho > f$X", true, nil},
-		{"cat", "X=1; cat <<E\n$((X=2))\nE\necho > f$X", true, nil},
+		{"cat is a program: it expands the body in its own process", "X=1; cat <<E\n$((X=2))\nE\necho > f$X", false, []string{"f1"}},
+		{"a program's heredoc to /dev/null", "X=1; cat <<E >/dev/null\n$((X=2))\nE\necho > f$X", false, []string{"f1"}},
+		{"a program's default", "cat > f <<EOF\n: ${PORT:=8080}\nEOF", false, []string{"f"}},
+		{"a function runs in the shell", "X=1; f() { :; }; f <<E\n$((X=2))\nE\necho > f$X", true, nil},
+		{"echo is a builtin", "X=1; echo <<E\n$((X=2))\nE\necho > f$X", true, nil},
+		{"${X:=v} inside arithmetic", "X=; : <<E\n$((${X:=2}+1))\nE\necho > f$X", true, nil},
+		{"$[X=2]", "X=1; : <<E\n$[X=2]\nE\necho > f$X", true, nil},
+		{"$[X+1] assigns nothing", "X=1; : <<E\n$[X+1]\nE\necho > f$X", false, []string{"f1"}},
 		{"an array element", "a=1; : <<E\n${a[i=1]}\nE\necho > f$i", true, nil},
 		{"indirect", "N=X; X=; : <<E\n${!N:=b}\nE\necho > g$X", true, nil},
 		{"on the same line, read after", "X=1; : <<E; echo > f$X\n$((X=2))\nE", true, nil},
@@ -357,5 +364,32 @@ func TestBashCopyTargetDirectory(t *testing.T) {
 		{"cp -S", "cp -S .bak a b", false, []string{"b"}},
 		{"cp -S attached", "cp -S.bak a b", false, []string{"b"}},
 		{"cp -r", "cp -r a b", false, []string{"b"}},
+	})
+}
+
+// Review of #289: what a heredoc, a compound and the copy commands left out.
+func TestBashHeredocReview(t *testing.T) {
+	runHdCases(t, []string{"${X:=v} in arithmetic, not in a heredoc", "a variable that holds no options"}, []trapCase{
+		{"${X:=v} in arithmetic, not in a heredoc", "X=; : $(( ${X:=2} )); echo > f$X", false, nil},
+		{"an option in a variable, install", "OPTS='-t exists'; install $OPTS s d", true, nil},
+		{"an option in a variable, cp", "OPTS='-t exists'; cp $OPTS s d", true, nil},
+		{"an option in a variable, mv", "OPTS='-t exists'; mv $OPTS s d", true, nil},
+		{"an option in a variable, ln", "OPTS='-s -f'; ln $OPTS s d", true, nil},
+		{"a variable that holds no options", "cp \"$SRC\" \"$DST\"", false, nil},
+		{"unquoted, a known value", "S=a; D=b; cp $S $D", false, []string{"b"}},
+		{"-T, cp", "cp -rT src exists", false, []string{"exists"}},
+		{"-T, cp alone", "cp -T a exists", false, []string{"exists"}},
+		{"-T, mv", "mv -T a exists", false, []string{"a", "exists"}},
+		{"-T, ln", "ln -sT s exists", false, []string{"exists"}},
+		{"--no-target-directory", "cp --no-target-directory a exists", false, []string{"exists"}},
+		{"a shell heredoc with nothing to expand, after an assignment", "bash <<EOF; rc=$?; echo $rc\necho > x\nEOF", false, []string{"x"}},
+		{"a shell heredoc to expand, after an assignment", "X=a; bash <<E; X=b; true\necho > $X\nE", true, nil},
+		{"PWD in an unquoted body", "cd docs; bash <<E\necho > $PWD/x\nE", false, []string{"docs/x"}},
+		{"an if that changed it", "X=docs; if true; then X=b; cat; fi <<E\n$(echo > $X/f)\nE", true, nil},
+		{"an if that changed nothing", "X=docs; if true; then cat; fi <<E\n$(echo > $X/f)\nE", false, []string{"docs/f"}},
+		{"a for that changed it", "X=docs; for i in 1; do X=b; done <<E\n$(echo > $X/f)\nE", true, nil},
+		{"a while that changed it", "X=docs; while c; do X=b; done <<E\n$(echo > $X/f)\nE", true, nil},
+		{"a case that changed it", "X=docs; case a in a) X=b;; esac <<E\n$(echo > $X/f)\nE", true, nil},
+		{"a subshell's own changes are its own", "X=docs; ( X=c; cat ) <<E\n$(echo > $X/f)\nE", false, []string{"docs/f"}},
 	})
 }

@@ -51,7 +51,9 @@ type parser struct {
 
 	heredocs []*heredoc // pending, read at the next newline
 	cmd      *command   // the simple command being read in the list: what a heredoc may feed (D122)
-	hdSet    bool       // a body's expansion assigned a variable (D122)
+	hdExt    bool       // the body being read is an external command's: its assignments are not the shell's (D122)
+	cgen     int        // results.gen when the compound just closed began, while its redirections are read (D122)
+	cgenOn   bool
 
 	// A function body runs only when the function is called: its cd does not
 	// move the directory of what follows it.
@@ -159,7 +161,7 @@ type frame struct {
 	// first assignment would get in results.setAt.
 	start int
 	seq   int
-	gen   int // results.gen when it opened (D122)
+	gen    int // results.gen when it opened (D122)
 	undoAt int // the length of the undo log when it opened
 	aq     int // the length of the aliases waiting for a line's end when it opened (D121)
 	dir   string
@@ -207,7 +209,7 @@ type heredoc struct {
 	script   string
 	scriptOK bool
 	runs     []shellRun
-	reads    int // results.reads when it was registered
+	ext      bool // its command is a program: it expands the body in its own process (D122)
 	// pre: a { … } group's own, whose body is read in the state from before
 	// the group, kept here (#198).
 	pre   bool
@@ -474,6 +476,7 @@ func (p *parser) list(term string) {
 		lineEnd = t.kind == tOp && t.op == "\n"
 		if t.kind != tRedir {
 			p.unpost()
+			p.cgenOn = false
 			p.groupEnd(t)
 			afterDef = p.defEnd
 			p.defEnd = false
@@ -1019,9 +1022,12 @@ func (p *parser) redirect(fd string) token {
 			}
 		}
 		h := &heredoc{delim: delim, strip: t.op == "<<-", expand: !quoted, cand: p.mayFeed(),
-			pre: p.post.on, gen: p.res.gen, dir: p.dir, dirOK: p.dirOK, alts: p.alts, since: p.since, reads: p.res.reads}
-		if p.post.on {
+			pre: p.post.on, gen: p.res.gen, dir: p.dir, dirOK: p.dirOK, alts: p.alts, since: p.since, ext: p.extCmd()}
+		switch {
+		case p.post.on:
 			h.gen = p.post.gen // a group's heredoc is expanded where the group begins (D122)
+		case p.cgenOn:
+			h.gen = p.cgen // and a compound's
 		}
 		p.heredocs = append(p.heredocs, h)
 		t.hd = h
@@ -1091,7 +1097,8 @@ func (p *parser) readHeredocs() {
 			snap = p.dropStart()
 		}
 		var body strings.Builder // the text a shell it feeds reads (D122)
-		p.hdSet = false
+		undoAt := len(p.res.undo)
+		p.hdExt = h.ext
 		for p.i < len(p.src) && !p.err {
 			end := bodyLineEnd(p.src, p.i, h.expand)
 			line := p.src[p.i:end]
@@ -1121,18 +1128,21 @@ func (p *parser) readHeredocs() {
 		if drop {
 			p.dropEnd(snap)
 		}
-		if p.hdSet && p.res.reads != h.reads {
-			// The body assigned a variable when its command ran, before the
-			// commands after it on the line, which have read it (D122).
-			p.askHere()
+		if h.ext {
+			p.res.rollback(undoAt) // a program's own process made them
+			p.hdExt = false
 		}
-		p.hdSet = false
 		if h.cand {
 			h.got = true
 			if !p.err {
 				h.script, h.scriptOK = body.String(), true
 				if drop {
-					h.scriptOK = false // the variables are not what they were
+					// the variables are not what they were: but a body with
+					// nothing to expand is the same in any state
+					h.scriptOK = false
+					if !strings.ContainsAny(h.script, "$`") {
+						h.script, h.scriptOK = p.bodyScript(h.script)
+					}
 				} else if h.expand {
 					h.script, h.scriptOK = p.bodyScript(h.script)
 				}
@@ -1209,6 +1219,22 @@ func (p *parser) substitutions(end int) {
 				p.skipArith(true)
 				if p.res.gen != g {
 					p.bodySet() // $((X=2)): run when the command runs (D122)
+				}
+			case a.has("$["):
+				p.i = a.end[1]
+				g := p.res.gen
+				start, depth := p.i, 1
+				for ; p.i < end && depth > 0; p.i++ {
+					switch p.src[p.i] {
+					case '[':
+						depth++
+					case ']':
+						depth--
+					}
+				}
+				p.arith(joinLines(p.src[start:p.i]))
+				if p.res.gen != g || depth > 0 {
+					p.bodySet()
 				}
 			case a.has("$("):
 				p.i = a.end[1]
@@ -1504,7 +1530,6 @@ func (p *parser) readName() string {
 // expand writes the value of variable name, from an assignment earlier in
 // the command or the environment. quoted is set inside "…".
 func (p *parser) expand(b *strings.Builder, w *word, name string, quoted bool) {
-	p.res.reads++
 	if p.since > 0 && p.res.setAt[name] >= p.since {
 		w.dynamic = true // set in the group whose redirection this is
 		return
@@ -2909,6 +2934,17 @@ func (p *parser) declare(cmd string, args []word, wrapped bool) {
 // NAME op= …, NAME++, ++NAME and the like, NAME[i] too. One assigned through
 // an expansion, as in $n = 1, may be any variable.
 func (p *parser) arith(s string) {
+	// ${X:=v} and ${X=v} inside assign X, whatever is around them (D122).
+	for i := 0; ; {
+		k := strings.Index(s[i:], "${")
+		if k < 0 {
+			break
+		}
+		i += k + 2
+		if n := nameLen(s[i:]); n > 0 && (strings.HasPrefix(s[i+n:], ":=") || strings.HasPrefix(s[i+n:], "=")) {
+			p.forget(s[i : i+n])
+		}
+	}
 	// Each byte is looked at a bounded number of times: a run of name
 	// bytes is skipped whole, and the ] a subscript ends at is found once
 	// for every name before it (#191).
@@ -3277,6 +3313,19 @@ func (p *parser) copyTo(cmd string, args []word) {
 		p.useDeps(a)
 	}
 	r := copyArgs(args, cpOpts, false)
+	if r.opaque {
+		p.res.unknown++
+		p.askHere() // where the operands start is not known
+		return
+	}
+	if r.dir == nil && len(r.ops) == 2 && (strings.Contains(r.short, "T") || slicesHas(r.long, "no-target-directory")) {
+		// -T: the last operand is the file, whatever it is
+		if cmd == "mv" {
+			p.add(r.ops[0], Remove)
+		}
+		p.add(r.ops[1], Copy)
+		return
+	}
 	p.copyDest(cmd, r.ops, r.dir, r.optForm)
 }
 

@@ -215,14 +215,14 @@ func (p *parser) bodyScript(body string) (script string, ok bool) {
 			switch d := body[i+1]; {
 			case nameStart(d):
 				n := nameLen(body[i+1:])
-				p.expand(&b, &w, body[i+1:i+1+n], true)
+				p.expandSlash(&b, &w, body[i+1:i+1+n])
 				i += 1 + n
 			case d == '{':
 				n := nameLen(body[i+2:])
 				if n == 0 || i+2+n >= len(body) || body[i+2+n] != '}' {
 					return "", false
 				}
-				p.expand(&b, &w, body[i+2:i+2+n], true)
+				p.expandSlash(&b, &w, body[i+2:i+2+n])
 				i += 3 + n
 			case '1' <= d && d <= '9':
 				p.positional(&b, &w, int(d-'0'), true) // $1 of the function or of the command
@@ -249,11 +249,38 @@ func (p *parser) bodyScript(body string) (script string, ok bool) {
 
 // bodySet notes that a body's expansion assigned a variable, which bash does
 // when the command runs, before what follows it on the line. The variable is
-// not known from here on; and a command that read one on the line, or one that
-// names a variable stele cannot follow, asks (D122).
+// not known from here on, and the command asks (D122). A program's own heredoc
+// is expanded in its process, so nothing of the shell's changes (hdExt).
 func (p *parser) bodySet() {
-	p.hdSet = true
-	p.askHere()
+	if !p.hdExt {
+		p.askHere()
+	}
+}
+
+// builtinWords are builtins and keywords besides shellBuiltins: a heredoc given
+// to one is expanded by the shell itself.
+var builtinWords = map[string]bool{
+	":": true, "true": true, "false": true, "echo": true, "test": true, "[": true, "command": true,
+	"builtin": true, "exec": true, "pwd": true, "type": true, "umask": true, "ulimit": true,
+	"kill": true, "jobs": true, "fg": true, "bg": true, "disown": true, "help": true, "history": true,
+	"compgen": true, "complete": true, "enable": true, "caller": true, "times": true, "coproc": true,
+}
+
+// extCmd reports whether the command being read is a program that stele knows
+// is one: bash forks it before it opens the heredoc, so what the body assigns
+// is lost with its process. A builtin, a function, a command stele cannot name
+// and a redirection with no command (a group's) are the shell's own.
+func (p *parser) extCmd() bool {
+	c := p.cmd
+	if c == nil || p.post.on || p.res.fnsAny || len(c.words) == c.assigns {
+		return false
+	}
+	w := c.words[c.assigns]
+	if w.dynamic || !w.plain() {
+		return false
+	}
+	n := name(w)
+	return !shellBuiltins[n] && !builtinWords[n] && !p.res.fns[n] && !p.res.fns[w.text] && !keywords[w.text]
 }
 
 // paramWindow is how far into a ${…} a body's expansion is looked at for the
@@ -295,4 +322,17 @@ func (p *parser) bodyParam(end int) {
 	if p.res.gen != g {
 		p.bodySet()
 	}
+}
+
+// expandSlash writes the value of the variable name, as p.expand does; on
+// Windows $HOME and $PWD are written with slashes, as Git Bash's are, not as
+// the path stele holds them.
+func (p *parser) expandSlash(b *strings.Builder, w *word, name string) {
+	if !windows || name != "HOME" && name != "PWD" {
+		p.expand(b, w, name, true)
+		return
+	}
+	var t strings.Builder
+	p.expand(&t, w, name, true)
+	b.WriteString(strings.ReplaceAll(t.String(), `\`, "/"))
 }
