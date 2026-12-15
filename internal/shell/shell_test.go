@@ -63,6 +63,7 @@ func env(t *testing.T, vars map[string]string) {
 	t.Helper()
 	old := getenv
 	getenv = func(k string) string { return vars[k] }
+	fakeEnviron(t, vars)
 	t.Cleanup(func() { getenv = old })
 }
 
@@ -2004,6 +2005,7 @@ func TestTargetsExpandBudget(t *testing.T) {
 		return map[string]string{"HOME": cwd, "BIG": strings.Repeat("b", 32<<10)}[k]
 	}
 	t.Cleanup(func() { getenv = old })
+	fakeEnviron(t, map[string]string{"HOME": cwd, "BIG": strings.Repeat("b", 32<<10)})
 	spend := "X='" + big + "'; echo" + strings.Repeat(" $X", 21) + ";"
 	for _, cmd := range []string{
 		"X='" + big + "'; echo" + strings.Repeat(" $X", 20000) + " > f",

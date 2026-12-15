@@ -187,7 +187,7 @@ func (p *parser) repoTarget(w word) (string, bool) {
 		return "", false
 	}
 	for _, n := range gitEnv {
-		if p.setHere(n) || p.res.env(n) != "" {
+		if p.setHere(n) || p.res.bashEnvVar(n) != "" {
 			return "", false
 		}
 	}

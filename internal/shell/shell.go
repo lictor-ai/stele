@@ -69,7 +69,50 @@ const (
 var (
 	windows = runtime.GOOS == "windows"
 	getenv  = os.Getenv
+	environ = os.Environ
 )
+
+// msysUpper is the names MSYS2 (Git Bash) writes in upper case when it imports
+// the Windows environment: the variables the Cygwin runtime treats as its own
+// (Windows spells them ProgramFiles, SystemRoot, windir, ComSpec, Path).
+// Every other name keeps the case Windows gives it, and bash compares names
+// exactly, so $tmp is not $TMP and $ProgramData is not $PROGRAMDATA (D123).
+var msysUpper = map[string]bool{
+	"ALLUSERSPROFILE": true, "COMMONPROGRAMFILES": true, "COMPUTERNAME": true,
+	"COMSPEC": true, "HOMEDRIVE": true, "HOMEPATH": true, "LOGONSERVER": true,
+	"OS": true, "PATH": true, "PATHEXT": true, "PROGRAMFILES": true,
+	"SYSTEMDRIVE": true, "SYSTEMROOT": true, "TEMP": true, "TMP": true,
+	"USERDOMAIN": true, "USERNAME": true, "USERPROFILE": true, "WINDIR": true,
+}
+
+// bashEnvVar reads an environment variable the way bash does. On Windows the
+// OS ignores case, but bash does not: it sees only the names MSYS2 gave it, so
+// $tmp is unset though %TMP% is not (D123). The view is built once a command
+// from the environment, which is bounded by the OS. Elsewhere it is getenv.
+func (r *results) bashEnvVar(name string) string {
+	if !windows {
+		return r.env(name)
+	}
+	if r.bashView == nil {
+		env := environ()
+		r.bashView = make(map[string]string, len(env))
+		for _, kv := range env {
+			if kv == "" {
+				continue
+			}
+			i := strings.IndexByte(kv[1:], '=') + 1 // a name may start with =: =C:
+			if i < 1 {
+				continue
+			}
+			k, v := kv[:i], kv[i+1:]
+			if u := strings.ToUpper(k); msysUpper[u] {
+				k = u
+			}
+			r.bashView[k] = v
+		}
+	}
+	return r.bashView[name]
+}
 
 // Targets returns the files command writes, resolved from cwd, in the order
 // they appear, each once. unknown counts targets it saw but could not
@@ -187,6 +230,9 @@ type results struct {
 	seq   int
 	setAt map[string]int
 	envs  map[string]string
+	// bashView is the environment as Git Bash sees it on Windows, built
+	// once by bashEnvVar (D123).
+	bashView map[string]string
 	// ifs is set once a bash script read names IFS: an assignment to it
 	// changes how bash splits every unquoted expansion after it (#224).
 	ifs bool
