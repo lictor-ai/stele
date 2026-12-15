@@ -655,6 +655,21 @@ func device(word string) bool {
 	if strings.HasPrefix(word, "/") && pseudo(path.Clean(word)) == pseudoDevice {
 		return true
 	}
+	return reserved(word)
+}
+
+// psDevice is device for PowerShell: on Windows /dev/stdout is a file of the
+// current drive, C:\dev\stdout, and only the reserved names are devices (D118).
+func psDevice(word string) bool {
+	if windows {
+		return reserved(word)
+	}
+	return device(word)
+}
+
+// reserved reports whether word names a device of Windows, as NUL, CON or
+// COM1, in any folder and with any extension.
+func reserved(word string) bool {
 	if !windows {
 		return false
 	}

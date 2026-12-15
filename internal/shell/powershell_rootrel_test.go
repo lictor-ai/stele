@@ -30,10 +30,7 @@ func TestPowerShellRootRelative(t *testing.T) {
 		{"/dev/../x", `Set-Content /dev/../x y`, c, []string{"C:/x"}, false},
 		{"\\x\\..\\..\\y stays in the root", `Set-Content \x\..\..\y y`, c, []string{"C:/y"}, false},
 		{"from drive D", `Set-Content \x y`, `D:\w`, []string{"D:/x"}, false},
-		{"UNC share root", `Set-Content \x y`, `\\srv\sh\a\b`, []string{`//srv/sh/x`}, false},
-		{"UNC, /x too", `"y" > /d/x`, `\\srv\sh\a`, []string{`//srv/sh/d/x`}, false},
 		{"after cd to D:", `cd D:\a; Set-Content \x y`, c, []string{"D:/x"}, false},
-		{"after pushd to a UNC folder", `pushd \\srv\sh\a; Set-Content \x y`, c, []string{`//srv/sh/x`}, false},
 		{"after popd", `pushd D:\a; popd; Set-Content \x y`, c, []string{"C:/x"}, false},
 		{"Add-Content -Path", `Add-Content -Path \x -Value y`, c, []string{"C:/x"}, false},
 		{"Out-File -LiteralPath", `'y' | Out-File -LiteralPath \x`, c, []string{"C:/x"}, false},
@@ -56,12 +53,40 @@ func TestPowerShellRootRelative(t *testing.T) {
 		{"unnameable cd, C:x", `cd $v; Set-Content C:x y`, c, nil, true},
 		{"unnameable cd, redirect", `cd $v; "y" > /tmp/x`, c, nil, true},
 		{"a missing folder", `cd -; Set-Content \x y`, c, nil, true},
-		{"cd env:", `cd env:; Set-Content \x y`, c, nil, true},
-		{"cd HKLM:", `cd HKLM:\; Set-Content \x y`, c, nil, true},
+		{"cd env: names an item, no file", `cd env:; Set-Content \x y`, c, nil, false},
+		{"cd HKLM: names a registry item", `cd HKLM:\; Set-Content \x y`, c, nil, false},
 		{"cd env:, C:x", `cd env:; Set-Content C:x y`, c, nil, true},
 		{"a function body that moves", `function f { cd D:\a }; f; Set-Content \x y`, c, nil, true},
 		{"a parameter", `param($d); cd $d; Set-Content \x y`, c, nil, true},
 		{"no location", `Set-Content \x y`, "", nil, true},
+		// A change of folder asks about nothing when nothing is written.
+		{"cd D: and no write", `cd D:; git status`, c, nil, false},
+		{"Set-Location D:", `Set-Location D:`, c, nil, false},
+		{"cd - then cd \\", `cd -; cd \; ls`, c, nil, false},
+		{"cd $v then cd \tmp", `cd $v; cd \tmp; git status`, c, nil, false},
+		{"pushd D: and no write", `pushd D:; git status`, c, nil, false},
+		{".NET SetCurrentDirectory of a root path, no write", `[IO.Directory]::SetCurrentDirectory('\a'); git status`, c, nil, false},
+		{"a read", `Get-Content \x; Test-Path D:x`, c, nil, false},
+		// On Windows /dev/... is a folder of the drive; only the reserved names are devices.
+		{"/dev/null is a file", `"x" > /dev/null`, c, []string{"C:/dev/null"}, false},
+		{"/dev/stdout is a file", `Set-Content /dev/stdout y`, c, []string{"C:/dev/stdout"}, false},
+		{"/dev/fd/3/x is a file", `Set-Content /dev/fd/3/x y`, c, []string{"C:/dev/fd/3/x"}, false},
+		{"NUL.txt is a device", `"x" > NUL.txt`, c, nil, false},
+		{"COM1 is a device", `"x" > COM1`, c, nil, false},
+		{"Start-Process, output", `Start-Process cmd -RedirectStandardOutput \x`, c, []string{"C:/x"}, false},
+		{"Start-Process, error", `Start-Process cmd -RedirectStandardError out\e.txt`, c, []string{"C:/proj/out/e.txt"}, false},
+		{"Start-Process, both", `Start-Process cmd -RedirectStandardOutput o.txt -RedirectStandardError /e.txt`, c, []string{"C:/proj/o.txt", "C:/e.txt"}, false},
+		{"Start-Process, input is a read", `Start-Process cmd -RedirectStandardInput \x`, c, nil, false},
+		{"Start-Process, another drive", `Start-Process cmd -RedirectStandardOutput D:x`, c, nil, true},
+		{"Start-Process, unnameable cd", `cd $v; Start-Process cmd -RedirectStandardOutput \x`, c, nil, true},
+		// cmd writes \x at the root of the drive.
+		{"cmd, root of the drive", `cmd /c "echo x > \stele.md"`, c, []string{"C:/stele.md"}, false},
+		{"cmd, a path below the folder", `cmd /c "echo x > sub\a.go"`, c, []string{"C:/proj/sub/a.go"}, false},
+		{"cmd, a full path", `cmd /c "echo x > C:\a\b.go"`, c, []string{"C:/a/b.go"}, false},
+		{"cmd, root, from drive D", `cmd /c "echo x > \x"`, `D:\w`, []string{"D:/x"}, false},
+		{"cmd, root, UNC folder", `cmd /c "echo x > \x"`, `\\srv\sh\a`, nil, true},
+		{"cmd, root, unnameable cd", `cd $v; cmd /c "echo x > \x"`, c, nil, true},
+		{"cmd, drive-relative", `cmd /c "echo x > D:x"`, c, nil, true},
 		// Exact, as before.
 		{"absolute", `Set-Content C:\x y`, c, []string{"C:/x"}, false},
 		{"absolute, slashes", `Set-Content C:/x y`, c, []string{"C:/x"}, false},
@@ -98,6 +123,50 @@ func TestPowerShellRootRelative(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// A UNC, \\?\ or FileSystem:: location is a provider path: \x is relative to
+// the process's folder, not to the share or the drive of the location. Codex
+// knows the process's folder; a session does not (D104, D118).
+func TestPowerShellRootRelativeProvider(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("reads Windows paths with the host's filepath")
+	}
+	old := windows
+	windows = true
+	t.Cleanup(func() { windows = old })
+	for _, tt := range []struct {
+		name, cmd, cwd, want string
+	}{
+		{"cd to a UNC folder", `cd \\srv\sh\a; Set-Content \x y`, `C:\proj`, "C:/x"},
+		{"pushd to a UNC folder", `pushd \\srv\sh\a; Set-Content /x y`, `C:\proj`, "C:/x"},
+		{"FileSystem::", `cd FileSystem::D:\a; Set-Content \x y`, `C:\proj`, "C:/x"},
+		{"a qualified FileSystem::", `cd Microsoft.PowerShell.Core\FileSystem::D:\a; Set-Content \x y`, `C:\proj`, "C:/x"},
+		{"extended-length prefix", `cd \\?\D:\a; Set-Content \x y`, `C:\proj`, "C:/x"},
+		{"a UNC location the hook starts in", `Set-Content \x y`, `\\srv\sh\a`, "//srv/sh/x"},
+		{"a path from the UNC location is the share's", `Set-Content \\srv\sh\x y`, `\\srv\sh\a`, "//srv/sh/x"},
+	} {
+		t.Run(tt.name+"/codex", func(t *testing.T) {
+			r := ReadPowerShellIn(tt.cmd, tt.cwd, true)
+			if r.Over || len(r.Targets) != 1 || filepath.ToSlash(r.Targets[0].Path) != tt.want {
+				t.Errorf("%+v, want %s", r, tt.want)
+			}
+		})
+		if tt.name == "a path from the UNC location is the share's" {
+			continue // absolute: exact in a session too
+		}
+		t.Run(tt.name+"/session", func(t *testing.T) {
+			r := ReadPowerShellIn(tt.cmd, tt.cwd, false)
+			if !r.Over || !r.NetFolder {
+				t.Errorf("%+v, want NetFolder", r)
+			}
+		})
+	}
+	// A relative path is the location's, as before.
+	r := ReadPowerShellIn(`cd \\srv\sh\a; Set-Content x y`, `C:\proj`, false)
+	if r.Over || len(r.Targets) != 1 || filepath.ToSlash(r.Targets[0].Path) != "//srv/sh/a/x" {
+		t.Errorf("relative after a UNC cd: %+v", r)
 	}
 }
 
