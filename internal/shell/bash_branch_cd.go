@@ -30,8 +30,9 @@ func (p *parser) closeCompound(at, base int) {
 	}
 	f := p.frames[at-1]
 	p.closeTo(at, base)
+	p.cgen, p.cgenOn = f.gen, true // its heredoc is expanded where it began (D122)
 	if f.cd && f.kind != kSub {
-		p.post = postState{true, p.dir, p.dirOK, p.alts, p.since}
+		p.post = postState{true, p.dir, p.dirOK, p.alts, p.since, f.gen}
 		p.dir, p.dirOK, p.alts = f.begin.dir, f.begin.ok, f.begin.alts
 	}
 }

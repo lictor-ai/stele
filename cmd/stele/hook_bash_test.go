@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -94,6 +95,29 @@ func TestHookBash(t *testing.T) {
 	// 14. cd moves where the command writes.
 	if o, _ := hook(t, bash("cd internal && echo 'package x' > x.go", root, "p2", "")); !denied(o) || !strings.Contains(o.HookSpecificOutput.PermissionDecisionReason, "internal/x.go") {
 		t.Errorf("a write after cd: %+v", o)
+	}
+}
+
+// A heredoc given to a shell is its script: what it writes is stopped like a
+// command's, and a heredoc given to a program that only reads it is not (#275).
+func TestHookBashHeredocShell(t *testing.T) {
+	root := project(t, hookRules)
+	clock(t, time.Date(2026, 10, 24, 9, 0, 0, 0, time.UTC))
+	for i, c := range []struct {
+		name, command string
+		deny          bool
+	}{
+		{"bash", "bash <<'E'\necho 'package a' > a.go\nE", true},
+		{"sudo sh -s", "sudo sh -s <<E\necho 'package a' > a.go\nE", true},
+		{"a here-string", "bash <<< \"echo 'package a' > a.go\"", true},
+		{"a script file", "bash run.sh <<E\necho 'package a' > a.go\nE", false},
+		{"ssh", "ssh host bash <<E\necho 'package a' > a.go\nE", false},
+		{"python", "python - <<E\nopen('a.go', 'w')\nE", false},
+	} {
+		prompt := "p" + strconv.Itoa(i)
+		if o, out := hook(t, bash(c.command, root, prompt, "")); denied(o) != c.deny {
+			t.Errorf("%s: denied = %v, want %v: %s", c.name, denied(o), c.deny, out)
+		}
 	}
 }
 
