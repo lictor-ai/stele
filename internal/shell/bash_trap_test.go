@@ -323,3 +323,17 @@ func TestBashTrapNumberMaybe(t *testing.T) {
 		{"set before a loop, read in it", `sleep 0 & PID=$!; for i in 1 2; do trap "kill $PID" EXIT; done`, true, nil},
 	})
 }
+
+// A return before the assignment from $! may skip it.
+func TestBashTrapNumberReturn(t *testing.T) {
+	pre := "printf 'x; echo > pwn' > .pid; PID=$(cat .pid); "
+	runTrapCases(t, []trapCase{
+		{"and return", pre + `f() { [ -n "$PID" ] && return; sleep 0 & PID=$!; }; f; trap "echo $PID" EXIT`, true, nil},
+		{"if return", pre + `f() { if [ -n "$PID" ]; then return; fi; sleep 0 & PID=$!; }; f; trap "echo $PID" EXIT`, true, nil},
+		{"case return", pre + `f() { case $PID in ?*) return;; esac; sleep 0 & PID=$!; }; f; trap "echo $PID" EXIT`, true, nil},
+		{"return first", pre + `f() { return; sleep 0 & PID=$!; }; f; trap "echo $PID" EXIT`, true, nil},
+		{"eval return", pre + `f() { eval 'return'; sleep 0 & PID=$!; }; f; trap "echo $PID" EXIT`, true, nil},
+		{"no return", `start() { ./server & PID=$!; }; start; trap "kill $PID" EXIT`, false, nil},
+		{"a return after it", `start() { ./server & PID=$!; return; }; start; trap "kill $PID" EXIT`, false, nil},
+	})
+}

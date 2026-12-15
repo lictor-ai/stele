@@ -2472,7 +2472,7 @@ func (p *parser) assign(w word) {
 	}
 	if w.dynamic || w.partial || p.piped || p.dyn[sticky+w.assign] || p.dyn[nameref+w.assign] {
 		p.forget(w.assign)
-		if !w.partial && !p.piped && !p.dyn[sticky+w.assign] && !p.dyn[nameref+w.assign] && !p.maybeSkipped() && p.res.muted == 0 && numberValue(w) {
+		if !w.partial && !p.piped && !p.dyn[sticky+w.assign] && !p.dyn[nameref+w.assign] && !p.maybeSkipped() && !p.sawReturn && p.res.muted == 0 && numberValue(w) {
 			p.setDyn(numeric+w.assign, true) // PID=$!: unknown, but a number
 		}
 		return
