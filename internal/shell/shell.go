@@ -266,6 +266,7 @@ type results struct {
 	strongAt        map[string]int // readAt for the reads of a command name or option
 	loops           []loopRec
 	gen             int
+	reads           int // variables read, to tell a heredoc's body ran before them (D122)
 	quiet           int
 	loopWork        int
 	dropWork        int

@@ -49,7 +49,9 @@ type parser struct {
 	// the list runs in a subshell (D114).
 	mk listMark
 
-	heredocs []heredoc // pending, read at the next newline
+	heredocs []*heredoc // pending, read at the next newline
+	cmd      *command   // the simple command being read in the list: what a heredoc may feed (D122)
+	hdSet    bool       // a body's expansion assigned a variable (D122)
 
 	// A function body runs only when the function is called: its cd does not
 	// move the directory of what follows it.
@@ -104,6 +106,7 @@ type postState struct {
 	dirOK bool
 	alts  []string
 	since int
+	gen   int // results.gen when the group began: its heredoc is expanded then (D122)
 }
 
 // unpost ends the reading of a group's redirections: the state is the one
@@ -156,6 +159,7 @@ type frame struct {
 	// first assignment would get in results.setAt.
 	start int
 	seq   int
+	gen   int // results.gen when it opened (D122)
 	undoAt int // the length of the undo log when it opened
 	aq     int // the length of the aliases waiting for a line's end when it opened (D121)
 	dir   string
@@ -194,6 +198,16 @@ type heredoc struct {
 	delim  string
 	strip  bool // <<-: leading tabs are not part of a line
 	expand bool // the delimiter is unquoted: the body's substitutions run
+	// cand is set when the command it is on may be a shell it feeds, whose
+	// body is then a script (D122): got is set once the body is read, script
+	// its text as the shell gets it, scriptOK when that is known; runs are the
+	// shells that read it, found before the body was.
+	cand     bool
+	got      bool
+	script   string
+	scriptOK bool
+	runs     []shellRun
+	reads    int // results.reads when it was registered
 	// pre: a { … } group's own, whose body is read in the state from before
 	// the group, kept here (#198).
 	pre   bool
@@ -374,6 +388,7 @@ type token struct {
 	fd      string
 	w       word
 	hasWord bool
+	hd      *heredoc // the heredoc of a << or <<-
 }
 
 // command is one simple command being read.
@@ -425,6 +440,9 @@ func (p *parser) list(term string) {
 	}
 	p.markList()
 	var c command
+	savedCmd := p.cmd
+	p.cmd = &c
+	defer func() { p.cmd = savedCmd }()
 	var cases []int // the case … esac open in this list, innermost last
 	// cont: the last token was |, |&, && or ||, which a newline doesn't end.
 	prevPipe, fnName, cont := false, false, false
@@ -553,7 +571,7 @@ func (p *parser) list(term string) {
 						if !g.piped { // else undone as it closed
 							p.ended = &g
 						}
-						p.post = postState{true, p.dir, p.dirOK, p.alts, p.since}
+						p.post = postState{true, p.dir, p.dirOK, p.alts, p.since, g.gen}
 						p.dir, p.dirOK, p.alts = g.dir, g.dirOK, g.alts
 						if p.since == 0 || g.seq < p.since {
 							p.since = g.seq
@@ -1000,8 +1018,13 @@ func (p *parser) redirect(fd string) token {
 				p.err = true
 			}
 		}
-		p.heredocs = append(p.heredocs, heredoc{delim: delim, strip: t.op == "<<-", expand: !quoted,
-			pre: p.post.on, gen: p.res.gen, dir: p.dir, dirOK: p.dirOK, alts: p.alts, since: p.since})
+		h := &heredoc{delim: delim, strip: t.op == "<<-", expand: !quoted, cand: p.mayFeed(),
+			pre: p.post.on, gen: p.res.gen, dir: p.dir, dirOK: p.dirOK, alts: p.alts, since: p.since, reads: p.res.reads}
+		if p.post.on {
+			h.gen = p.post.gen // a group's heredoc is expanded where the group begins (D122)
+		}
+		p.heredocs = append(p.heredocs, h)
+		t.hd = h
 	}
 	return t
 }
@@ -1061,10 +1084,14 @@ func (p *parser) readHeredocs() {
 		// one changed since, its targets are not known and it asks.
 		p.dir, p.dirOK, p.alts, p.since = h.dir, h.dirOK, h.alts, h.since
 		var snap dropSnap
-		drop := !h.pre && h.expand && h.gen != gen
+		// A group's own is read where the group began: a variable that changed
+		// since is not what it was, as for a command's (D122).
+		drop := h.expand && h.gen != gen
 		if drop {
 			snap = p.dropStart()
 		}
+		var body strings.Builder // the text a shell it feeds reads (D122)
+		p.hdSet = false
 		for p.i < len(p.src) && !p.err {
 			end := bodyLineEnd(p.src, p.i, h.expand)
 			line := p.src[p.i:end]
@@ -1079,6 +1106,10 @@ func (p *parser) readHeredocs() {
 				p.i = min(end+1, len(p.src))
 				break
 			}
+			if h.cand {
+				body.WriteString(line)
+				body.WriteByte('\n')
+			}
 			if h.expand {
 				p.substitutions(end)
 				// A substitution may have run past this line: go on from
@@ -1089,6 +1120,27 @@ func (p *parser) readHeredocs() {
 		}
 		if drop {
 			p.dropEnd(snap)
+		}
+		if p.hdSet && p.res.reads != h.reads {
+			// The body assigned a variable when its command ran, before the
+			// commands after it on the line, which have read it (D122).
+			p.askHere()
+		}
+		p.hdSet = false
+		if h.cand {
+			h.got = true
+			if !p.err {
+				h.script, h.scriptOK = body.String(), true
+				if drop {
+					h.scriptOK = false // the variables are not what they were
+				} else if h.expand {
+					h.script, h.scriptOK = p.bodyScript(h.script)
+				}
+			}
+			for _, r := range h.runs {
+				p.runBody(h, r)
+			}
+			h.runs = nil
 		}
 	}
 }
@@ -1153,10 +1205,17 @@ func (p *parser) substitutions(end int) {
 			switch a := p.ahead(3); {
 			case a.has("$(("):
 				p.i = a.end[2]
+				g := p.res.gen
 				p.skipArith(true)
+				if p.res.gen != g {
+					p.bodySet() // $((X=2)): run when the command runs (D122)
+				}
 			case a.has("$("):
 				p.i = a.end[1]
 				p.sub()
+			case a.has("${"):
+				p.i = a.end[1]
+				p.bodyParam(end)
 			default:
 				p.i++
 			}
@@ -1445,6 +1504,7 @@ func (p *parser) readName() string {
 // expand writes the value of variable name, from an assignment earlier in
 // the command or the environment. quoted is set inside "…".
 func (p *parser) expand(b *strings.Builder, w *word, name string, quoted bool) {
+	p.res.reads++
 	if p.since > 0 && p.res.setAt[name] >= p.since {
 		w.dynamic = true // set in the group whose redirection this is
 		return
@@ -1934,7 +1994,13 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 				rest = args[i+1:]
 			}
 			p.nestedShell(args[i], rest)
+		} else {
+			p.shellStdin(c, args)
 		}
+	case "install":
+		p.install(args)
+	case "dd":
+		p.dd(args)
 	case "eval":
 		p.eval(args, inPipe)
 	}
@@ -2000,6 +2066,12 @@ func (p *parser) nestedShell(s word, rest []word) {
 		p.unread(s)
 		return
 	}
+	p.nestedScript(s.text, argsAfter(rest), zeroOf(rest))
+}
+
+// nestedScript reads the script text as a shell of its own: the string of bash
+// -c, or what a shell reads from a heredoc (D122).
+func (p *parser) nestedScript(text string, args []word, zero *word) {
 	dyn := map[string]bool{}
 	for k := range p.vars {
 		dyn[k] = true
@@ -2007,7 +2079,7 @@ func (p *parser) nestedShell(s word, rest []word) {
 	for k := range p.dyn {
 		dyn[k] = true
 	}
-	if !readBash(p.res, s.text, p.dir, p.dirOK, p.depth, dyn, p.fold, argsAfter(rest), zeroOf(rest)) {
+	if !readBash(p.res, text, p.dir, p.dirOK, p.depth, dyn, p.fold, args, zero) {
 		p.res.unknown++
 	}
 }
@@ -2510,7 +2582,7 @@ func (p *parser) push(k int) {
 	p.res.frames++
 	l := len(p.frames)
 	p.res.frameIDs++
-	f := frame{id: p.res.frameIDs, undoAt: len(p.res.undo), aq: len(p.res.aliasQ), kind: k, cond: l + 1, prev: p.last[k], dir: p.dir, dirOK: p.dirOK, alts: p.alts, begin: dstate{p.dir, p.dirOK, p.alts},
+	f := frame{id: p.res.frameIDs, gen: p.res.gen, undoAt: len(p.res.undo), aq: len(p.res.aliasQ), kind: k, cond: l + 1, prev: p.last[k], dir: p.dir, dirOK: p.dirOK, alts: p.alts, begin: dstate{p.dir, p.dirOK, p.alts},
 		outer: p.mk, hasOuter: k != kAndOr}
 	if k == kGroup {
 		f.cond = 0
@@ -3204,29 +3276,13 @@ func (p *parser) copyTo(cmd string, args []word) {
 	for _, a := range args {
 		p.useDeps(a)
 	}
-	var dirWord *word
-	var ops []word
-	optForm := false // dirWord came as --target-directory=…
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		switch {
-		case a.text == "--":
-			ops = append(ops, args[i+1:]...)
-			i = len(args)
-		case a.text == "-t" && i+1 < len(args):
-			dirWord = &args[i+1]
-			i++
-		case strings.HasPrefix(a.text, "--target-directory="):
-			w := a
-			w.text = strings.TrimPrefix(a.text, "--target-directory=")
-			dirWord, optForm = &w, true
-		case (a.text == "-S" || a.text == "--suffix") && i+1 < len(args):
-			i++
-		case strings.HasPrefix(a.text, "-") && a.text != "-" && !a.dynamic:
-		default:
-			ops = append(ops, a)
-		}
-	}
+	r := copyArgs(args, cpOpts, false)
+	p.copyDest(cmd, r.ops, r.dir, r.optForm)
+}
+
+// copyDest is copyTo for the operands ops and the folder dirWord given by -t,
+// attached to its option when optForm is set, as --target-directory=DIR.
+func (p *parser) copyDest(cmd string, ops []word, dirWord *word, optForm bool) {
 	// A glob destination is what bash expands it to: with several matches,
 	// each may be the destination, the others being sources, as bash's order
 	// is the locale's, not stele's. A glob inside --target-directory=… is no

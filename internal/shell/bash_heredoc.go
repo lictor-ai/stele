@@ -1,0 +1,298 @@
+package shell
+
+import "strings"
+
+// A heredoc given to a shell, and the assignments a body's expansions make
+// (D122, #275).
+//
+// A shell with no script to run reads its commands from its standard input, so
+// the body of the heredoc (or the here-string) on it is a script: read as the
+// string of bash -c is, in a shell of its own, after the expansion bash makes
+// of the body when its delimiter is unquoted. The body is read at the end of
+// the line, and the command that decides whether it is a script may be read
+// after it (a newline ends it first) or before (a ; does): whichever comes
+// second does the reading.
+
+// shellRun is a shell that reads a heredoc: where it runs, and the arguments of
+// bash -s ARG….
+type shellRun struct {
+	dir    string
+	dirOK  bool
+	chroot string
+	args   []word
+}
+
+// isWrapper reports whether w names a command that runs another.
+func isWrapper(w word) bool {
+	_, ok := wrapOpts[name(w)]
+	return ok
+}
+
+// mayFeed reports whether the heredoc being registered may be on a shell: the
+// command has no name yet (<<E bash), or one of its words is a shell or a
+// wrapper such as sudo or env. Nothing else is kept or expanded for it.
+func (p *parser) mayFeed() bool {
+	c := p.cmd
+	if p.post.on || c == nil {
+		return false
+	}
+	if len(c.words) == c.assigns {
+		return true
+	}
+	for _, w := range c.words[c.assigns:] {
+		if shellNames[name(w)] || isWrapper(w) {
+			return true
+		}
+	}
+	return false
+}
+
+var shellNames = map[string]bool{"bash": true, "sh": true, "zsh": true, "dash": true, "ksh": true}
+
+// shellStdin reads what a shell with no -c string runs from its input: the
+// last redirection of the command that gives it a heredoc or a here-string.
+// bash FILE reads FILE, and its input is data; bash -s, bash -e, sh -x and the
+// like read their script from the input, and bash - and bash -- do.
+func (p *parser) shellStdin(c *command, args []word) {
+	var in *token
+	for i := len(c.redirs) - 1; i >= 0; i-- {
+		if r := c.redirs[i]; (r.fd == "" || r.fd == "0") && strings.HasPrefix(r.op, "<") {
+			in = &c.redirs[i]
+			break
+		}
+	}
+	if in == nil || in.op != "<<" && in.op != "<<-" && in.op != "<<<" {
+		return
+	}
+	rest, ok, ask := stdinShell(args)
+	if ask {
+		// $F may be a script, or -s: where the shell reads its commands from is
+		// not known.
+		p.res.unknown++
+		p.askHere()
+		return
+	}
+	if !ok {
+		return
+	}
+	if rest == nil {
+		rest = []word{} // no arguments, known
+	}
+	if in.op == "<<<" {
+		if !in.hasWord || in.w.dynamic {
+			p.res.unknown++
+			p.askHere()
+			return
+		}
+		p.nestedScript(in.w.text+"\n", rest, nil)
+		return
+	}
+	h := in.hd
+	if h == nil || !h.cand {
+		p.res.unknown++
+		p.askHere()
+		return
+	}
+	r := shellRun{p.dir, p.dirOK, p.res.chroot, rest}
+	if h.got {
+		p.runBody(h, r)
+	} else {
+		h.runs = append(h.runs, r)
+	}
+}
+
+// stdinShell reads the arguments of a shell that has no -c string: ok when it
+// reads its commands from its input, with rest as its arguments. ask is set
+// when a word stele cannot read may decide it.
+func stdinShell(args []word) (rest []word, ok, ask bool) {
+	s := false
+	i := 0
+loop:
+	for ; i < len(args); i++ {
+		a := args[i]
+		t := a.text
+		switch {
+		case a.dynamic:
+			if !s {
+				return nil, false, true
+			}
+			break loop
+		case t == "--" || t == "-":
+			i++
+			break loop
+		case len(t) >= 2 && (t[0] == '-' || t[0] == '+'):
+			if strings.HasPrefix(t, "--") {
+				switch t {
+				case "--rcfile", "--init-file":
+					i++
+				case "--version", "--help":
+					return nil, false, false // prints, runs nothing
+				}
+				continue
+			}
+			for j := 1; j < len(t); j++ {
+				switch t[j] {
+				case 'c':
+					if t[0] == '-' {
+						return nil, false, false // bash -c: the string is its script
+					}
+				case 'n':
+					if t[0] == '-' {
+						return nil, false, false // bash -n reads the script and runs nothing
+					}
+				case 's':
+					s = s || t[0] == '-'
+				case 'o', 'O':
+					if t[j] == 'o' && t[0] == '-' && i+1 < len(args) && args[i+1].text == "noexec" {
+						return nil, false, false
+					}
+					i++
+				}
+			}
+		default:
+			break loop // the script's file: the input is its data
+		}
+	}
+	// The loop ended at a file name, or after -- or -: with -s the words that
+	// follow are the arguments, without it the first is the script's file.
+	if s || i >= len(args) {
+		if i < len(args) {
+			rest = args[i:]
+		}
+		return rest, true, false
+	}
+	return nil, false, false
+}
+
+// runBody reads the script a shell reads from the heredoc h, in the folder and
+// jail it runs in.
+func (p *parser) runBody(h *heredoc, r shellRun) {
+	if !h.scriptOK {
+		p.res.unknown++
+		p.askHere() // what the shell runs is not known
+		return
+	}
+	if h.script == "" {
+		return
+	}
+	dir, ok, alts, chroot := p.dir, p.dirOK, p.alts, p.res.chroot
+	p.dir, p.dirOK, p.alts, p.res.chroot = r.dir, r.dirOK, nil, r.chroot
+	defer func() { p.dir, p.dirOK, p.alts, p.res.chroot = dir, ok, alts, chroot }()
+	p.nestedScript(h.script, r.args, nil)
+}
+
+// bodyScript is the text of a heredoc body with an unquoted delimiter as the
+// shell gets it, after the expansion: a backslash before $, ` or \ is gone, and
+// $NAME, ${NAME}, $1 and $0 are the variable's value. Anything else that
+// expands (a substitution, arithmetic, ${X:-y}, $?) is not known, as a
+// variable that is not: ok is false. Its substitutions were read for what they write when
+// the body was.
+func (p *parser) bodyScript(body string) (script string, ok bool) {
+	if !strings.ContainsAny(body, "$`\\") {
+		return body, true
+	}
+	var b strings.Builder
+	var w word
+	for i := 0; i < len(body); {
+		c := body[i]
+		switch c {
+		case '\\':
+			if i+1 < len(body) && strings.IndexByte("$`\\", body[i+1]) >= 0 {
+				b.WriteByte(body[i+1])
+				i += 2
+				continue
+			}
+			b.WriteByte(c)
+			i++
+		case '`':
+			return "", false
+		case '$':
+			if i+1 >= len(body) {
+				b.WriteByte(c)
+				i++
+				continue
+			}
+			switch d := body[i+1]; {
+			case nameStart(d):
+				n := nameLen(body[i+1:])
+				p.expand(&b, &w, body[i+1:i+1+n], true)
+				i += 1 + n
+			case d == '{':
+				n := nameLen(body[i+2:])
+				if n == 0 || i+2+n >= len(body) || body[i+2+n] != '}' {
+					return "", false
+				}
+				p.expand(&b, &w, body[i+2:i+2+n], true)
+				i += 3 + n
+			case '1' <= d && d <= '9':
+				p.positional(&b, &w, int(d-'0'), true) // $1 of the function or of the command
+				i += 2
+			case d == '0':
+				p.zeroWord(&b, &w, true)
+				i += 2
+			case d == '(' || d == '[' || strings.IndexByte("@*#?-$!", d) >= 0:
+				return "", false
+			default:
+				b.WriteByte(c)
+				i++
+			}
+		default:
+			b.WriteByte(c)
+			i++
+		}
+		if w.dynamic {
+			return "", false
+		}
+	}
+	return b.String(), true
+}
+
+// bodySet notes that a body's expansion assigned a variable, which bash does
+// when the command runs, before what follows it on the line. The variable is
+// not known from here on; and a command that read one on the line, or one that
+// names a variable stele cannot follow, asks (D122).
+func (p *parser) bodySet() {
+	p.hdSet = true
+	p.askHere()
+}
+
+// paramWindow is how far into a ${…} a body's expansion is looked at for the
+// name it may assign.
+const paramWindow = 256
+
+// bodyParam reads the ${ of a heredoc body, at p.i just after it, for an
+// assignment: ${X=v}, ${X:=v}, ${a[i=1]} and ${s:i=1}.
+func (p *parser) bodyParam(end int) {
+	s := p.src[p.i:min(end, p.i+paramWindow)]
+	indirect := strings.HasPrefix(s, "!")
+	s = strings.TrimPrefix(s, "!")
+	n := nameLen(s)
+	if n == 0 {
+		return
+	}
+	name, rest := s[:n], s[n:]
+	g := p.res.gen
+	if strings.HasPrefix(rest, "[") {
+		k := strings.IndexByte(rest, ']')
+		if k < 0 {
+			p.bodySet() // not read to its end: it may assign
+			return
+		}
+		p.arith(rest[1:k])
+		rest = rest[k+1:]
+	}
+	switch {
+	case strings.HasPrefix(rest, ":=") || strings.HasPrefix(rest, "="):
+		if indirect {
+			p.forgetAll() // the variable it names assigns
+		} else {
+			p.forget(name)
+		}
+		p.bodySet()
+	case strings.HasPrefix(rest, ":") && len(rest) > 1 && strings.IndexByte("-+?", rest[1]) < 0:
+		p.arith(rest[1:]) // ${s:i=1}
+	}
+	if p.res.gen != g {
+		p.bodySet()
+	}
+}

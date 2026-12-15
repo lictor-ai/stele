@@ -1830,8 +1830,9 @@ subshell, simple `NAME=value`, array assignments, whose value is not known,
 and taking at most 5,000 steps a command, a step being a directory opened or a
 fixed path segment walked, those of the current directory included, and left
 unexpanded past either budget) and returns the files it writes by redirection,
-`tee`, `sed -i` and `perl -i`, those `rm`, `mv`, `cp`, `ln` and `truncate`
-touch, and those `touch`, `mkdir`, `git init`, `git clone`, `git worktree add`
+`tee`, `sed -i` and `perl -i`, those `rm`, `mv`, `cp`, `ln`, `install`, `dd of=` and `truncate`
+touch, those of the script a shell reads from a heredoc or here-string (D122),
+and those `touch`, `mkdir`, `git init`, `git clone`, `git worktree add`
 and `git submodule add` make (`shell.Create`: a `.git` for git, `-C` followed,
 `--git-dir` and `--work-tree` unknown; PowerShell's `New-Item` folders, `mkdir`
 and `git` too). A command it cannot parse is read up to the error, as bash
