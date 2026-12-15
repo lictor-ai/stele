@@ -369,7 +369,7 @@ func TestBashCopyTargetDirectory(t *testing.T) {
 
 // Review of #289: what a heredoc, a compound and the copy commands left out.
 func TestBashHeredocReview(t *testing.T) {
-	runHdCases(t, []string{"${X:=v} in arithmetic, not in a heredoc", "a variable that holds no options", "mv in a loop", "a variable destination", "mv of a made name"}, []trapCase{
+	runHdCases(t, []string{"${X:=v} in arithmetic, not in a heredoc", "a variable that holds no options", "mv in a loop", "a variable destination", "mv of a made name", "-t with a variable, cp long", "-t with a variable, install", "-t with a quoted variable", "-t with a variable, install long", "-rt with a variable", "-t with a variable, mv"}, []trapCase{
 		{"${X:=v} in arithmetic, not in a heredoc", "X=; : $(( ${X:=2} )); echo > f$X", false, nil},
 		{"bind is a builtin", "X=1; bind <<E\n$((X=2))\nE\necho > f$X", true, nil},
 		{"fc is a builtin", "X=1; fc <<E\n$((X=2))\nE\necho > f$X", true, nil},
@@ -386,6 +386,21 @@ func TestBashHeredocReview(t *testing.T) {
 		{"a variable destination", "cp a $DEST", false, nil},
 		{"install of a variable", "install -m 755 $BIN bin/", false, []string{"bin"}},
 		{"a known value with a space", "F='a b'; cp $F c", true, nil},
+		{"-t with a variable, cp long", "cp --target-directory=$D a b", false, nil},
+		{"-t with a variable, install", "install -t$D a b", false, nil},
+		{"-t with a quoted variable", "install -t\"$D\" a b", false, nil},
+		{"-t with a variable, install long", "install --target-directory=$D a b", false, nil},
+		{"-rt with a variable", "cp -rt$D a b", false, nil},
+		{"-t with a variable, mv", "mv -t$D a b", false, []string{"a", "b"}},
+		{"-m with a variable", "install -m$MODE s d", false, []string{"d"}},
+		{"--mode= with a variable", "install --mode=$MODE s d", false, []string{"d"}},
+		{"unknown option letters", "cp -$U a b", true, nil},
+		{"unknown option letters, install", "install -$U a b", true, nil},
+		{"a known option and an unknown rest", "A=-t; cp $A$U a b", true, nil},
+		{"a quoted option", "cp \"-t\" exists a", false, []string{"exists/a"}},
+		{"a single-quoted flag", "cp '-r' a b", false, []string{"b"}},
+		{"a backslashed flag", "cp \\-r a b", false, []string{"b"}},
+		{"a known option, one word", "OPTS=-texists; install $OPTS s d", false, []string{"exists/s", "exists/d"}},
 		{"an option in a variable, install", "OPTS='-t exists'; install $OPTS s d", true, nil},
 		{"an option in a variable, cp", "OPTS='-t exists'; cp $OPTS s d", true, nil},
 		{"an option in a variable, mv", "OPTS='-t exists'; mv $OPTS s d", true, nil},

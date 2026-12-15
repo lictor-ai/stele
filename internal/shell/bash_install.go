@@ -36,9 +36,11 @@ func copyArgs(args []word, o wrapOpt, strict bool) (r copyOpts) {
 		case t == "--":
 			r.ops = append(r.ops, args[i+1:]...)
 			return r
-		case a.split || !a.dynamic && !strings.HasPrefix(a.raw, "-") && strings.HasPrefix(t, "-") && t != "-":
-			r.opaque = true // OPTS='-t d'; cp $OPTS s d: a known value that is options or several words
+		case a.split:
+			r.opaque = true // OPTS='-t d'; cp $OPTS s d: a known value of several words
 			r.ops = append(r.ops, a)
+		case a.dynamic && optionLike(a):
+			r.dynOption(a, o) // -t$D, --target-directory=$D, -$U
 		case a.dynamic || !strings.HasPrefix(t, "-") || t == "-":
 			r.ops = append(r.ops, a)
 		case strings.HasPrefix(t, "--"):
@@ -208,4 +210,58 @@ func (p *parser) dd(args []word) {
 			p.add(w, Copy)
 		}
 	}
+}
+
+// optPrefix is the text of a word as written up to its first expansion, quotes
+// and backslashes left out.
+func optPrefix(raw string) string {
+	if i := strings.IndexAny(raw, "$`"); i >= 0 {
+		raw = raw[:i]
+	}
+	return strings.NewReplacer(`"`, "", `'`, "", `\`, "").Replace(raw)
+}
+
+// optionLike reports whether the word, whose value is not all known, starts
+// as an option does: with a - written, or one a variable's known value starts
+// with.
+func optionLike(a word) bool {
+	lit := optPrefix(a.raw)
+	if lit == "" {
+		return strings.HasPrefix(a.text, "-") && a.text != "-"
+	}
+	return strings.HasPrefix(lit, "-")
+}
+
+// dynOption reads an option whose end is a value stele does not know. The
+// folder of -t or --target-directory= is that value, so its targets are
+// unknown; the value of an option that takes one (-m$MODE) is not an operand;
+// letters that are not known (-$U, A=-t; $A$U) may be any option, and ask.
+func (r *copyOpts) dynOption(a word, o wrapOpt) {
+	lit := optPrefix(a.raw)
+	if lit == "" {
+		r.opaque = true
+		return
+	}
+	if strings.HasPrefix(lit, "--") {
+		n, _, has := strings.Cut(lit[2:], "=")
+		full, _, ok := longOpt(n, o)
+		switch {
+		case !has:
+			r.opaque = true
+		case ok && full == "target-directory":
+			w := a
+			r.dir, r.optForm = &w, true
+		}
+		return
+	}
+	for j := 1; j < len(lit); j++ {
+		if strings.IndexByte(o.val, lit[j]) >= 0 {
+			if lit[j] == 't' {
+				w := a
+				r.dir, r.optForm = &w, true
+			}
+			return
+		}
+	}
+	r.opaque = true
 }
