@@ -38,6 +38,7 @@ func (p *parser) missing() bool { return !p.dirOK && (p.dir == missingDir || len
 
 // lost makes the folder not known, as after a failed cd.
 func (p *parser) lost() {
+	p.res.moves++
 	p.dir, p.dirOK, p.alts, p.old, p.stk = missingDir, false, nil, oldDir{}, nil
 }
 

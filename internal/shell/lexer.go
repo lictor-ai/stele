@@ -69,6 +69,8 @@ type parser struct {
 	prefixing bool   // a prefix assignment is being made, for the command that follows it (D120)
 	loopArgs  bool   // the command has a loop and a shift or set: its own arguments are not the same at each lap
 	defEnd    bool // a function's definition was just read: a redirection after it is run by each call (D115)
+	top       bool // the script is the command's own or a bash -c's, read line by line: the aliases in effect are known (D121)
+	aregs     []aliasReg // the values of aliases being read, which their own name does not expand (D121)
 
 	// frames are the bodies open that may not run, or run in a subshell:
 	// what they assign is unknown once they end (#193). last maps a kind
@@ -154,6 +156,7 @@ type frame struct {
 	start int
 	seq   int
 	undoAt int // the length of the undo log when it opened
+	aq     int // the length of the aliases waiting for a line's end when it opened (D121)
 	dir   string
 	dirOK bool
 	alts  []string
@@ -431,7 +434,14 @@ func (p *parser) list(term string) {
 		p.unpost()
 		p.post = saved
 	}()
+	lineEnd := false // the last token ended a line bash reads (D121)
 	for !p.err {
+		if lineEnd {
+			lineEnd = false
+			if p.aliasLine() {
+				p.armAliases() // what the line defined is in effect on the next
+			}
+		}
 		t := p.next()
 		if p.err {
 			return // the command being read is dropped
@@ -442,6 +452,7 @@ func (p *parser) list(term string) {
 		}
 		prevCont := cont
 		cont = t.kind == tOp && (t.op == "|" || t.op == "|&" || t.op == "&&" || t.op == "||")
+		lineEnd = t.kind == tOp && t.op == "\n"
 		if t.kind != tRedir {
 			p.unpost()
 			p.groupEnd(t)
@@ -594,6 +605,9 @@ func (p *parser) list(term string) {
 				}
 				continue
 			}
+			if p.aliasWord(t.w, &c) {
+				continue // an alias was written in its place (D121)
+			}
 			c.add(t.w)
 		case tRedir:
 			if p.post.on {
@@ -665,6 +679,7 @@ func (p *parser) list(term string) {
 				undoAt := len(p.res.undo)
 				p.push(kSub)
 				p.list(")")
+				p.subTraps(undoAt)
 				p.pop()
 				if !fnBody { // a function body is rolled back by muteEnd
 					p.res.rollback(undoAt) // a subshell's variables and functions are its own (D115)
@@ -1623,6 +1638,7 @@ func (p *parser) sub() {
 	undoAt := len(p.res.undo)
 	p.push(kSub)
 	p.list(")")
+	p.subTraps(undoAt)
 	p.pop()
 	p.res.rollback(undoAt)                                                         // a subshell's variables and functions are its own (D115)
 	p.dir, p.dirOK, p.alts, p.flow, p.stk, p.args = dir, ok, alts, flow, stk, args // and its arguments (D120)
@@ -1650,6 +1666,7 @@ func (p *parser) backtick(w *word) {
 			undoAt := len(p.res.undo)
 			q.push(kSub)
 			q.list("")
+			q.subTraps(undoAt)
 			q.pop()
 			p.res.rollback(undoAt)
 			if q.err {
@@ -1778,11 +1795,13 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 	switch name(words[0]) {
 	case "cd", "pushd":
 		if !inPipe {
+			p.res.moves++
 			p.cd(name(words[0]) == "pushd", args)
 			p.moved()
 		}
 	case "popd":
 		if !inPipe {
+			p.res.moves++
 			p.popd(args)
 			p.moved()
 		}
@@ -1851,10 +1870,10 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 	case "set":
 		p.setArgs(args, inPipe)
 	case "trap":
-		// The action runs later, as eval does: one built by an
-		// expansion may set IFS (#224).
+		// The action runs later, as eval does: one built by an expansion may set
+		// IFS (#224). A string stele reads (trapString) is read as it is.
 		for _, a := range args {
-			if a.dynamic || strings.ContainsAny(a.raw, "$`") {
+			if a.dynamic {
 				p.res.ifs = true
 				p.forget("IFS") // a DEBUG or ERR trap runs between the commands after it (D120)
 			} else if strings.Contains(a.text, "IFS") {
@@ -1862,6 +1881,12 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 			}
 		}
 		p.trapFns(args, inPipe)
+	case "alias":
+		p.aliasCmd(args, inPipe)
+	case "unalias":
+		p.unalias(args, inPipe)
+	case "shopt":
+		p.shoptAliases(args, inPipe)
 	case editWord:
 		for _, a := range args {
 			p.add(a, Tee)
@@ -2002,6 +2027,7 @@ func readBash(res *results, script, dir string, dirOK bool, depth int, dyn, fold
 	res.readIFS(script)
 	q := &parser{src: script, res: res, vars: map[string]string{}, dyn: dyn, fold: fold, dir: dir, dirOK: dirOK, depth: depth, args: args, zero: zero}
 	q.loopArgs = loopWord.MatchString(script) && shiftWord.MatchString(script)
+	q.top = true
 	if q.loopArgs {
 		q.args = nil // a loop that shifts reads another argument at each lap (D120)
 	}
@@ -2014,7 +2040,10 @@ func readBash(res *results, script, dir string, dirOK bool, depth int, dyn, fold
 	// A shell of its own: what it assigns is not this one's (#198).
 	setAt := res.setAt
 	res.setAt = nil
+	st := res.freshAliases() // it has no aliases of this shell, and its own traps
 	q.list("")
+	q.endTraps(st.sigTraps)
+	res.restoreAliases(st)
 	res.setAt = setAt
 	res.finishFns(defs)
 	res.fns, res.bodies, res.fnsAny = fns, bodies, fnsAny
@@ -2069,16 +2098,37 @@ func (p *parser) eval(args []word, inPipe bool) {
 		}
 		b.WriteString(a.text)
 	}
-	if crlfContinued(b.String()) {
+	p.evalBuilt(b.String(), inPipe)
+}
+
+// evalText reads the script s as eval does, once its length is charged to the
+// budget of nested scripts: the string of a trap or of an alias (D121). It
+// reports the parser that read it, nil when it was not read.
+func (p *parser) evalText(s string, inPipe bool) *parser {
+	if s == "" {
+		return nil
+	}
+	if !p.res.reread(len(s)) {
+		p.res.unknown++
+		return nil
+	}
+	return p.evalBuilt(s, inPipe)
+}
+
+// evalBuilt reads the script s, already charged, as commands run here: eval's
+// own words, joined, and what evalText is given. It returns the parser that
+// read it, nil when s was not read.
+func (p *parser) evalBuilt(s string, inPipe bool) *parser {
+	if crlfContinued(s) {
 		p.res.unknown++
 		p.res.over = true // not read
 		if !inPipe {
 			p.forgetAll() // it may set any variable
 		}
-		return
+		return nil
 	}
-	p.res.readIFS(b.String())
-	q := &parser{src: b.String(), res: p.res, vars: p.vars, dyn: p.dyn, fold: p.fold, dir: p.dir, dirOK: p.dirOK, alts: p.alts, depth: p.depth, since: p.since, args: p.args, zero: p.zero, loopArgs: p.loopArgs, inEval: true}
+	p.res.readIFS(s)
+	q := &parser{src: s, res: p.res, vars: p.vars, dyn: p.dyn, fold: p.fold, dir: p.dir, dirOK: p.dirOK, alts: p.alts, depth: p.depth, since: p.since, args: p.args, zero: p.zero, loopArgs: p.loopArgs, inEval: true}
 	if !inPipe {
 		// What it assigns in a body here is unknown at the body's end. Its
 		// list closes every frame it opens, so q.last ends as p.last began
@@ -2105,6 +2155,7 @@ func (p *parser) eval(args []word, inPipe bool) {
 	if q.err {
 		p.res.unknown++
 	}
+	return q
 }
 
 // unwrap drops what stands before the command's name: assignments, which it
@@ -2436,7 +2487,7 @@ func (p *parser) push(k int) {
 	p.res.frames++
 	l := len(p.frames)
 	p.res.frameIDs++
-	f := frame{id: p.res.frameIDs, undoAt: len(p.res.undo), kind: k, cond: l + 1, prev: p.last[k], dir: p.dir, dirOK: p.dirOK, alts: p.alts, begin: dstate{p.dir, p.dirOK, p.alts},
+	f := frame{id: p.res.frameIDs, undoAt: len(p.res.undo), aq: len(p.res.aliasQ), kind: k, cond: l + 1, prev: p.last[k], dir: p.dir, dirOK: p.dirOK, alts: p.alts, begin: dstate{p.dir, p.dirOK, p.alts},
 		outer: p.mk, hasOuter: k != kAndOr}
 	if k == kGroup {
 		f.cond = 0
@@ -2501,11 +2552,13 @@ func (p *parser) groupEnd(t token) {
 // directory is the one it started in. Each assignment logged is undone once:
 // the log is cut back to where g started.
 func (p *parser) subshell(g *frame) {
+	p.subTraps(g.undoAt)
 	for _, u := range p.res.undo[min(g.undoAt, len(p.res.undo)):] {
 		if u.kind == uTrap {
-			p.res.over = true // a trap set in a subshell runs where stele does not follow (D115)
+			p.res.over = true // a function trap set in a subshell runs where stele does not follow (D115)
 		}
 	}
+	p.res.aliasQ = p.res.aliasQ[:min(g.aq, len(p.res.aliasQ))] // the aliases it defined are its own
 	start := min(g.start, len(p.log))
 	p.res.frames += len(p.log) - start
 	p.res.quiet++

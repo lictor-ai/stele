@@ -345,6 +345,7 @@ func (p *parser) callFn(fd *fnDef, inPipe bool, call []word) {
 
 	p.putLocals(sc)
 	if isolated {
+		p.subTraps(undoAt) // a trap it set runs where its subshell ends: read in the state there (D121)
 		p.dir, p.dirOK, p.alts, p.old, p.stk, p.flow = dir, ok, alts, old, stk, flow
 		r.rollback(undoAt)
 		if failed {
@@ -618,7 +619,8 @@ func (p *parser) argWord(w word) ([]word, bool) {
 // the state there (results.exitTrap, read by readCommand); `trap - EXIT` and
 // any other action cancel it. In a subshell or a pipeline, or for another
 // signal, it runs where stele does not follow: the function keeps the targets
-// it had where it was defined, and the command asks.
+// it had where it was defined, and the command asks. Any other action is a
+// string bash runs as a command: trapString (D121).
 func (p *parser) trapFns(args []word, inPipe bool) {
 	r := p.res
 	if r.muted > 0 {
@@ -629,6 +631,9 @@ func (p *parser) trapFns(args []word, inPipe bool) {
 	}
 	if len(args) > 0 && !args[0].dynamic && args[0].text == "--" {
 		args = args[1:]
+	}
+	if len(args) == 1 && sigSpec(args[0]) {
+		args = []word{{raw: "-", text: "-"}, args[0]} // trap SIGNAL resets it
 	}
 	if len(args) < 2 {
 		return
@@ -653,9 +658,9 @@ func (p *parser) trapFns(args []word, inPipe bool) {
 		if exit && !sub {
 			r.setExitTrap(act.text)
 		}
-	} else if exit && !sub && !p.maybeSkipped() {
-		r.setExitTrap("")
+		return
 	}
+	p.trapString(act, sigs, inPipe)
 }
 
 // setExitTrap sets the function trap runs at the end, in the log: a subshell, a

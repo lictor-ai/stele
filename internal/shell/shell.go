@@ -16,7 +16,10 @@
 // and it hides only what follows a form stele does not know when bash does not.
 // (( is always read as arithmetic up to its )): what subshells written that way
 // write is not seen, and with no )) nothing after it is. shopt options are not
-// followed. xargs is Over when its command writes its arguments (D119).
+// followed, but expand_aliases. xargs is Over when its command writes its
+// arguments (D119). A trap string is read as a command, at the end of the
+// command for EXIT, and an alias is expanded on the lines after its definition
+// (D121).
 package shell
 
 import (
@@ -116,15 +119,13 @@ func readCommandEnv(command, cwd string, ifs, env bool) *results {
 	r.bashEnv()
 	r.readIFS(command)
 	from, fromEnv := r.ifs, r.ifsEnv
-	p := &parser{src: command, res: r, vars: map[string]string{}, dyn: map[string]bool{}, dir: clean(cwd), dirOK: cwd != "", args: []word{}}
+	p := &parser{src: command, res: r, vars: map[string]string{}, dyn: map[string]bool{}, dir: clean(cwd), dirOK: cwd != "", args: []word{}, top: true}
 	p.loopArgs = loopWord.MatchString(command) && shiftWord.MatchString(command)
 	if p.loopArgs {
 		p.args = nil // a loop that shifts reads another argument at each lap (D120)
 	}
 	p.list("")
-	if n := r.exitTrap; n != "" && r.fns[n] {
-		p.callFn(r.bodies[n], false, nil) // the trap runs at the end: in the state there
-	}
+	p.endTraps(0)
 	r.finishFns(0)
 	if r.ifs && !from || r.ifsEnv && !fromEnv {
 		return readCommandEnv(command, cwd, true, r.ifsEnv)
@@ -222,7 +223,21 @@ type results struct {
 	touched  map[string]int  // of those, the ones a command made global or exported: 1 in a function, 2 in an eval (D120)
 	argWork  int  // words of arguments copied by "$@" and set --, in all, up to maxArgWork (D120)
 	mutedAsk bool // a body read where it is defined wrote to or ran a word made of its arguments (D120)
-	exitTrap string   // the function trap runs at the end, read again there
+	exitTrap string   // the EXIT trap, read again at the end: a function's name, or strTrap and the text of a trap string (D121)
+	sigTraps []sigTrap // the traps for other signals, set or reset, in order (D121)
+	moves    int       // cd, pushd, popd and lost folders read, to tell a folder that changed (D121)
+	// Aliases (D121): the ones in effect on the lines being read, the ones a
+	// branch, subshell, function, eval or pipeline may have made, what was
+	// defined and not yet in effect, whether expand_aliases is on, and the work
+	// expanding them cost.
+	aliases    map[string]*aliasDef
+	aliasMaybe map[string][]*aliasDef
+	aliasQ     []aliasOp
+	aliasMode  int
+	aliasExp   int
+	aliasWork  int
+	aliasDepth int
+	aliasBusy  map[string]bool // the aliases being read for a probe, which their own value does not expand
 	fnsAny   bool // unset -f of a name stele could not read: any function may be gone
 	replayed int
 	// undo logs the changes to variables and functions since the list that a
