@@ -1703,6 +1703,9 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 		p.redirTarget(r)
 	}
 	pbase := len(p.res.pending)
+	if !inPipe {
+		p.execTrap(c.words)
+	}
 	words, wr := p.unwrap(c.words)
 	defer func() {
 		p.putPrefix(wr.saved)
@@ -1815,6 +1818,9 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 		if name(words[0]) == "return" {
 			p.noteReturn() // the body being read again ends there (D115)
 		}
+		if !inPipe && name(words[0]) == "exit" {
+			p.exitHere() // its EXIT trap runs here, in this state (D121)
+		}
 		if !inPipe && (name(words[0]) == "exit" || len(p.bodies) > 0) {
 			p.exits()
 			p.leaves(name(words[0]))
@@ -1873,7 +1879,7 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 		// The action runs later, as eval does: one built by an expansion may set
 		// IFS (#224). A string stele reads (trapString) is read as it is.
 		for _, a := range args {
-			if a.dynamic {
+			if _, ok := p.dynTrapText(a); a.dynamic && !ok {
 				p.res.ifs = true
 				p.forget("IFS") // a DEBUG or ERR trap runs between the commands after it (D120)
 			} else if strings.Contains(a.text, "IFS") {
@@ -2960,7 +2966,7 @@ func (p *parser) cd(pushd bool, args []word) {
 		p.dir = to
 		p.setOld(from, fromOK, to)
 		if !p.flow.failed && p.cdFails(to) {
-			p.flow = cdFlow{failed: true, at: len(p.frames)}
+			p.flow = cdFlow{failed: true, at: len(p.frames), pre: from, preOK: fromOK && len(p.alts) == 0}
 			p.old = oldDir{}
 		}
 		if pushd {

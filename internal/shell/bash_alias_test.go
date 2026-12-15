@@ -139,3 +139,58 @@ func TestBashAliasBounded(t *testing.T) {
 	r = Read(expandOn+"alias a='a a a a'\n"+strings.Repeat("a\n", 1000), dir)
 	_ = r
 }
+
+// A use of an alias is the same either way only if this use is: the value and
+// the words after it write nothing and move nothing. With expand_aliases on the
+// alias is always written in (D121).
+func TestBashAliasUse(t *testing.T) {
+	runTrapCases(t, []trapCase{
+		{"git init, unknown", "alias g=git\ng init sub", true, nil},
+		{"git init, on", expandOn + "alias g=git\ng init sub", false, []string{"sub/.git"}},
+		{"git status, unknown", "alias g=git\ng status", false, nil},
+		{"eval, unknown", "alias e=eval\ne 'echo > a'", true, nil},
+		{"eval, on", expandOn + "alias e=eval\ne 'echo > a'", false, []string{"a"}},
+		{"bash -c, unknown", "alias b=bash\nb -c 'echo > a'", true, nil},
+		{"bash -c, on", expandOn + "alias b=bash\nb -c 'echo > a'", false, []string{"a"}},
+		{"xargs, unknown", "alias x=xargs\necho f | x touch", true, nil},
+		{"xargs, on", expandOn + "alias x=xargs\necho f | x touch", true, nil},
+		{"sed -i, unknown", "alias s=sed\ns -i 's/a/b/' exists/file", true, nil},
+		{"sed -i, on", expandOn + "alias s=sed\ns -i 's/a/b/' exists/file", false, []string{"exists/file"}},
+		{"perl -i, unknown", "alias p=perl\np -i -pe 's/a/b/' exists/file", true, nil},
+		{"command, unknown", "alias cm=command\ncm touch a", true, nil},
+		{"env, unknown", "alias en=env\nen touch a", true, nil},
+		{"nohup, unknown", "alias n=nohup\nn touch a", true, nil},
+		{"time, unknown", "alias ti=time\nti touch a", true, nil},
+		{"a value ending in ;", "alias l='ls;'\nl touch a", true, nil},
+		{"a value ending in ; on", expandOn + "alias l='ls;'\nl touch a", false, []string{"a"}},
+		{"a value ending in &&", "alias l='ls &&'\nl touch a", true, nil},
+		{"a value ending in |", "alias l='ls |'\nl tee a", true, nil},
+		{"a value ending in ||", "alias l='true ||'\nl touch a", true, nil},
+		{"a value ending in a newline", "alias l='ls\n'\nl touch a", true, nil},
+		{"a value that opens a subshell", "alias f='(cd exists;'\nf echo > o1 ); echo > o3", true, nil},
+		{"a value that opens a subshell, on", expandOn + "alias f='(cd exists;'\nf echo > o1 ); echo > o3", false, []string{"exists/o1", "o3"}},
+		{"the everyday ones", "alias ll='ls -l'\nll\nll docs\nalias k=kubectl dc='docker compose' py=python3 gs='git status'\nk apply -f x.yaml\ndc up -d\npy -m pytest\ngs", false, nil},
+		{"ll with a redirection asks", "alias ll='ls -l'\nll > out", true, nil},
+		{"ls with a path is fine", "alias ls='ls --color=auto'\nls docs", false, nil},
+		{"git with a path", "alias gco='git checkout'\ngco main -- docs", false, nil},
+	})
+}
+
+// Many uses of an alias that is the same either way do not use up the budget:
+// the probe is charged by its length and kept (D121).
+func TestBashAliasHarmlessBounded(t *testing.T) {
+	dir := cdRoot(t)
+	r := Read("alias ll='ls -l'\n"+strings.Repeat("ll\n", 20000)+"echo > a", dir)
+	if r.Over || len(r.Targets) != 1 {
+		t.Errorf("Over = %v, targets %v", r.Over, r.Targets)
+	}
+	r = Read("alias ll='ls -l'\n"+strings.Repeat("ll docs\n", 5000)+"echo > a", dir)
+	if r.Over {
+		t.Errorf("Over with 5000 uses of ll docs")
+	}
+	// What a probe reads does not leak: IFS named in a value does not make later words split.
+	r = Read("alias q='ls $IFS'\nq\nX=a; echo > $X", dir)
+	if r.Over || len(r.Targets) != 1 {
+		t.Errorf("Over = %v, targets %v", r.Over, r.Targets)
+	}
+}

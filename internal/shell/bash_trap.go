@@ -1,7 +1,9 @@
 package shell
 
 import (
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -53,31 +55,123 @@ func sigSpec(w word) bool {
 	if w.dynamic || w.glob {
 		return false
 	}
-	t := strings.ToUpper(strings.TrimPrefix(strings.ToUpper(w.text), "SIG"))
+	t := strings.ToUpper(w.text)
+	if rest, ok := strings.CutPrefix(t, "SIG"); ok {
+		switch rest {
+		case "EXIT", "ERR", "DEBUG", "RETURN":
+			return false // not signals: bash does not know SIGEXIT
+		}
+		t = rest
+	}
 	return isInt(w.text) || signalNames[t] || strings.HasPrefix(t, "RTMIN+") || strings.HasPrefix(t, "RTMAX-")
 }
 
-// trapString reads trap ACTION SIGNAL… for an action that is not the name of a
-// function the command defines: a string bash runs as commands.
-func (p *parser) trapString(act word, sigs []word, inPipe bool) {
-	r := p.res
-	unreadable := act.dynamic || act.glob || act.param || act.split
-	reset := !unreadable && (act.text == "" || act.text == "-")
-	text := act.text
-	var names []string
-	exit := false
+// errexitWord finds a script that may stop at a failing command: set -e,
+// set -o errexit, a shell started with -e.
+var errexitWord = regexp.MustCompile(`\berrexit\b|\bset\s+(-\S*e|[^;&|\n]*\s-\S*e)|\b(bash|sh|zsh|dash|ksh)\s+(-\S+\s+)*-[A-Za-z]*e`)
+
+// trapSignals sorts the signals of a trap: whether EXIT is one, and the names of
+// the others, upper case without SIG. A word that is not a signal is not one
+// (`--` after the action); a name stele cannot read may be any.
+func trapSignals(sigs []word) (exit bool, names []string) {
 	for _, g := range sigs {
 		t := strings.ToUpper(g.text)
 		switch {
 		case g.dynamic || g.glob:
 			exit = true
 			names = append(names, "\x00")
-		case t == "EXIT" || t == "0" || t == "SIGEXIT":
+		case g.text == "--":
+		case strings.HasPrefix(t, "SIG") && (t == "SIGEXIT" || t == "SIGERR" || t == "SIGDEBUG" || t == "SIGRETURN"):
+			// not a signal
+		case t == "EXIT" || t == "0":
 			exit = true
 		default:
 			names = append(names, strings.TrimPrefix(t, "SIG"))
 		}
 	}
+	return exit, names
+}
+
+// dynTrapText is the text of a trap action in double quotes that holds only
+// plain variable references, some of them unknown: `trap "kill $PID" EXIT`. bash
+// puts the values in the string and then reads it; the known ones are put in
+// here, and the others stay as `$NAME`, read at the end where the string runs, as
+// the single-quoted form is. That is the string whatever those values are, but for
+// a value that holds a metacharacter or a command (`$TMP` is a path, `$PID` a number).
+// An action that begins with an expansion, or holds a substitution, a backtick,
+// a backslash, a positional parameter or an inner quote is not.
+func (p *parser) dynTrapText(a word) (string, bool) {
+	raw := a.raw
+	if !a.dynamic || a.glob || a.param || a.split || len(raw) < 3 || raw[0] != '"' || raw[len(raw)-1] != '"' {
+		return "", false
+	}
+	in := raw[1 : len(raw)-1]
+	if strings.ContainsAny(in, "\"\\`") || strings.Contains(in, "$(") || in[0] == '$' {
+		return "", false
+	}
+	var b strings.Builder
+	for i := 0; i < len(in); i++ {
+		if in[i] != '$' {
+			b.WriteByte(in[i])
+			continue
+		}
+		if i+1 >= len(in) {
+			return "", false
+		}
+		j := i + 1
+		switch c := in[j]; {
+		case c == '!' || c == '$' || c == '?' || c == '#':
+			b.WriteString(in[i : j+1])
+			i = j
+			continue
+		case c == '{':
+			k := strings.IndexByte(in[j:], '}')
+			if k < 0 {
+				return "", false
+			}
+			name := in[j+1 : j+k]
+			if nameLen(name) != len(name) || name == "" {
+				return "", false
+			}
+			j += k
+			i0, i1 := i, j+1
+			if v, ok := p.vars[name]; ok && !p.dyn[name] && !p.dyn[allVars] {
+				b.WriteString(v)
+			} else {
+				b.WriteString(in[i0:i1])
+			}
+			i = j
+			continue
+		default:
+			k := nameLen(in[j:])
+			if k == 0 {
+				return "", false
+			}
+			name := in[j : j+k]
+			if v, ok := p.vars[name]; ok && !p.dyn[name] && !p.dyn[allVars] {
+				b.WriteString(v)
+			} else {
+				b.WriteString(in[i : j+k])
+			}
+			i = j + k - 1
+		}
+	}
+	return b.String(), true
+}
+
+// trapString reads trap ACTION SIGNAL… for an action that is not the name of a
+// function the command defines: a string bash runs as commands.
+func (p *parser) trapString(act word, sigs []word, inPipe bool) {
+	r := p.res
+	text := act.text
+	unreadable := act.dynamic || act.glob || act.param || act.split
+	if unreadable {
+		if t, ok := p.dynTrapText(act); ok {
+			text, unreadable = t, false
+		}
+	}
+	reset := !unreadable && (text == "" || text == "-")
+	exit, names := trapSignals(sigs)
 	if unreadable {
 		r.over = true // the string is not known
 		if exit && !inPipe {
@@ -89,7 +183,7 @@ func (p *parser) trapString(act word, sigs []word, inPipe bool) {
 		// A command of a pipeline runs in a subshell that ends with it: the string
 		// runs there, in this state.
 		if !reset {
-			p.readTrap(text, true)
+			p.readSig(text)
 		}
 		return
 	}
@@ -106,6 +200,10 @@ func (p *parser) trapString(act word, sigs []word, inPipe bool) {
 			}
 			r.setExitTrap(v)
 		}
+		if r.errexit {
+			// The shell may stop at any failing command: it runs as another signal's.
+			names = append(names, "EXIT")
+		}
 	}
 	if len(names) == 0 {
 		return
@@ -114,7 +212,7 @@ func (p *parser) trapString(act word, sigs []word, inPipe bool) {
 	if !reset {
 		s.text = text
 		t0 := len(r.touches)
-		p.readTrap(text, true)
+		p.readSig(text)
 		if r.touchFull {
 			r.over = true
 		}
@@ -124,10 +222,54 @@ func (p *parser) trapString(act word, sigs []word, inPipe bool) {
 	r.sigTraps = append(r.sigTraps, s)
 }
 
+// readSig reads the string of a trap for a signal, as it may run where stele
+// does not follow: a trap it sets, and an exit it reaches, are not this shell's
+// (the EXIT trap is read at the end).
+func (p *parser) readSig(text string) {
+	r := p.res
+	exit, n, u := r.exitTrap, len(r.sigTraps), len(r.undo)
+	r.sigRead++
+	p.readTrap(text, true)
+	r.sigRead--
+	r.exitTrap = exit
+	r.sigTraps = r.sigTraps[:min(n, len(r.sigTraps))]
+	for i := min(u, len(r.undo)); i < len(r.undo); i++ {
+		switch r.undo[i].kind {
+		case uTrap:
+			r.undo[i].kind = uTrapRead
+		case uSig:
+			r.undo[i].kind = uSigRead
+		}
+	}
+}
+
+// stateFree reads the string of a trap with the folder and every variable
+// unknown, and reports whether it wrote the files set, the ones it wrote where it
+// was set: then what it writes does not depend on the state that changed after.
+func (p *parser) stateFree(text string, set []touch) bool {
+	r := p.res
+	s := p.probeStart()
+	vars, dyn := p.vars, p.dyn
+	over, unknown, gen, moves := r.over, r.unknown, r.gen, r.moves
+	p.vars, p.dyn = map[string]string{}, map[string]bool{allVars: true}
+	p.dir, p.dirOK, p.alts = missingDir, false, nil
+	t0 := len(r.touches)
+	p.readSig(text)
+	now := slices.Clone(r.touches[min(t0, len(r.touches)):])
+	full := r.touchFull
+	p.vars, p.dyn = vars, dyn
+	p.probeEnd(s)
+	r.gen, r.moves = gen, moves
+	r.over, r.unknown = over, unknown
+	return !full && slices.Equal(now, set)
+}
+
 // finishSigs ends the traps for other signals set since the one numbered from:
 // one that was replaced or reset after it wrote may not run, and one that was
-// set where the folder or the variables it uses were not the ones at the end is
-// read again there, and asks when what it writes is not the same.
+// set where the folder or the variables it uses were not the ones at the end may
+// run in any state between: it asks unless what it wrote where it was set does
+// not depend on them (the same files with the folder and the variables unknown),
+// and one that wrote nothing there asks if it writes at the end.
 func (p *parser) finishSigs(from int) {
 	r := p.res
 	n := len(r.sigTraps)
@@ -157,13 +299,15 @@ func (p *parser) finishSigs(from int) {
 		if s.moves == r.moves && (s.gen == r.gen || len(r.fns) == 0 && !strings.ContainsAny(s.text, "$`~")) {
 			continue
 		}
-		t0 := len(r.touches)
-		p.readTrap(s.text, true)
-		if r.touchFull {
-			r.over = true
+		if len(s.set) > 0 {
+			if !p.stateFree(s.text, s.set) {
+				r.over = true
+			}
+			continue
 		}
-		now := r.touches[min(t0, len(r.touches)):]
-		if !slices.Equal(now, s.set) {
+		w0 := r.wrote
+		p.readSig(s.text)
+		if r.touchFull || r.wrote > w0 {
 			r.over = true
 		}
 	}
@@ -217,6 +361,7 @@ func (p *parser) subTraps(from int) {
 	}
 	r.exitTrap = ""
 	if cur != "" {
+		p.failedCd()
 		p.readTrap(cur[len(strTrap):], false)
 	}
 	r.exitTrap = before
@@ -226,6 +371,7 @@ func (p *parser) subTraps(from int) {
 // since the one numbered from, then the EXIT trap, in the state there.
 func (p *parser) endTraps(from int) {
 	r := p.res
+	p.failedCd()
 	p.finishSigs(from)
 	n := r.exitTrap
 	r.exitTrap = ""
@@ -243,5 +389,117 @@ func (p *parser) endTraps(from int) {
 func (p *parser) readTrap(text string, inPipe bool) {
 	if q := p.evalText(text, inPipe); q != nil && q.err {
 		p.res.over = true
+	}
+}
+
+// shellStart is where, in the log of changes, the shell the parser is in began:
+// -1 for the shell itself, or the length of the log where the innermost
+// subshell (a ( … ), a $( … ), a call in a pipeline) began.
+func (p *parser) shellStart() int {
+	from := -1
+	if k := p.last[kSub]; k > 0 {
+		from = p.frames[k-1].undoAt
+		for i := len(p.fnScopes) - 1; i >= 0; i-- {
+			if sc := p.fnScopes[i]; sc.iso && sc.base > k-1 {
+				return sc.undoAt // the call is inside the subshell
+			}
+		}
+		return from
+	}
+	for i := len(p.fnScopes) - 1; i >= 0; i-- {
+		if p.fnScopes[i].iso {
+			return p.fnScopes[i].undoAt
+		}
+	}
+	return from
+}
+
+// exitHere runs the EXIT trap of the shell where an exit is read, in the state
+// there; one that surely runs ends the trap (D121). A subshell has only the trap
+// it set.
+func (p *parser) exitHere() {
+	r := p.res
+	if r.muted > 0 || r.sigRead > 0 || r.probing > 0 {
+		return
+	}
+	trap := ""
+	if from := p.shellStart(); from < 0 {
+		trap = r.exitTrap
+	} else {
+		for i := min(from, len(r.undo)); i < len(r.undo); i++ {
+			if r.undo[i].kind == uTrap || r.undo[i].kind == uTrapRead {
+				trap = r.exitTrap
+				break
+			}
+		}
+	}
+	if trap == "" {
+		return
+	}
+	dir, ok, alts := p.dir, p.dirOK, p.alts
+	certain := false // the exit is reached: it follows a cd that fails
+	if f := p.flow; f.saved && f.preOK {
+		// cd D || exit: the cd failed, and the shell is where it was.
+		if l := len(p.frames); l == f.depth || l == f.depth+1 && p.frames[l-1].kind == kGroup {
+			p.dir, p.dirOK, p.alts = f.pre, true, nil
+			certain = true
+		}
+	}
+	text, t0 := trap, len(r.touches)
+	switch {
+	case strings.HasPrefix(trap, strTrap):
+		text = trap[len(strTrap):]
+		p.readSig(text)
+	case r.fns[trap]:
+		p.readSig(text) // the function is called as the command of its name
+	}
+	p.dir, p.dirOK, p.alts = dir, ok, alts
+	if certain || !p.maybeSkipped() {
+		r.setExitTrap("") // it ran: not again at the end
+		return
+	}
+	// The exit may not be reached: the trap runs here or at the end, and what it
+	// writes there must not depend on what changed between.
+	s := sigTrap{sigs: []string{"EXIT@" + strconv.Itoa(len(r.sigTraps))}, text: text, gen: r.gen, moves: r.moves}
+	s.set = slices.Clone(r.touches[min(t0, len(r.touches)):])
+	r.undo = append(r.undo, undo{kind: uSig, n: len(r.sigTraps)})
+	r.sigTraps = append(r.sigTraps, s)
+}
+
+// execTrap is exec of a command: the shell is replaced, and its EXIT trap does not run.
+func (p *parser) execTrap(words []word) {
+	i := 0
+	for i < len(words) && words[i].assign != "" {
+		i++
+	}
+	if i >= len(words) || name(words[i]) != "exec" {
+		return
+	}
+	for i++; i < len(words); i++ {
+		switch t := words[i].text; {
+		case words[i].dynamic:
+			return
+		case t == "-a":
+			i++
+		case t == "-c" || t == "-l" || t == "--":
+		default:
+			if !p.maybeSkipped() {
+				p.res.setExitTrap("")
+			}
+			return
+		}
+	}
+}
+
+// failedCd puts the folder where the shell is when the last cd failed, as
+// the end of the shell or of a subshell finds it: the parser keeps the folder the
+// cd named, where what follows && runs.
+func (p *parser) failedCd() {
+	if f := p.flow; f.failed && !f.armed {
+		if f.preOK {
+			p.dir, p.dirOK, p.alts = f.pre, true, nil
+		} else {
+			p.lost()
+		}
 	}
 }

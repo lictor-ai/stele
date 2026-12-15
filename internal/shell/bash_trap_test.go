@@ -57,7 +57,10 @@ func TestBashTrapString(t *testing.T) {
 		{"trap '' EXIT", `trap 'echo > t' EXIT; trap '' EXIT; echo > a`, false, []string{"a"}},
 		{"trap EXIT resets it", `trap 'echo > t' EXIT; trap EXIT; echo > a`, false, []string{"a"}},
 		{"signal 0 is EXIT", `trap 'echo > t' 0; cd exists`, false, []string{"exists/t"}},
-		{"SIGEXIT", `trap 'echo > t' SIGEXIT; cd exists`, false, []string{"exists/t"}},
+		{"SIGEXIT is not a signal", `trap 'echo > t' SIGEXIT; cd exists`, false, nil},
+		{"sigexit is not a signal", `trap 'echo > t' sigexit; cd exists`, false, nil},
+		{"-- after the action is not a signal", `trap 'echo > t' -- EXIT; cd exists`, false, []string{"exists/t"}},
+		{"EXIT in lower case", `trap 'echo > t' exit; cd exists`, false, []string{"exists/t"}},
 		{"trap --", `trap -- 'echo > t' EXIT; cd exists`, false, []string{"exists/t"}},
 		{"trap -p lists", `trap 'echo > t' EXIT; trap -p EXIT; cd exists`, false, []string{"exists/t"}},
 		{"a trap that writes nothing", `trap 'echo hi' EXIT; echo > a`, false, []string{"a"}},
@@ -106,7 +109,6 @@ func TestBashTrapUnreadable(t *testing.T) {
 	runTrapCases(t, []trapCase{
 		{"a dynamic action", `trap "$CMD" EXIT; echo > a`, true, nil},
 		{"a substitution", `trap "$(f)" EXIT`, true, nil},
-		{"a variable of an unknown value inside", `trap "echo > $D/t" EXIT`, true, nil},
 		{"a dynamic action for INT", `trap "$CMD" INT`, true, nil},
 		{"unparsable", `trap 'echo "x' EXIT`, true, nil},
 		{"a dynamic action in a pipeline", `echo | trap "$CMD" EXIT`, true, nil},
@@ -185,5 +187,86 @@ func TestBashTrapAliasCommon(t *testing.T) {
 		{"gco", "alias gco='git checkout'\ngco main", false, nil},
 		{"alias for a path of tools", "alias ..='cd ..'\nls", false, nil},
 		{"an alias that is never used", "alias rm='rm -i'\necho hi", false, nil},
+	})
+}
+
+// An exit runs the EXIT trap where it is, in the state there, and what follows
+// it does not run (D121). Expected values checked with Git Bash 5.2.
+func TestBashTrapExit(t *testing.T) {
+	runTrapCases(t, []trapCase{
+		{"the folder at the exit", `trap 'echo > t' EXIT; cd exists; exit; cd ..`, false, []string{"exists/t"}},
+		{"exit 0", `trap 'echo > t' EXIT; cd exists; exit 0; cd ..`, false, []string{"exists/t"}},
+		{"a variable at the exit", `trap 'echo > $X/t' EXIT; X=exists; exit; X=docs`, false, []string{"exists/t"}},
+		{"a variable at the exit, set before", `X=docs; trap 'echo > $X/t' EXIT; X=exists; exit 0; X=docs`, false, []string{"exists/t"}},
+		{"in a function", `f() { cd exists; exit; }; trap 'echo > t' EXIT; f; cd ..`, false, []string{"exists/t"}},
+		{"after &&", `trap 'echo > t' EXIT; cd exists && exit; cd docs`, true, []string{"exists/t"}},
+		{"in a branch", `trap 'echo > t' EXIT; cd exists; if true; then exit; fi; cd ..`, true, nil},
+		{"in a guard", `trap 'echo > t' EXIT; cd exists; test -f nofile || exit 1; cd ..`, true, nil},
+		{"in a subshell, its own trap", `(trap 'echo > t' EXIT; cd exists; exit; cd ..)`, false, []string{"exists/t"}},
+		{"in a subshell, the shell's is not run", `trap 'echo > t' EXIT; (cd exists; exit); cd docs`, false, []string{"docs/t"}},
+		{"in a nested subshell", `(trap 'echo > t' EXIT; cd exists; (cd ../docs; exit); cd ..)`, false, []string{"t"}},
+		{"in a substitution", `trap 'echo > t' EXIT; X=$(cd exists; exit 0); echo > a`, false, []string{"a", "t"}},
+		{"in a bash -c", `trap 'echo > t' EXIT; bash -c 'cd exists; exit'; cd docs`, false, []string{"docs/t"}},
+		{"in a trap string for a signal", `trap 'echo > t' EXIT; trap 'exit 1' INT; cd exists`, false, []string{"exists/t"}},
+		{"exec of a command ends the shell", `trap 'echo > t' EXIT; cd exists; exec true; cd ..`, false, nil},
+		{"exec with a redirection does not", `trap 'echo > t' EXIT; cd exists; exec >log; cd ..`, false, []string{"exists/log", "t"}},
+		{"a cd that failed, at the end", `trap 'echo > t' EXIT; cd nothere`, false, []string{"t"}},
+		{"a cd that failed, in a subshell", `(trap 'echo > t' EXIT; cd nothere)`, false, []string{"t"}},
+		{"a cd that failed, then exit", `trap 'rm -rf build' EXIT; cd nothere || exit 1`, false, []string{"build"}},
+		{"a cd that succeeded, then exit", `trap 'rm -rf build' EXIT; cd exists || exit 1; make`, false, []string{"exists/build"}},
+		{"set -e", `set -e; trap 'echo > t' EXIT; cd exists; false; cd ..`, true, nil},
+		{"set -e, an absolute path", `set -e; trap 'rm -rf {ROOT}/z' EXIT; cd exists; make`, false, []string{"z"}},
+		{"set -o errexit", `set -o errexit; trap 'echo > t' EXIT; cd exists`, true, nil},
+		{"bash -e", `bash -e -c "trap 'echo > t' EXIT; cd exists"`, true, []string{"exists/t", "t"}},
+		{"a trap for another signal and one for EXIT", `trap 'echo > t' EXIT; trap 'exit 1' INT TERM; cd exists; make`, false, []string{"exists/t"}},
+	})
+}
+
+// A trap for a signal may run between any two commands: it asks when what it
+// writes depends on the folder or a variable that changed after it was set,
+// whatever the state in between (D121).
+func TestBashTrapSignalStates(t *testing.T) {
+	runTrapCases(t, []trapCase{
+		{"the folder changes and back", `trap 'echo > t' ERR; cd exists; false; cd ..`, true, nil},
+		{"a variable changes and back", `X=a; trap 'echo > $X/t' ERR; X=exists; false; X=a`, true, nil},
+		{"an absolute path does not depend on it", `trap 'rm -f {ROOT}/x' ERR; cd exists; false; cd ..`, false, []string{"x"}},
+		{"an absolute path and a variable", `trap 'rm -f {ROOT}/$X' ERR; X=a; cd exists`, true, nil},
+		{"DEBUG", `trap 'echo > t' DEBUG; cd exists; cd ..`, true, nil},
+		{"RETURN", `trap 'echo > t' RETURN; f() { cd exists; }; f; cd ..`, true, nil},
+		{"a trap that sets a trap does not set it", `trap "trap 'echo > t' EXIT" INT; echo > a`, false, []string{"a"}},
+		{"a trap that exits does not run the EXIT trap twice", `trap 'echo > u' EXIT; trap 'exit 1' INT; cd exists`, false, []string{"exists/u"}},
+	})
+}
+
+// A trap in double quotes that holds only plain variables is read as the string
+// it is, as the single-quoted form is (D121).
+func TestBashTrapDoubleQuoted(t *testing.T) {
+	realFolders(t)
+	for _, tt := range []struct {
+		name, command string
+		over          bool
+		unknown       int
+	}{
+		{"a pid", `./server & PID=$!; trap "kill $PID" EXIT; curl localhost`, false, 0},
+		{"$$", `trap "rm -f /tmp/x.$$" EXIT; make`, false, 1},
+		{"a variable of an unknown value", `TMP=$(mktemp -d); trap "rm -rf $TMP" EXIT; go build -o "$TMP/bin" .`, false, 1},
+		{"in braces", `D=$(f); trap "rm -rf ${D}/x" EXIT`, false, 1},
+		{"the whole action is a variable", `trap "$CMD" EXIT`, true, 0},
+		{"it begins with one", `trap "${CMD} x" EXIT`, true, 0},
+		{"a substitution", `trap "rm $(f)" EXIT`, true, 0},
+		{"a backtick", "trap \"rm `f`\" EXIT", true, 0},
+		{"a positional parameter", `f() { trap "rm $1" EXIT; }; f x`, false, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r := Read(tt.command, cdRoot(t))
+			if r.Over != tt.over || !tt.over && r.Unknown != tt.unknown {
+				t.Errorf("Over = %v, Unknown = %d; want %v, %d", r.Over, r.Unknown, tt.over, tt.unknown)
+			}
+		})
+	}
+	// The known variables are put in where it is set.
+	runTrapCases(t, []trapCase{
+		{"a known one is read there", `X=docs; trap "echo > $X/t; rm \$X" EXIT; X=exists`, false, []string{"docs/t", "exists"}}, // an escaped one is read at the end
+		{"a known one and an unknown one", `X=docs; trap "echo > $X/t $U" EXIT; X=exists`, false, []string{"docs/t"}},
 	})
 }

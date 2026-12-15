@@ -237,6 +237,11 @@ type results struct {
 	aliasExp   int
 	aliasWork  int
 	aliasDepth int
+	aliasMemo  map[string]bool // what a probe of an alias found, by the value and the use (D121)
+	probing    int             // probes of an alias being read: they define nothing
+	probeFx    bool            // one defined something
+	errexit    bool            // the command may stop at a failing command: set -e (D121)
+	sigRead    int             // strings of traps for signals being read: an exit in them is not the shell's
 	aliasBusy  map[string]bool // the aliases being read for a probe, which their own value does not expand
 	fnsAny   bool // unset -f of a name stele could not read: any function may be gone
 	replayed int
@@ -299,6 +304,9 @@ func (r *results) globOpts() bool { return r.globOpt || r.ifs }
 // sources first, which may set IFS. bash takes no IFS from the environment.
 // A name an expansion builds is noted where the parser assigns or forgets it.
 func (r *results) readIFS(script string) {
+	if !r.errexit && errexitWord.MatchString(script) {
+		r.errexit = true
+	}
 	if s := joinLines(script); strings.Contains(s, "+B") || strings.Contains(s, "braceexpand") {
 		r.noBrace = true
 	}
@@ -328,6 +336,9 @@ func (r *results) bashEnv() {
 	}
 	if r.env("BASH_ENV") != "" {
 		r.ifs, r.ifsEnv = true, true
+	}
+	if strings.Contains(r.env("SHELLOPTS"), "errexit") {
+		r.errexit = true
 	}
 	if v := r.env("SHELLOPTS"); v != "" && !strings.Contains(v, "braceexpand") {
 		r.noBrace = true

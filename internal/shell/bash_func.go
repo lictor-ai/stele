@@ -74,6 +74,7 @@ type fnScope struct {
 	loopBase int // the loops open where the call began (D116)
 	locals []localVar
 	seen   map[string]bool
+	iso    bool // the call runs in a subshell
 }
 
 type localVar struct {
@@ -317,7 +318,7 @@ func (p *parser) callFn(fd *fnDef, inPipe bool, call []word) {
 		f.cond = p.frames[l-1].cond
 	}
 	p.bodies = append(p.bodies, body{braces: noBody})
-	p.fnScopes = append(p.fnScopes, fnScope{base: len(p.frames), dir: dir, dirOK: ok, alts: alts, old: old, stk: stk, undoAt: undoAt, loopBase: len(r.loops)})
+	p.fnScopes = append(p.fnScopes, fnScope{base: len(p.frames), dir: dir, dirOK: ok, alts: alts, old: old, stk: stk, undoAt: undoAt, loopBase: len(r.loops), iso: isolated})
 	args := p.args
 	p.args = call
 	if fd.shifts && call != nil {
@@ -644,7 +645,8 @@ func (p *parser) trapFns(args []word, inPipe bool) {
 		switch t := strings.ToUpper(g.text); {
 		case g.dynamic:
 			exit, other = true, true
-		case t == "EXIT" || t == "0" || t == "SIGEXIT":
+		case g.text == "--":
+		case t == "EXIT" || t == "0":
 			exit = true
 		default:
 			other = true

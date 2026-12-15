@@ -29,6 +29,9 @@ type cdFlow struct {
 	// the commands were in and not others: only they go on after an exit.
 	went  []string
 	split bool
+	// pre is the folder before the cd, the one the shell is in when it fails.
+	pre   string
+	preOK bool
 }
 
 // missing reports whether the folder is not known because a cd failed.

@@ -2,6 +2,7 @@ package shell
 
 import (
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -137,6 +138,10 @@ func (r *results) maybeAlias(name string, d *aliasDef) {
 // aliasCmd reads alias [-p] [NAME[=VALUE]…].
 func (p *parser) aliasCmd(args []word, inPipe bool) {
 	r := p.res
+	if r.probing > 0 {
+		r.probeFx = true // read to be thrown away: it would define something
+		return
+	}
 	if inPipe || p.piped || r.muted > 0 {
 		return // a subshell's: gone when it ends; a body's: made when it is called
 	}
@@ -190,6 +195,10 @@ func aliasWordSplit(a word) (name, val string, ok bool) {
 // unalias reads unalias [-a] NAME….
 func (p *parser) unalias(args []word, inPipe bool) {
 	r := p.res
+	if r.probing > 0 {
+		r.probeFx = true // read to be thrown away: it would define something
+		return
+	}
 	if inPipe || p.piped || r.muted > 0 {
 		return
 	}
@@ -236,6 +245,10 @@ func (p *parser) aliasGone(name string, all bool) {
 // shoptAliases reads shopt [-s|-u] expand_aliases.
 func (p *parser) shoptAliases(args []word, inPipe bool) {
 	r := p.res
+	if r.probing > 0 {
+		r.probeFx = true // read to be thrown away: it would define something
+		return
+	}
 	if inPipe || p.piped || r.muted > 0 {
 		return
 	}
@@ -314,8 +327,9 @@ func (p *parser) aliasWord(w word, c *command) bool {
 		if act != nil {
 			defs = append(slices.Clone(maybe), act)
 		}
+		rest, rok := commandRest(p.src, p.i)
 		for _, d := range defs {
-			if !p.aliasHarmless(name, d) {
+			if !rok || !p.aliasHarmless(name, d, rest) {
 				p.askHere()
 				return false
 			}
@@ -326,11 +340,13 @@ func (p *parser) aliasWord(w word, c *command) bool {
 		p.askHere()
 		return false
 	}
-	if p.aliasHarmless(name, act) {
-		return false
-	}
 	if r.aliasMode == aliasUnknown {
-		r.over = true // as the alias, or as the command of that name
+		// As the alias, or as the command of that name: the same only when this use,
+		// the value and the words after it, writes nothing and moves nothing.
+		if rest, ok := commandRest(p.src, p.i); ok && p.aliasHarmless(name, act, rest) {
+			return false
+		}
+		r.over = true
 	}
 	return p.splice(name, act, start)
 }
@@ -393,11 +409,71 @@ var aliasNames = map[string]bool{
 	"bash": true, "sh": true, "zsh": true, "dash": true, "ksh": true, "eval": true,
 }
 
-// aliasHarmless reports whether the alias name = d is read the same whether the
-// shell expands it or not: a name stele does not read as a command, and a value
-// that, read with one operand added, writes nothing, changes no folder or
-// variable and asks nothing.
-func (p *parser) aliasHarmless(name string, d *aliasDef) bool {
+// commandRest is the text of the simple command that starts at i, up to its end:
+// a ; & && | or newline, or the ) that closes a subshell it is in. ok is false when
+// a quote or a substitution is not closed.
+func commandRest(s string, i int) (string, bool) {
+	depth := 0
+	for j := i; j < len(s); j++ {
+		switch s[j] {
+		case '\\':
+			j++
+		case '\'':
+			k := strings.IndexByte(s[j+1:], '\'')
+			if k < 0 {
+				return s[i:], false
+			}
+			j += k + 1
+		case '"':
+			for j++; j < len(s) && s[j] != '"'; j++ {
+				if s[j] == '\\' {
+					j++
+				}
+			}
+			if j >= len(s) {
+				return s[i:], false
+			}
+		case '`':
+			k := strings.IndexByte(s[j+1:], '`')
+			if k < 0 {
+				return s[i:], false
+			}
+			j += k + 1
+		case '$':
+			if j+1 < len(s) && s[j+1] == '(' {
+				depth++
+				j++
+			}
+		case '(':
+			depth++
+		case ')':
+			if depth == 0 {
+				return s[i:j], true
+			}
+			depth--
+		case ';', '\n', '|':
+			if depth == 0 {
+				return s[i:j], true
+			}
+		case '&':
+			if depth == 0 && !(j > 0 && (s[j-1] == '>' || s[j-1] == '<')) && !(j+1 < len(s) && s[j+1] == '>') {
+				return s[i:j], true
+			}
+		case '#':
+			if depth == 0 && j > 0 && (s[j-1] == ' ' || s[j-1] == '\t') {
+				return s[i:j], true
+			}
+		}
+	}
+	return s[i:], true
+}
+
+// aliasHarmless reports whether a use of the alias name = d is read the same
+// whether the shell expands it or not: the name is not one stele reads itself,
+// and the value with the words of the use after it, read and thrown away, writes
+// nothing, changes no folder, variable, function, trap or alias and does not ask.
+// rest is the use's words and redirections, up to the end of the command.
+func (p *parser) aliasHarmless(name string, d *aliasDef, rest string) bool {
 	r := p.res
 	if !d.ok || d.blank {
 		return false
@@ -405,7 +481,17 @@ func (p *parser) aliasHarmless(name string, d *aliasDef) bool {
 	if shellBuiltins[name] || aliasNames[name] || xargsWrites[name] || wrappers[name] != nil || r.fns[name] || r.aliasDepth >= 4 || r.aliasBusy[name] {
 		return false
 	}
-	if !r.reread(len(d.val) + 4) {
+	key := ""
+	if len(d.val)+len(rest) < 512 {
+		key = strings.Join([]string{d.val, rest, p.dir, strconv.FormatBool(p.dirOK), strings.Join(p.alts, "\x00"), strconv.Itoa(r.gen), strconv.Itoa(len(r.fns)), strconv.FormatBool(r.fnsAny), strconv.Itoa(r.moves)}, "\x01")
+		if v, ok := r.aliasMemo[key]; ok {
+			return v
+		}
+	}
+	text := d.val + rest
+	r.nested += len(text) + 16 // charged by its length: a probe of an alias is small, and often again
+	if r.nested > maxNested {
+		r.over = true
 		return false
 	}
 	if r.aliasBusy == nil {
@@ -413,18 +499,29 @@ func (p *parser) aliasHarmless(name string, d *aliasDef) bool {
 	}
 	r.aliasBusy[name] = true
 	r.aliasDepth++
-	defer func() {
-		delete(r.aliasBusy, name)
-		r.aliasDepth--
-	}()
+	r.probing++
 	s := p.probeStart()
 	over, gen, exit, sigs, q := r.over, r.gen, r.exitTrap, len(r.sigTraps), len(r.aliasQ)
-	pr := p.evalBuilt(d.val+" X", true)
-	effects := pr == nil || pr.err || r.over != over || r.gen != gen || r.exitTrap != exit || len(r.sigTraps) != sigs || len(r.aliasQ) != q ||
+	ifs, ifsEnv, globOpt, noBrace, errexit, fx := r.ifs, r.ifsEnv, r.globOpt, r.noBrace, r.errexit, r.probeFx
+	r.probeFx = false
+	moves := r.moves
+	pr := p.evalBuilt(text, true)
+	effects := pr == nil || pr.err || r.over != over || r.gen != gen || r.exitTrap != exit || len(r.sigTraps) != sigs || len(r.aliasQ) != q || r.probeFx ||
 		r.wrote != s.wrote || r.unknown != s.unknown || r.mutedAsk != s.ask || r.touchFull != s.touchFull ||
 		pr.dir != p.dir || pr.dirOK != p.dirOK || !slices.Equal(pr.alts, p.alts)
 	p.probeEnd(s)
+	r.gen, r.moves = gen, moves // nothing changed
 	r.over = over
+	r.ifs, r.ifsEnv, r.globOpt, r.noBrace, r.errexit, r.probeFx = ifs, ifsEnv, globOpt, noBrace, errexit, fx
+	r.probing--
+	delete(r.aliasBusy, name)
+	r.aliasDepth--
+	if key != "" && len(r.aliasMemo) < 256 {
+		if r.aliasMemo == nil {
+			r.aliasMemo = map[string]bool{}
+		}
+		r.aliasMemo[key] = !effects
+	}
 	return !effects
 }
 
