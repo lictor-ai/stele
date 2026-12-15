@@ -285,7 +285,7 @@ func TestTargets(t *testing.T) {
 		{command: "time -ptee f", want: nil},
 		{command: "time --tee f", want: nil},
 		{command: "time -v tee f", want: nil},
-		{command: "/usr/bin/time -o log -f %e tee f", want: []Target{at("f", T)}},
+		{command: "/usr/bin/time -o log -f %e tee f", want: []Target{at("log", R), at("f", T)}},
 
 		// A case pattern's ) closes nothing. The branch's cd may not run.
 		{command: "(case x in a) cd sub;; (b) true;; esac; echo > in.go); echo > out.go", want: []Target{at("sub/in.go", R), at("in.go", R), at("out.go", R)}}, // the arm may not run (D111)

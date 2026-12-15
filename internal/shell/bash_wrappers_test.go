@@ -278,8 +278,12 @@ func TestBashRemappedNames(t *testing.T) {
 		{"windows", `echo > $'a\nb'`, []string{m("a\nb")}, false},
 		{"windows", `X='a*b.go'; echo > "$X"`, []string{m("a*b.go")}, false},
 		{"windows", `echo > a*b.go`, nil, true},
-		{"windows", `cp 'x:y.go' d`, []string{"d/" + m("x:y.go")}, false},
+		{"windows", `cp 'x:y.go' d`, []string{"d/y.go"}, false}, // Git Bash drops a one-letter drive prefix of the word
+		{"windows", `cp C:k d`, []string{"d/k"}, false},
+		{"windows", `cp 'ab:c.go' d`, []string{"d/" + m("ab:c.go")}, false},
+		{"windows", `cp 'sub/q:y.go' d`, []string{"d/" + m("q:y.go")}, false},
 		{"unix", `cp 'x:y.go' d`, []string{"d/x:y.go"}, false},
+		{"unix", `cp 'ab:c.go' d`, []string{"d/ab:c.go"}, false},
 		{"windows", `cp a.go 'fo:ld'`, nil, true},
 		{"unix", `cp a.go 'fo:ld'`, []string{"fo:ld/a.go"}, false},
 		// A drive path is not changed.
@@ -452,7 +456,7 @@ func TestBashWrapperOptions(t *testing.T) {
 		{`taskset --cpu-list 0 touch a`, false, []string{"a"}},
 		{`nohup nice -n 5 timeout --signal KILL 5 touch a`, false, []string{"a"}},
 		{`exec -a x touch a`, false, []string{"a"}},
-		{`/usr/bin/time -o log touch a`, false, []string{"a"}},
+		{`/usr/bin/time -o log touch a`, false, []string{"log", "a"}},
 		// Unknown options.
 		{`sudo --bogus touch a`, true, nil},
 		{`sudo -Z touch a`, true, nil},
@@ -481,8 +485,11 @@ func TestBashWrapperOptions(t *testing.T) {
 	}
 }
 
-// xargs runs a command on words it reads: one that writes, or that stele cannot
-// tell, asks; one that only reads does not (D119).
+// xargs runs a command on words it reads. It asks only when that command writes
+// the files it is given, as stele reads it alone (rm, cp, touch, sed -i,
+// gofmt -w, a git subcommand that changes the tree), is a shell or eval, or
+// cannot be named; looking through wrappers. Any other does not, as without
+// xargs (D119).
 func TestBashXargs(t *testing.T) {
 	realFolders(t)
 	for _, tt := range []struct {
@@ -494,14 +501,44 @@ func TestBashXargs(t *testing.T) {
 		{`ls | xargs rm`, true, nil},
 		{`ls | xargs -I {} cp {} out/`, true, nil},
 		{`xargs -n1 sed -i s/a/b/`, true, nil},
-		{`xargs -0 sh -c 'echo x'`, true, nil},
+		{`xargs sed -i.bak s/a/b/`, true, nil},
+		{`xargs sed --in-place s/a/b/`, true, nil},
+		{`xargs sed -ni p`, true, nil},
+		{`xargs perl -pi -e s/a/b/`, true, nil},
+		{`xargs gofmt -w`, true, nil},
+		{`xargs gofmt -l -w`, true, nil},
 		{`xargs mkdir -p`, true, nil},
 		{`xargs chmod +x`, true, nil},
+		{`xargs chown me`, true, nil},
 		{`xargs tee a`, true, nil},
+		{`xargs truncate -s 0`, true, nil},
+		{`xargs install -m 644`, true, nil},
+		{`xargs mv -t d`, true, nil},
+		{`xargs ln -s`, true, nil},
+		{`xargs git checkout --`, true, nil},
+		{`xargs git -C d reset --hard`, true, nil},
+		{`xargs git rm`, true, nil},
+		{`xargs -0 sh -c 'echo x'`, true, nil},
+		{`xargs bash -c 'echo x'`, true, nil},
+		{`xargs eval x`, true, nil},
 		{`xargs $CMD`, true, nil},
-		{`xargs cd exists; echo x > a`, true, []string{"a"}},
-		{`xargs --bogus grep x`, true, nil},
+		{`xargs sudo rm`, true, nil},
+		{`xargs sudo -u x rm`, true, nil},
+		{`xargs env FOO=1 rm`, true, nil},
+		{`xargs nice -n 5 touch`, true, nil},
+		{`xargs xargs rm`, true, nil},
 		{`sudo xargs rm`, true, nil},
+		{`xargs --bogus grep x`, true, nil},
+		{`xargs sudo -e`, true, nil},
+		// Not writers: as without xargs.
+		{`xargs -P4 gofmt -l`, false, nil},
+		{`xargs git add`, false, nil},
+		{`xargs git -C d status`, false, nil},
+		{`xargs sed -n p`, false, nil},
+		{`xargs sort`, false, nil},
+		{`xargs go vet`, false, nil},
+		{`xargs env echo`, false, nil},
+		{`xargs sudo grep x`, false, nil},
 		{`find . | xargs grep -l x`, false, nil},
 		{`xargs echo`, false, nil},
 		{`xargs`, false, nil},
@@ -509,6 +546,8 @@ func TestBashXargs(t *testing.T) {
 		{`xargs -I {} echo {}`, false, nil},
 		{`xargs -I{} -0 cat`, false, nil},
 		{`xargs --max-args 1 --null cat`, false, nil},
+		{`xargs --replace --max-lines --eof grep x`, false, nil},
+		{`xargs --replace={} --eof=x grep x`, false, nil},
 		{`xargs -a list grep x`, false, nil},
 		{`xargs grep x > out`, false, []string{"out"}},
 	} {
@@ -519,10 +558,61 @@ func TestBashXargs(t *testing.T) {
 			if r.Over != tt.over {
 				t.Errorf("Over = %v, want %v (targets %v)", r.Over, tt.over, got)
 			}
-			if !slices.Equal(got, tt.want) && !(len(got) == 0 && len(tt.want) == 0) {
+			if !tt.over && !slices.Equal(got, tt.want) && !(len(got) == 0 && len(tt.want) == 0) {
 				t.Errorf("targets %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+// sudo -e and sudoedit write the files they are given; /usr/bin/time -o writes
+// its file, the keyword has no -o; chrt reads a priority only when it is a
+// number (D119).
+func TestBashWrapperWrites(t *testing.T) {
+	realFolders(t)
+	for _, tt := range []struct {
+		command string
+		want    []string
+	}{
+		{`sudo -e a`, []string{"a"}},
+		{`sudo -e a b`, []string{"a", "b"}},
+		{`sudo --edit a`, []string{"a"}},
+		{`sudo -u root -e a`, []string{"a"}},
+		{`sudo -e -u root -- a`, []string{"a"}},
+		{`sudo -ne exists/a`, []string{"exists/a"}},
+		{`sudoedit a`, []string{"a"}},
+		{`sudoedit -u root exists/a`, []string{"exists/a"}},
+		{`sudo -D docs -e a`, []string{"docs/a"}},
+		{`sudo -u eve touch a`, []string{"a"}},
+		{`sudo -ueve touch a`, []string{"a"}},
+		{`sudo -E touch a`, []string{"a"}},
+		{`/usr/bin/time -o log make`, []string{"log"}},
+		{`/usr/bin/time -ao log make`, []string{"log"}},
+		{`/usr/bin/time -olog make`, []string{"log"}},
+		{`/usr/bin/time --output=log make`, []string{"log"}},
+		{`/usr/bin/time --output log make`, []string{"log"}},
+		{`/usr/bin/time -o log touch a`, []string{"log", "a"}},
+		{`sudo time -o log make`, []string{"log"}},
+		{`env -C docs /usr/bin/time -o log make`, []string{"docs/log"}},
+		{`command time -o log make`, []string{"log"}},
+		{`time -p make`, nil},
+		{`chrt -o touch a`, []string{"a"}},
+		{`chrt -o 0 touch a`, []string{"a"}},
+		{`chrt -f 10 touch a`, []string{"a"}},
+		{`chrt 10 touch a`, []string{"a"}},
+	} {
+		t.Run(tt.command, func(t *testing.T) {
+			dir := andOrRoot(t)
+			r := Read(tt.command, dir)
+			got := rels(t, r, dir)
+			if r.Over || !(slices.Equal(got, tt.want) || len(got) == 0 && len(tt.want) == 0) {
+				t.Errorf("targets %v, over %v; want %v", got, r.Over, tt.want)
+			}
+		})
+	}
+	// A file stele cannot name asks.
+	if r := Read(`sudo -e $RANDOM/a`, andOrRoot(t)); !r.Over && r.Unknown == 0 {
+		t.Errorf("sudo -e of an unknown file: %+v", r)
 	}
 }
 

@@ -1652,6 +1652,9 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 		p.chdirInner(chdirs)
 		inPipe = true
 	}
+	for _, o := range wr.outs {
+		p.add(o, Redirect)
+	}
 	p.useDepsAs(words[0], true) // a command named by a variable, and the options that decide what a command writes (D116)
 	for _, a := range words[1:] {
 		if strings.HasPrefix(a.text, "-") {
@@ -1772,6 +1775,10 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 			}
 		}
 		p.trapFns(args, inPipe)
+	case editWord:
+		for _, a := range args {
+			p.add(a, Tee)
+		}
 	case "tee":
 		for _, a := range operands(args, nil) {
 			p.add(a, Tee)
@@ -2035,15 +2042,15 @@ func (p *parser) unwrap(words []word) (_ []word, wr wrapping) {
 			}
 			// What it runs gets its words from the input: a command that writes,
 			// or that stele cannot tell, is not read (D119).
-			if len(words) > 0 && (words[0].dynamic || words[0].synth || !xargsReadOnly[name(words[0])]) {
-				p.res.over = true
-			}
+			p.xargsRuns(words)
 			return end(nil)
 		case wrappers[name(w)] != nil:
 			takes := wrappers[name(w)]
 			wn := name(w)
 			words, wr.wrapped = words[1:], true
-			if externalWrapper(w, fresh) {
+			ext := externalWrapper(w, fresh)
+			edit := wn == "sudoedit"
+			if ext {
 				wr.external = true
 			}
 			fresh = false
@@ -2097,6 +2104,17 @@ func (p *parser) unwrap(words []word) (_ []word, wr wrapping) {
 					words = words[n:]
 					continue
 				}
+				if wn == "time" && ext {
+					// /usr/bin/time -o FILE writes FILE; the keyword has no -o.
+					if d, n, ok := valueOpt(o, words, takes, "-o", "output", 1); ok {
+						wr.outs = append(wr.outs, d)
+						words = words[n:]
+						continue
+					}
+				}
+				if (wn == "sudo" || wn == "sudoedit") && (wn == "sudoedit" || editOpt(opt, takes)) {
+					edit = true
+				}
 				n, ok := skipOpt(wn, opt, words)
 				if !ok {
 					// An option stele does not know: where the command starts is not known.
@@ -2105,6 +2123,10 @@ func (p *parser) unwrap(words []word) (_ []word, wr wrapping) {
 					return end(nil)
 				}
 				words = words[n:]
+			}
+			if edit {
+				// sudo -e FILE and sudoedit FILE write the files: read as such (D119).
+				return end(append([]word{{raw: editWord, text: editWord}}, words...))
 			}
 			if noRun {
 				return end(nil)
@@ -2121,6 +2143,9 @@ func (p *parser) unwrap(words []word) (_ []word, wr wrapping) {
 			}
 			// timeout DURATION cmd: the duration is not the command.
 			n := positional[wn]
+			if wn == "chrt" && !(len(words) > 0 && isInt(words[0].text)) {
+				n = 0 // chrt -o touch a: no priority, and touch is the command
+			}
 			if cpu {
 				n = 0
 			}
@@ -2143,6 +2168,7 @@ type wrapping struct {
 	external bool
 	chdirs   []word // env -C and sudo -D (D114)
 	chroots  []word // sudo -R and --chroot (D119)
+	outs     []word // the file external time -o writes (D119)
 }
 
 // maxSplit caps the env -S strings read in one command.

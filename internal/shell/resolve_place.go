@@ -63,11 +63,16 @@ func (p *parser) jail(ws []word) string {
 	return to
 }
 
-// baseName is the last part of the path n: filepath.Base reads the x: of
-// x:y.go as a drive on Windows, where Git Bash names the file xy.go (#279).
+// baseName is the last part of the path n. Git Bash's cp drops a leading
+// one-letter X: of the written name, as a drive (cp q:y.go d is d/y.go, cp
+// C:k d is d/k), but only at the start of the word: cp sub/q:y.go d is
+// d/q:y.go, which resolve maps, and ab:c.go keeps its colon too (#279).
 func baseName(n string) string {
 	if windows {
 		n = strings.ReplaceAll(n, `\`, "/")
+		if len(n) >= 2 && letter(n[0]) && n[1] == ':' {
+			n = n[2:]
+		}
 	}
 	return path.Base(n)
 }

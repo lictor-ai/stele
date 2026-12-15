@@ -443,8 +443,7 @@ func TestUnmatchedGlob(t *testing.T) {
 		{os: "windows", command: "rm -rf dist/*"},
 		{os: "windows", command: "sed -i s/a/b/ *.go"},
 		{os: "windows", command: "perl -pi -e s/a/b/ *.go"},
-		{os: "windows", command: "cp a *.go", over: true, loose: true}, // written as it is, \uF02A\r
-
+		{os: "windows", command: "cp a *.go", over: true, loose: true}, // written as it is: \uF02A
 		{os: "windows", command: "mkdir *.d", over: true},
 		{os: "windows", command: "shopt -s nullglob; rm *.go", over: true},
 		{os: "windows", command: "echo y > a?.go", over: true},

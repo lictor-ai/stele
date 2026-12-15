@@ -14,13 +14,16 @@ type wrapOpt struct {
 }
 
 const digits10 = "0123456789"
+var sudoOpts = wrapOpt{
+	val: "CDghpRrTtUu", flag: "AbBEeHiKklnPSsVv",
+	lval:  []string{"close-from", "chdir", "group", "host", "prompt", "chroot", "role", "command-timeout", "type", "other-user", "user"},
+	lflag: []string{"askpass", "background", "bell", "preserve-env", "edit", "set-home", "help", "login", "remove-timestamp", "reset-timestamp", "list", "non-interactive", "preserve-groups", "stdin", "shell", "validate", "version"},
+}
+
 
 var wrapOpts = map[string]wrapOpt{
-	"sudo": {
-		val: "CDghpRrTtUu", flag: "AbBEeHiKklnPSsVv",
-		lval:  []string{"close-from", "chdir", "group", "host", "prompt", "chroot", "role", "command-timeout", "type", "other-user", "user"},
-		lflag: []string{"askpass", "background", "bell", "preserve-env", "edit", "set-home", "help", "login", "remove-timestamp", "reset-timestamp", "list", "non-interactive", "preserve-groups", "stdin", "shell", "validate", "version"},
-	},
+	"sudo":     sudoOpts,
+	"sudoedit": sudoOpts,
 	"command": {flag: "pvV"},
 	"env": {
 		val: "uCSaP", flag: "i0v",
@@ -44,8 +47,8 @@ var wrapOpts = map[string]wrapOpt{
 	"taskset": {val: "c", flag: "apchV", lval: []string{"cpu-list"}, lflag: []string{"all-tasks", "pid", "help", "version"}},
 	"xargs": {
 		val: "adEILnPsS", optv: "eil", flag: "0oprtxv",
-		lval:  []string{"arg-file", "delimiter", "max-args", "max-procs", "max-chars", "process-slot-var", "max-lines", "replace", "eof"},
-		lflag: []string{"null", "open-tty", "interactive", "no-run-if-empty", "verbose", "exit", "show-limits", "help", "version"},
+		lval:  []string{"arg-file", "delimiter", "max-args", "max-procs", "max-chars", "process-slot-var"},
+		lflag: []string{"null", "open-tty", "interactive", "no-run-if-empty", "verbose", "exit", "show-limits", "help", "version", "max-lines", "replace", "eof"}, // the last three take a value attached by =
 	},
 }
 
@@ -137,14 +140,6 @@ func skipOpt(wn, opt string, rest []word) (used int, ok bool) {
 	return 0, true
 }
 
-// xargsReadOnly are the commands xargs may run that write nothing.
-var xargsReadOnly = map[string]bool{
-	"echo": true, "printf": true, "head": true, "tail": true, "cut": true, "grep": true, "egrep": true,
-	"fgrep": true, "rg": true, "uniq": true, "wc": true, "cat": true, "ls": true, "test": true, "[": true,
-	"true": true, "false": true, "basename": true, "dirname": true, "stat": true, "file": true, "du": true,
-	"md5sum": true, "sha1sum": true, "sha256sum": true, "diff": true, "cmp": true, "realpath": true,
-	"readlink": true, "which": true, "tr": true,
-}
 
 // externalWrapper reports whether the wrapper w starts a program. command and
 // builtin are the shell's own, unless written as a path. time is the shell's
@@ -170,4 +165,97 @@ var shellBuiltins = map[string]bool{
 	"readarray": true, "printf": true, "wait": true, "getopts": true, "for": true,
 	"select": true, "let": true, "source": true, ".": true, "shift": true, "set": true,
 	"trap": true, "eval": true, "alias": true, "unalias": true, "hash": true, "shopt": true,
+}
+
+// editWord stands for the command word of sudo -e and sudoedit: the words after
+// it are files written (D119).
+const editWord = "\x00edit"
+
+// isInt reports whether s is a number of digits.
+func isInt(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// xargsWrites are the commands that write the files they are given, as stele
+// reads them when they stand alone.
+var xargsWrites = map[string]bool{
+	"rm": true, "cp": true, "mv": true, "ln": true, "touch": true, "mkdir": true, "tee": true,
+	"truncate": true, "install": true, "chmod": true, "chown": true, "chgrp": true,
+	"bash": true, "sh": true, "zsh": true, "dash": true, "ksh": true, "eval": true, editWord: true,
+}
+
+// gitWorktree are the git subcommands that change files of the working tree.
+var gitWorktree = map[string]bool{
+	"checkout": true, "switch": true, "restore": true, "reset": true, "clean": true, "apply": true,
+	"am": true, "pull": true, "merge": true, "rebase": true, "cherry-pick": true, "revert": true,
+	"stash": true, "mv": true, "rm": true, "init": true, "clone": true, "worktree": true, "submodule": true,
+}
+
+// xargsRuns reads the command xargs runs on words from its input. Its words are
+// not known, so it asks (Result.Over) only when the command writes the files it
+// is given as stele reads it alone, is a shell or eval, or is a command stele
+// cannot name: any other does not, as it does not without xargs (D119). The
+// wrappers before it are looked through.
+func (p *parser) xargsRuns(words []word) {
+	rest, _ := p.unwrap(words)
+	if len(rest) == 0 {
+		return
+	}
+	c := rest[0]
+	args := rest[1:]
+	n := name(c)
+	switch {
+	case c.dynamic || c.glob:
+		p.res.over = true
+	case xargsWrites[n]:
+		p.res.over = true
+	case n == "sed":
+		p.res.over = p.res.over || inPlaceArgs(args, 'i', "in-place")
+	case n == "perl":
+		p.res.over = p.res.over || inPlaceArgs(args, 'i', "")
+	case n == "gofmt" || n == "goimports":
+		p.res.over = p.res.over || inPlaceArgs(args, 'w', "")
+	case n == "git":
+		for i := 0; i < len(args); i++ {
+			t := args[i].text
+			switch {
+			case args[i].dynamic:
+				p.res.over = true
+				return
+			case t == "-C" || t == "-c":
+				i++
+			case strings.HasPrefix(t, "-"):
+			default:
+				p.res.over = p.res.over || gitWorktree[t]
+				return
+			}
+		}
+	}
+}
+
+// inPlaceArgs reports whether the options in args hold the short option c, in a
+// cluster or with a value attached (sed -i.bak, perl -pi), or the long one.
+func inPlaceArgs(args []word, c byte, long string) bool {
+	for _, a := range args {
+		t := a.text
+		switch {
+		case t == "--":
+			return false
+		case strings.HasPrefix(t, "--"):
+			if long != "" && strings.HasPrefix(t[2:], long) {
+				return true
+			}
+		case len(t) > 1 && t[0] == '-' && strings.IndexByte(t, c) > 0:
+			return true
+		}
+	}
+	return false
 }

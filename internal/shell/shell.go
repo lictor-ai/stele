@@ -16,7 +16,7 @@
 // and it hides only what follows a form stele does not know when bash does not.
 // (( is always read as arithmetic up to its )): what subshells written that way
 // write is not seen, and with no )) nothing after it is. shopt options are not
-// followed. xargs is Over unless its command only reads (D119).
+// followed. xargs is Over when its command writes its arguments (D119).
 package shell
 
 import (
