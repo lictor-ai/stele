@@ -1,6 +1,7 @@
 package shell
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -58,7 +59,7 @@ func (p *parser) positional(b *strings.Builder, w *word, n int, quoted bool) {
 		return
 	}
 	w.deps = append(w.deps, a.deps...)
-	w.expanded(b, v, quoted, false, p.splits(v))
+	w.expanded(b, v, quoted, false, p.splitsFor(w, v))
 }
 
 // argCount writes $#.
@@ -114,7 +115,7 @@ func (p *parser) braced(b *strings.Builder, w *word, name string, quoted bool) b
 				}
 			}
 			d := op[1:]
-			w.expanded(b, d, quoted, false, p.splits(d))
+			w.expanded(b, d, quoted, false, p.splitsFor(w, d))
 			return true
 		}
 		w.dynamic, w.param = true, true
@@ -184,6 +185,7 @@ func (p *parser) prefixAssign(w word) prefixVar {
 	v, had := p.vars[w.assign]
 	d, dh := p.dyn[w.assign]
 	s := prefixVar{name: w.assign, val: v, had: had, dyn: d, dynHad: dh}
+	p.res.pending = append(p.res.pending, w.assign)
 	p.res.quiet++ // a change only the command reads: nothing a loop read changed
 	p.prefixing = true
 	p.assign(w)
@@ -203,6 +205,10 @@ func (p *parser) putPrefix(vs []prefixVar) {
 	for i := len(vs) - 1; i >= 0; i-- {
 		v := vs[i]
 		p.res.frames++
+		if p.res.touched[v.name] {
+			p.forget(v.name) // exported or made global by what ran: its value is not the old one nor known
+			continue
+		}
 		if v.had {
 			p.setVar(v.name, v.val)
 		} else {
@@ -215,4 +221,79 @@ func (p *parser) putPrefix(vs []prefixVar) {
 		}
 		p.res.setAt[v.name] = p.res.seq
 	}
+}
+
+// maxArgWork caps the words of arguments "$@" and set -- copy, in all: a loop of
+// set -- "$@" x would copy a longer list each time. Past it the arguments are
+// not known and the command asks (D120).
+const maxArgWork = 1 << 18
+
+// chargeArgs counts n words of arguments copied. Past the cap it asks and makes
+// the arguments unknown, and reports false.
+func (p *parser) chargeArgs(n int) bool {
+	r := p.res
+	r.argWork += n + 1
+	if r.argWork > maxArgWork {
+		r.over = true
+		p.args = nil
+		return false
+	}
+	return true
+}
+
+// zeroOf is $0 of bash -c SCRIPT NAME ARG…, the NAME word, or nil when it is not
+// given (bash then uses its own name, which stele does not know).
+func zeroOf(rest []word) *word {
+	if len(rest) == 0 {
+		return nil
+	}
+	return &rest[0]
+}
+
+// zeroWord writes the value of $0.
+func (p *parser) zeroWord(b *strings.Builder, w *word, quoted bool) {
+	z := p.zero
+	if z == nil || z.glob || z.split || z.tilde || z.blind {
+		w.dynamic, w.param = true, true
+		return
+	}
+	if z.dynamic {
+		w.dynamic = true
+		w.param = w.param || z.param
+		return
+	}
+	v := z.text
+	if !p.res.expand(len(v)) {
+		w.dynamic = true
+		return
+	}
+	w.expanded(b, v, quoted, false, p.splitsFor(w, v))
+}
+
+// noteTouched notes that a command made the prefix-assigned variable n global or
+// exported it.
+func (r *results) noteTouched(n string) {
+	if r.touched == nil {
+		r.touched = map[string]bool{}
+	}
+	r.touched[n] = true
+}
+
+// keepNamed drops from saved the variables that args name, as export X,
+// export X=c, declare -x X and readonly X do: they keep the value the prefix
+// gave, or the one they set.
+func keepNamed(saved []prefixVar, args []word) []prefixVar {
+	if len(saved) == 0 {
+		return saved
+	}
+	var out []prefixVar
+	for _, v := range saved {
+		named := slices.ContainsFunc(args, func(a word) bool {
+			return a.assign == v.name || !a.dynamic && a.text == v.name
+		})
+		if !named {
+			out = append(out, v)
+		}
+	}
+	return out
 }

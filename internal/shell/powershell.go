@@ -2801,7 +2801,7 @@ func (p *psReader) nestedText(script string, bash bool) {
 		if p.cmdScript {
 			script = cmdAsBash(script, p.dir)
 		}
-		if !readBash(p.res, script, p.dir, p.dirOK, p.depth, map[string]bool{}, p.res.folded, []word{}) {
+		if !readBash(p.res, script, p.dir, p.dirOK, p.depth, map[string]bool{}, p.res.folded, nil, nil) {
 			p.res.unknown++
 			if p.cmdScript {
 				p.res.over = true // a script read as bash's that bash cannot read: not a path stele knows (D118)

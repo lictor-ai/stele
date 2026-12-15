@@ -64,6 +64,7 @@ type parser struct {
 	fnScopes  []fnScope
 	sawReturn bool
 	args      []word // the arguments of the function being read again, or of the command, nil when not known (D120)
+	zero      *word  // $0: the name word of bash -c SCRIPT NAME, nil when not known (D120)
 	prefixing bool   // a prefix assignment is being made, for the command that follows it (D120)
 	loopArgs  bool   // the command has a loop and a shift or set: its own arguments are not the same at each lap
 	defEnd    bool // a function's definition was just read: a redirection after it is run by each call (D115)
@@ -1381,7 +1382,10 @@ func (p *parser) dollar(b *strings.Builder, w *word, quoted bool, drop func()) {
 	case c == '#':
 		p.i++
 		p.argCount(b, w)
-	case strings.IndexByte("0?$!-", c) >= 0:
+	case c == '0':
+		p.i++
+		p.zeroWord(b, w, quoted)
+	case strings.IndexByte("?$!-", c) >= 0:
 		p.i++
 		w.dynamic = true
 	default:
@@ -1454,7 +1458,7 @@ func (p *parser) expand(b *strings.Builder, w *word, name string, quoted bool) {
 			w.dynamic = true
 			return
 		}
-		w.expanded(b, v, quoted, windows && !ok, p.splits(v))
+		w.expanded(b, v, quoted, windows && !ok, p.splitsFor(w, v))
 		return
 	case "OLDPWD":
 		w.dynamic = true
@@ -1496,18 +1500,26 @@ func (p *parser) expand(b *strings.Builder, w *word, name string, quoted bool) {
 		return
 	}
 	p.dep(w, name)
-	w.expanded(b, v, quoted, stand, p.splits(v))
+	w.expanded(b, v, quoted, stand, p.splitsFor(w, v))
 }
 
 // splits reports whether bash may split the value v of an unquoted expansion
 // into fields: v holds a character of IFS, or IFS is not known. IFS is followed
 // as a variable is: an assignment sets it, a subshell, a function's local and a
 // prefix assignment put it back, and what stele cannot follow makes it unknown
-// (D120). Where a loop may set it after an expansion it reads, and where the
+// (D120). A loop that sets it after an expansion read it asks (D116); where the
 // environment may set it, it is not known.
+func (p *parser) splitsFor(w *word, v string) bool {
+	if p.res.ifs {
+		p.dep(w, "IFS") // a loop that sets IFS after reading it here is read again (D116)
+	}
+	return p.splits(v)
+}
+
+// splits is splitsFor with no word to note the read in.
 func (p *parser) splits(v string) bool {
 	r := p.res
-	if r.ifsEnv || len(r.loops) > 0 && r.ifs || p.dyn["IFS"] {
+	if r.ifsEnv || p.dyn["IFS"] {
 		return true
 	}
 	ifs, ok := p.vars["IFS"]
@@ -1633,7 +1645,7 @@ func (p *parser) backtick(w *word) {
 		case c == '`':
 			p.i = j + 1
 			w.dynamic = true
-			q := &parser{src: inner.String(), res: p.res, vars: p.vars, dyn: p.dyn, fold: p.fold, dir: p.dir, dirOK: p.dirOK, alts: p.alts, depth: p.depth, since: p.since, args: p.args}
+			q := &parser{src: inner.String(), res: p.res, vars: p.vars, dyn: p.dyn, fold: p.fold, dir: p.dir, dirOK: p.dirOK, alts: p.alts, depth: p.depth, since: p.since, args: p.args, zero: p.zero}
 			undoAt := len(p.res.undo)
 			q.push(kSub)
 			q.list("")
@@ -1672,8 +1684,15 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 	for _, r := range c.redirs {
 		p.redirTarget(r)
 	}
+	pbase := len(p.res.pending)
 	words, wr := p.unwrap(c.words)
-	defer p.putPrefix(wr.saved)
+	defer func() {
+		p.putPrefix(wr.saved)
+		for _, n := range p.res.pending[pbase:] {
+			delete(p.res.touched, n)
+		}
+		p.res.pending = p.res.pending[:pbase]
+	}()
 	wrapped, chdirs := wr.wrapped, wr.chdirs
 	words = p.expandArgs(words)
 	for len(words) > 0 && words[0].text == "" && !words[0].dynamic && emptyExpansion(words[0].raw) {
@@ -1681,6 +1700,10 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 	}
 	if len(words) == 0 {
 		return
+	}
+	switch name(words[0]) {
+	case "export", "readonly", "declare", "typeset", "local":
+		wr.saved = keepNamed(wr.saved, words[1:]) // it names the variable: what it keeps or sets is not put back (D120)
 	}
 	if hidesWriter(words[0], words[1:]) {
 		p.askHere() // $CMD x.go, "$@", $1: it may be cp, tee or touch (D120)
@@ -1733,6 +1756,9 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 		// A call reads the body again here (D115). command and builtin skip
 		// functions, as do the others that run a program.
 		if fd, ok := p.callable(words[0]); ok && !wrapped {
+			if fd != nil && fd.loopID != 0 && fd.positional && slices.ContainsFunc(args, func(a word) bool { return a.dynamic }) {
+				fd = &fnDef{lost: true} // a loop's variable passed to a function defined in the loop: what it writes is not read (D120)
+			}
 			p.callFn(fd, inPipe, args)
 			if fd != nil && !fd.positional {
 				return
@@ -1943,7 +1969,7 @@ func (p *parser) nestedShell(s word, rest []word) {
 	for k := range p.dyn {
 		dyn[k] = true
 	}
-	if !readBash(p.res, s.text, p.dir, p.dirOK, p.depth, dyn, p.fold, argsAfter(rest)) {
+	if !readBash(p.res, s.text, p.dir, p.dirOK, p.depth, dyn, p.fold, argsAfter(rest), zeroOf(rest)) {
 		p.res.unknown++
 	}
 }
@@ -1952,7 +1978,7 @@ func (p *parser) nestedShell(s word, rest []word) {
 // reports whether it read the script whole, within the nesting budget. dyn
 // are the variables unknown in it; fold, the environment variables a
 // PowerShell command set, in lower case, unknown in any case.
-func readBash(res *results, script, dir string, dirOK bool, depth int, dyn, fold map[string]bool, args []word) bool {
+func readBash(res *results, script, dir string, dirOK bool, depth int, dyn, fold map[string]bool, args []word, zero *word) bool {
 	if !res.reread(len(script)) {
 		return false
 	}
@@ -1961,13 +1987,16 @@ func readBash(res *results, script, dir string, dirOK bool, depth int, dyn, fold
 		return false
 	}
 	res.bashEnv()
+	pending := res.pending
+	res.pending = nil // a shell of its own: the prefix assignments are not its variables
+	defer func() { res.pending = pending }()
 	// A PowerShell command around it that set BASH_ENV, or an environment
 	// variable it could not name, as Set-Item "env:$n", or named as no
 	// variable is, has set res.ifs (#224): results.fold notes it as the
 	// command sets it, not at each read, which costs the variables set times
 	// the scripts read.
 	res.readIFS(script)
-	q := &parser{src: script, res: res, vars: map[string]string{}, dyn: dyn, fold: fold, dir: dir, dirOK: dirOK, depth: depth, args: args}
+	q := &parser{src: script, res: res, vars: map[string]string{}, dyn: dyn, fold: fold, dir: dir, dirOK: dirOK, depth: depth, args: args, zero: zero}
 	q.loopArgs = loopWord.MatchString(script) && shiftWord.MatchString(script)
 	if q.loopArgs {
 		q.args = nil // a loop that shifts reads another argument at each lap (D120)
@@ -2045,7 +2074,7 @@ func (p *parser) eval(args []word, inPipe bool) {
 		return
 	}
 	p.res.readIFS(b.String())
-	q := &parser{src: b.String(), res: p.res, vars: p.vars, dyn: p.dyn, fold: p.fold, dir: p.dir, dirOK: p.dirOK, alts: p.alts, depth: p.depth, since: p.since, args: p.args, loopArgs: p.loopArgs}
+	q := &parser{src: b.String(), res: p.res, vars: p.vars, dyn: p.dyn, fold: p.fold, dir: p.dir, dirOK: p.dirOK, alts: p.alts, depth: p.depth, since: p.since, args: p.args, zero: p.zero, loopArgs: p.loopArgs}
 	if !inPipe {
 		// What it assigns in a body here is unknown at the body's end. Its
 		// list closes every frame it opens, so q.last ends as p.last began
@@ -2686,8 +2715,11 @@ func (p *parser) declare(cmd string, args []word, wrapped bool) {
 				n = t
 			}
 		}
-		if n != "" && local {
-			p.noteLocal(n) // a function's own variable: put back when it ends (D115)
+			if n != "" && local {
+				p.noteLocal(n) // a function's own variable: put back when it ends (D115)
+			}
+		if n != "" && !local && p.res.muted == 0 && slices.Contains(p.res.pending, n) {
+			p.res.noteTouched(n) // a prefix assignment's variable, made global or exported: not put back (D120)
 		}
 		switch {
 		case a.assign == "" && (a.dynamic || !a.plain()):
@@ -2712,6 +2744,9 @@ func (p *parser) declare(cmd string, args []word, wrapped bool) {
 		case a.assign != "":
 			p.assign(a)
 		case cmd == "local" || cmd == "declare" || cmd == "typeset":
+			if _, known := p.vars[n]; known && cmd != "local" && len(p.fnScopes) == 0 {
+				continue // declare -x X on a variable the shell has: its value stays (D120)
+			}
 			p.forget(n)
 		}
 	}

@@ -217,6 +217,9 @@ type results struct {
 	bodies   map[string]*fnDef
 	defs     []*fnDef
 	muted    int
+	pending  []string        // the variables of the prefix assignments of the commands being read (D120)
+	touched  map[string]bool // of those, the ones a command made global or exported (D120)
+	argWork  int  // words of arguments copied by "$@" and set --, in all, up to maxArgWork (D120)
 	mutedAsk bool // a body read where it is defined wrote to or ran a word made of its arguments (D120)
 	exitTrap string   // the function trap runs at the end, read again there
 	fnsAny   bool // unset -f of a name stele could not read: any function may be gone

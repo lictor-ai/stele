@@ -574,10 +574,13 @@ func (p *parser) argWord(w word) ([]word, bool) {
 	// An argument that is a glob or unknown goes on as the word it was: where
 	// it is used, it is read as it was where it was written (D120).
 	literal := func(a word, quoted bool) bool {
-		return a.dynamic || a.glob || quoted || !strings.ContainsAny(a.text, " \t\n")
+		return a.dynamic || a.glob || quoted || !p.splits(a.text)
 	}
 	switch w.raw {
 	case `"$@"`, `"${@}"`:
+		if !p.chargeArgs(len(p.args)) {
+			return nil, false
+		}
 		for _, a := range p.args {
 			if !literal(a, true) {
 				return nil, false
@@ -585,6 +588,9 @@ func (p *parser) argWord(w word) ([]word, bool) {
 		}
 		return p.args, true
 	case `$@`, `$*`, `${@}`, `${*}`:
+		if !p.chargeArgs(len(p.args)) {
+			return nil, false
+		}
 		for _, a := range p.args {
 			if !literal(a, false) {
 				return nil, false
@@ -704,6 +710,10 @@ func (p *parser) setArgs(args []word, inPipe bool) {
 			return
 		case a.text == "--":
 			ops, found = args[i+1:], true
+		case a.text == "-" && i+1 < len(args):
+			ops, found = args[i+1:], true // a lone - before words acts as --; alone it changes nothing
+		case a.text == "-" || a.text == "+":
+			// an option
 		case len(a.text) > 1 && (a.text[0] == '-' || a.text[0] == '+'):
 			if strings.Contains(a.text[1:], "o") && i+1 < len(args) {
 				i++ // -o NAME, -euo NAME: the next word is its argument
@@ -724,6 +734,9 @@ func (p *parser) setArgs(args []word, inPipe bool) {
 			p.args = nil
 			return
 		}
+	}
+	if !p.chargeArgs(len(ops)) {
+		return
 	}
 	p.args = append([]word{}, ops...)
 }

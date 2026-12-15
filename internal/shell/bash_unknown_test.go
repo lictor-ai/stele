@@ -2,7 +2,9 @@ package shell
 
 import (
 	"slices"
+	"strings"
 	"testing"
+	"time"
 )
 
 // Where stele could not read a write target, or the command that writes, and bash
@@ -237,4 +239,70 @@ func TestCommonCommandsDoNotAsk(t *testing.T) {
 		{"a default for an environment variable", `echo ${TMPDIR:-/tmp}/x | cat`, false, nil, false},
 		{"xargs", `git ls-files | xargs grep -l foo`, false, nil, false},
 	})
+}
+
+// Review round: the arguments of a command are read within budgets, set - and set
+// +, split arguments, the prefix assignments an export keeps, $0, and the idioms
+// that read IFS in a loop.
+func TestPositionalParametersRound2(t *testing.T) {
+	runUnknown(t, []unknownCase{
+		{"set - with words acts as --", `set -- a; set - b; echo > $1`, false, []string{"b"}, false},
+		{"set - alone changes nothing", `set -- a; set -; echo > $1`, false, []string{"a"}, false},
+		{"set + is an option", `set -- a; set +; echo > $1`, false, []string{"a"}, false},
+		{"set - and nothing set", `set -; echo > "x$1"`, false, []string{"x"}, false},
+		{"an argument that IFS splits", `set -- x/y; IFS=/; touch $1`, true, nil, false},
+		{"an argument that IFS splits, in a function", `f() { IFS=/; touch $1; }; f x/y`, true, nil, false},
+		{"an argument that IFS splits, as a whole word", `set -- x/y; IFS=/; touch $@`, true, nil, false},
+		{"an argument IFS does not split", `set -- x/y; IFS=,; touch $1`, false, []string{"x/y"}, false},
+		{"$0 of bash -c", `bash -c 'echo hi > $0' out.go`, false, []string{"out.go"}, false},
+		{"$0 of bash -c, not given", `bash -c 'echo hi > $0'`, true, nil, false},
+		{"$0 of the command", `echo hi > $0`, true, nil, false},
+		{"export keeps the value", `X=a; X=b export X; echo > $X/f`, false, []string{"b/f"}, false},
+		{"export sets a value", `X=a; X=b export X=c; echo > $X/f`, false, []string{"c/f"}, false},
+		{"readonly keeps the value", `X=a; X=b readonly X; echo > $X/f`, false, []string{"b/f"}, false},
+		{"declare -x keeps the value", `X=a; X=b declare -x X; echo > $X/f`, false, []string{"b/f"}, false},
+		{"command export keeps the value", `X=a; X=b command export X; echo > $X/f`, false, []string{"b/f"}, false},
+		{"a function that exports", `f() { export X; }; X=a; X=b f; echo > $X/f`, false, nil, false},
+		{"a function that exports a value", `f() { export X=c; }; X=a; X=b f; echo > $X/f`, false, nil, false},
+		{"a function that declares global", `f() { declare -g X=c; }; X=a; X=b f; echo > $X/f`, false, nil, false},
+		{"an eval that exports", `X=a; X=b eval 'export X'; echo > $X/f`, false, nil, false},
+		{"a function that only reads", `f() { echo > $X/g; }; X=a; X=b f; echo > $X/f`, false, []string{"b/g", "a/f"}, false},
+		{"IFS read in a loop", `OUT=log.txt; while IFS= read -r l; do echo "$l" >> $OUT; done < in.txt`, false, []string{"log.txt"}, false},
+		{"IFS set in the loop after the read", `OUT=a/b; while c; do echo > $OUT; IFS=/; done`, true, nil, false},
+		{"a loop variable passed to a function defined in the loop", `for j in 1 2; do r() { echo > "$1"; }; r "$j"; done`, true, nil, false},
+	})
+}
+
+// A command PowerShell runs as bash -c has no arguments stele reads: a write made
+// of one asks.
+func TestPowerShellBashArguments(t *testing.T) {
+	dir := t.TempDir()
+	for _, c := range []string{`bash -c 'echo hi > "x$1"' _ out.go`, `bash -c 'touch "$@"' _ a.go`, `bash -c 'echo hi > $0' out.go`} {
+		if r := ReadPowerShell(c, dir); !r.Over {
+			t.Errorf("%q: Over = false, targets %v", c, r.Targets)
+		}
+	}
+}
+
+// "$@" and set -- copy the arguments: a loop of them is read within a budget, past
+// which the arguments are not known and the command asks, whatever its length.
+func TestArgumentCopiesBounded(t *testing.T) {
+	dir := t.TempDir()
+	for name, command := range map[string]string{
+		"set --":        strings.Repeat(`set -- "$@" x;`, 16000),
+		"touch":         "set -- " + strings.Repeat("a ", 50000) + ";" + strings.Repeat(`touch "$@";`, 12000),
+		"in a function": "f() { " + strings.Repeat(`touch "$@";`, 1000) + " }; f " + strings.Repeat("a ", 50000),
+	} {
+		start := time.Now()
+		r := Read(command, dir)
+		if d := time.Since(start); d > 10*time.Second {
+			t.Errorf("%s: took %v", name, d)
+		}
+		if !r.Over {
+			t.Errorf("%s: Over = false", name)
+		}
+		if r.Unknown > 1<<20 {
+			t.Errorf("%s: Unknown = %d", name, r.Unknown)
+		}
+	}
 }
