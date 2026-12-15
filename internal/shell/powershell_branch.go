@@ -204,15 +204,17 @@ type psSnap struct {
 	dirSess, dirParam          bool
 	netOK, netMissing          bool
 	stk                        psStacks
+	qual                       bool
 }
 
 func (p *psReader) snap() psSnap {
-	return psSnap{p.dir, p.loc, p.net, p.dirOK, p.dirLost, p.dirMissing, p.dirSess, p.dirParam, p.netOK, p.netMissing, cloneStacks(p.stk)}
+	return psSnap{p.dir, p.loc, p.net, p.dirOK, p.dirLost, p.dirMissing, p.dirSess, p.dirParam, p.netOK, p.netMissing, cloneStacks(p.stk), p.qualSeen}
 }
 
 func (p *psReader) restore(s psSnap) {
 	p.dir, p.loc, p.net, p.dirOK, p.dirLost, p.dirMissing, p.dirSess, p.dirParam, p.netOK, p.netMissing = s.dir, s.loc, s.net, s.dirOK, s.dirLost, s.dirMissing, s.dirSess, s.dirParam, s.netOK, s.netMissing
 	p.stk = cloneStacks(s.stk)
+	p.qualSeen = s.qual
 }
 
 func cloneStacks(s psStacks) psStacks {
@@ -243,7 +245,7 @@ func sameStacks(a, b psStacks) bool {
 // sameDir and the like report whether two states place a relative path alike.
 func (a psSnap) sameDir(b psSnap) bool {
 	return a.dir == b.dir && a.loc == b.loc && a.dirOK == b.dirOK && a.dirLost == b.dirLost &&
-		a.dirMissing == b.dirMissing && a.dirSess == b.dirSess && a.dirParam == b.dirParam
+		a.dirMissing == b.dirMissing && a.dirSess == b.dirSess && a.dirParam == b.dirParam && a.qual == b.qual
 }
 
 func (a psSnap) same(b psSnap) bool {

@@ -3,7 +3,9 @@ package shell
 import (
 	"encoding/base64"
 	"os"
+	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -915,6 +917,14 @@ type psReader struct {
 	set   map[string]bool // $env: and automatic variables the command sets: unknown; "env:\x00" for every $env:
 	dir   string
 	dirOK bool
+	// quiet is set while a change of folder is placed: a path stele cannot
+	// place only makes the folder unknown then, and asks when it is used (D118).
+	quiet bool
+	// cmdScript is set while the script of cmd /c is read as bash's (D118).
+	cmdScript bool
+	// qualSeen is set once a cd was given a provider-qualified path
+	// (FileSystem::C:\x): \x is then relative to the process's folder (D118).
+	qualSeen bool
 	loc   string  // the drive the command moved to when it is no disk: "env", "variable", "hklm" …; "" for files
 	stk   psStacks // the location stacks (D108)
 	depth int     // nested shells read
@@ -1110,6 +1120,7 @@ type psLoc struct {
 	// unsure is set for a pushd that may have failed, or that follows one: a
 	// popd of it returns to a folder that is not known (D106).
 	unsure bool
+	qual   bool // qualSeen (D118)
 }
 
 // run reads a command's statements.
@@ -1710,6 +1721,7 @@ var psParams = map[string][]string{
 	"object": {"typename", "argumentlist", "comobject", "property"},
 	"pwsh":   {"command", "c", "file", "f", "executionpolicy", "ep", "encodedcommand", "e", "ec", "workingdirectory"},
 	"iex":    {"command"},
+	"opaque": {"redirectstandardoutput", "redirectstandarderror", "redirectstandardinput"},
 	"var":    {"name", "value", "scope", "option", "visibility", "description", "include", "exclude"},
 }
 
@@ -2374,7 +2386,7 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 		name, nameOK := p.stackName(named["stackname"], given["stackname"])
 		pushed, pushOK := "", false
 		if kind == "pushd" {
-			pushed, pushOK = p.stk.push(name, nameOK, psLoc{p.dir, p.loc, p.dirOK, p.dirLost, p.dirMissing, p.dirSess, p.dirParam, false})
+			pushed, pushOK = p.stk.push(name, nameOK, psLoc{p.dir, p.loc, p.dirOK, p.dirLost, p.dirMissing, p.dirSess, p.dirParam, false, p.qualSeen})
 		} else if given["stackname"] {
 			// Set-Location -StackName s makes s the current stack and moves
 			// nowhere; with a path it fails, and nothing changes (D108).
@@ -2409,10 +2421,12 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 			p.loc, p.dirOK = drive, false
 			return
 		}
+		qualified := false
 		if strings.Contains(v, "::") { // FileSystem::C:\x
 			v = v[strings.Index(v, "::")+2:]
+			qualified = true // a provider path: \x is a name in the process's folder (D118)
 		}
-		if d, ok := p.abs(v); ok {
+		if d, ok := p.place(v); ok {
 			if p.gone(d) {
 				// The change fails and the folder stays, and a pushd pushes nothing,
 				// as far as the look at the disk says; it was made before the
@@ -2425,6 +2439,7 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 			}
 			p.dir, p.loc = d, ""
 			if filepath.IsAbs(psPath(v)) {
+				p.qualSeen = qualified // a path with a drive names a location of its own
 				// It names the folder, as it is: whatever made the location unknown is
 				// over (D112), a path stele cannot read (cd $v), a drive (cd env:), code
 				// it cannot read (D102), a folder that is not there (D106), a variable
@@ -2450,7 +2465,7 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 		switch res {
 		case popOK:
 			p.dir, p.loc, p.dirOK, p.dirLost, p.dirMissing = l.dir, l.loc, l.ok, l.lost, l.missing
-			p.dirSess, p.dirParam = l.sess, l.param
+			p.dirSess, p.dirParam, p.qualSeen = l.sess, l.param, l.qual
 			if l.unsure {
 				// It returns to the folder before it, or to the one before that.
 				p.stk.markUnsure()
@@ -2570,7 +2585,9 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 					p.res.unknown++
 					return
 				}
+				p.cmdScript = true
 				p.nestedText(script, true)
+				p.cmdScript = false
 				return
 			}
 		}
@@ -2608,6 +2625,12 @@ func (p *psReader) cmdlet(kind string, args []psTok, st psStmt) {
 		p.depth--
 	case "opaque":
 		p.res.unknown++ // Start-Process, Invoke-Command: stele cannot see what runs
+		// Start-Process writes the files its output and error are sent to (-RedirectStandardInput is a read).
+		for _, n := range []string{"redirectstandardoutput", "redirectstandarderror"} {
+			for _, t := range named[n] {
+				p.addTok(t, Redirect, true)
+			}
+		}
 	case "var":
 		// Set-Variable, New-Variable, Clear-Variable, Remove-Variable: the
 		// variables they name are unknown from then on (#181). A name stele
@@ -2773,8 +2796,14 @@ func (p *psReader) nestedText(script string, bash bool) {
 		if p.res.foldGlob {
 			p.res.globOpt = true
 		}
+		if p.cmdScript {
+			script = cmdAsBash(script, p.dir)
+		}
 		if !readBash(p.res, script, p.dir, p.dirOK, p.depth, map[string]bool{}, p.res.folded) {
 			p.res.unknown++
+			if p.cmdScript {
+				p.res.over = true // a script read as bash's that bash cannot read: not a path stele knows (D118)
+			}
 		}
 		return
 	}
@@ -2983,7 +3012,7 @@ func (p *psReader) setNet(v string, known bool) {
 	}
 	was := p.useNet
 	p.useNet = true
-	d, ok := p.abs(v)
+	d, ok := p.place(v)
 	p.useNet = was
 	if ok && p.gone(d) {
 		p.netOK, p.netMissing = false, true // it throws, and the folder stays (D106)
@@ -3059,12 +3088,22 @@ func (p *psReader) addTok(t psTok, k Kind, literal bool) {
 	if i := strings.Index(v, "::"); i >= 0 { // FileSystem::C:\x
 		v = v[i+2:]
 	}
-	if device(v) {
+	if psDevice(v) {
 		return
 	}
-	if p.loc != "" && !p.useNet && !filepath.IsAbs(psPath(v)) {
+	if !windows {
+		if u := strings.ReplaceAll(v, `\`, "/"); strings.HasPrefix(u, "/") && pseudo(path.Clean(u)) == pseudoDeep {
+			p.res.unknown++
+			p.res.over = true // /dev/fd/3/x, /proc/self/cwd/x: files and folders stele does not place (D117, D118)
+			return
+		}
+	}
+	if pv := psPath(v); p.loc != "" && !p.useNet && !filepath.IsAbs(pv) && (!psRootRel(pv) || strings.HasPrefix(pv, string(filepath.Separator))) {
 		// After cd env: or the like, a relative path is an item there.
 		p.setItem(p.loc, v)
+		if strings.HasPrefix(pv, string(filepath.Separator)) && !psItemDrive[p.loc] {
+			p.res.over = true // \x: the root of a drive that is no disk, or of a disk the location is not on (D118)
+		}
 		if p.loc != "env" && p.loc != "variable" {
 			p.res.unknown++ // HKLM:\…: no file stele can place
 		}
@@ -3536,12 +3575,45 @@ func (p *psReader) abs(v string) (string, bool) {
 	if filepath.IsAbs(v) {
 		return short(filepath.Clean(v))
 	}
-	if strings.HasPrefix(v, string(filepath.Separator)) || (len(v) >= 2 && v[1] == ':') {
-		return "", false
+	rooted := psRootRel(v)
+	if !rooted && (strings.HasPrefix(v, string(filepath.Separator)) || (len(v) >= 2 && v[1] == ':')) {
+		return "", false // not on Windows: a:b is a name there
 	}
 	dir, known := p.dir, p.dirOK
 	if p.useNet {
 		dir, known = p.net, p.netOK // .NET does not read ~, and its folder is the process's
+	}
+	if rooted && strings.HasPrefix(v, `\\`) {
+		p.rootAsk(true) // \\host with no share: not a path stele reads (D118)
+		return "", false
+	}
+	qual := false
+	if rooted && !p.useNet && p.dirOK && (p.qualSeen || networkPath(p.dir)) {
+		// A UNC, \\?\ or FileSystem:: location is a provider path: \x is
+		// then the name x in the process's folder itself, as .NET has it
+		// (D104, D118). C:x is relative to drive C's own last location, which
+		// stele does not track here.
+		if !strings.HasPrefix(v, string(filepath.Separator)) || p.later > 0 || p.async > 0 {
+			p.rootAsk(true)
+			return "", false
+		}
+		qual = true
+		dir, known = p.net, p.netOK
+		if !known {
+			if p.persist {
+				if !p.quiet {
+					p.res.sessOver |= sessNet
+				}
+			} else {
+				p.rootAsk(true)
+			}
+			return "", false
+		}
+	} else if rooted && (!known || p.async > 0) {
+		// \x and C:x are placed by the drive of the location, which is not
+		// known: a path the hook cannot place asks. A session's own causes are
+		// asked as they are, below and in unplaced (D104, D118).
+		p.rootAsk(known && p.async == 0 || !(p.persist && (p.useNet || p.dirSess)))
 	}
 	if !known || p.async > 0 {
 		if !known && !p.useNet && p.dirSess {
@@ -3562,7 +3634,134 @@ func (p *psReader) abs(v string) (string, bool) {
 			p.deferred = true // placed where it is written; moving the folder after it asks
 		}
 	}
+	if qual {
+		t := filepath.Clean(strings.TrimLeft(v, string(filepath.Separator)))
+		if t == "." {
+			return short(dir)
+		}
+		if t == ".." || strings.HasPrefix(t, ".."+string(filepath.Separator)) {
+			p.rootAsk(true)
+			return "", false
+		}
+		return join(dir, t, p.res)
+	}
+	if rooted {
+		return p.rooted(dir, v)
+	}
 	return join(dir, v, p.res)
+}
+
+// cmdAsBash writes a cmd script as bash reads it, for the paths it names.
+// cmd's \ is a separator, and a name that starts with one is from the root of
+// the drive of the folder, which stele writes out when it is a letter;
+// without a known drive it stays //x, which bash's reader asks about on
+// Windows. A single & runs the next command after the first, and /d of cd
+// only lets it change the drive. An apostrophe, $ and a backtick mean
+// nothing to cmd and are written escaped, so they stay text (D118).
+func cmdAsBash(script, dir string) string {
+	if !windows {
+		return script
+	}
+	vol := filepath.VolumeName(dir)
+	if len(vol) != 2 {
+		vol = ""
+	}
+	var b strings.Builder
+	quoted := false
+	for i := 0; i < len(script); i++ {
+		c := script[i]
+		switch {
+		case c == '"':
+			quoted = !quoted
+			b.WriteByte(c)
+		case c == '\\':
+			rootStart := !quoted && i+1 < len(script) && script[i+1] != '\\' && (i == 0 || strings.IndexByte(" \t\n>\"'(", script[i-1]) >= 0)
+			if rootStart {
+				if vol == "" {
+					b.WriteByte('/') // //x: a UNC path, which bash's reader asks about; /x would be the drive X there
+				}
+				b.WriteString(vol)
+			}
+			b.WriteByte('/')
+		case c == '\'' && quoted:
+			b.WriteByte(c) // literal inside bash's double quotes too
+		case c == '\'' || c == '$' || c == '`':
+			b.WriteByte('\\')
+			b.WriteByte(c)
+		case c == '&' && !quoted:
+			prev := byte(0)
+			if i > 0 {
+				prev = script[i-1]
+			}
+			switch {
+			case i+1 < len(script) && script[i+1] == '&':
+				b.WriteString("&&")
+				i++
+			case prev == '>' || prev == '<':
+				b.WriteByte(c) // 2>&1
+			default:
+				b.WriteByte(';')
+			}
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return cmdCdD.ReplaceAllString(b.String(), "${1}cd ")
+}
+
+// cmdCdD is cmd's cd /d, which also changes the drive: a cd for bash.
+var cmdCdD = regexp.MustCompile(`(?i)(^|[\s;&|(])cd\s+/d\s+`)
+
+// rootAsk asks for a root-relative or drive-relative path stele cannot
+// place, unless a folder is being placed (D118). When ask is false, the cause
+// is one the session asks as it does for any path.
+func (p *psReader) rootAsk(ask bool) {
+	if ask && !p.quiet {
+		p.res.over = true
+	}
+}
+
+// place is abs for the folder a change of folder gives: a path it cannot
+// place does not ask, the folder is only unknown after it.
+func (p *psReader) place(v string) (string, bool) {
+	was := p.quiet
+	p.quiet = true
+	defer func() { p.quiet = was }()
+	return p.abs(v)
+}
+
+// psRootRel reports whether v is a path on Windows that is neither absolute
+// nor relative to the location alone: \x and /x, from the root of the
+// location's drive (or its UNC share), and C:x, from the last location on
+// drive C (D118). On Unix / is absolute and C:x a name.
+func psRootRel(v string) bool {
+	if !windows || filepath.IsAbs(v) {
+		return false
+	}
+	return strings.HasPrefix(v, string(filepath.Separator)) || len(v) >= 2 && v[1] == ':' && letter(v[0])
+}
+
+// rooted places the root-relative or drive-relative path v, against dir, a
+// known location. \x is on dir's drive or share; C:x is relative to dir on
+// the same drive, and on another is relative to a location stele does not
+// know, unless the command set it: it asks.
+func (p *psReader) rooted(dir, v string) (string, bool) {
+	vol := filepath.VolumeName(dir)
+	if vol == "" {
+		p.rootAsk(true)
+		return "", false
+	}
+	if strings.HasPrefix(v, string(filepath.Separator)) {
+		return short(vol + filepath.Clean(v))
+	}
+	if !strings.EqualFold(v[:2], vol) {
+		p.rootAsk(true) // that drive's last location: not known (D118)
+		return "", false
+	}
+	if v[2:] == "" {
+		return short(dir)
+	}
+	return join(dir, v[2:], p.res)
 }
 
 // psRooted reports whether a path names its folder, or one that is no
