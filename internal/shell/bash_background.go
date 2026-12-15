@@ -247,3 +247,42 @@ func (p *parser) chdirInner(dirs []word) {
 		}
 	}
 }
+
+// chrootOpt reads sudo's -R and --chroot: the root folder the command runs in
+// (D119). It reports the folder and how many words of rest it took, as
+// chdirOpt does for -D.
+func chrootOpt(opt word, rest []word, takes map[string]bool) (dir word, used int, ok bool) {
+	t := opt.text
+	value := func(attached string, hasAttached bool) (word, int, bool) {
+		switch {
+		case hasAttached:
+			if opt.dynamic || opt.glob || opt.split || strings.HasPrefix(attached, "~") {
+				return word{dynamic: true}, 0, true
+			}
+			return word{raw: attached, text: attached}, 0, true
+		case len(rest) > 0:
+			return rest[0], 1, true
+		}
+		return word{dynamic: true}, 0, true // no value: the command fails; not a folder stele names
+	}
+	switch {
+	case strings.HasPrefix(t, "--"):
+		// chr is the shortest prefix no other long option shares (--chdir is chd).
+		n, v, has := strings.Cut(t[2:], "=")
+		if len(n) >= 3 && strings.HasPrefix("chroot", n) {
+			return value(v, has)
+		}
+	case len(t) > 1:
+		for j := 1; j < len(t); j++ {
+			key := "-" + t[j:j+1]
+			if !takes[key] {
+				continue
+			}
+			if key == "-R" {
+				return value(t[j+1:], j+1 < len(t))
+			}
+			return word{}, 0, false
+		}
+	}
+	return word{}, 0, false
+}

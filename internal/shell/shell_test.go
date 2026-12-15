@@ -1078,10 +1078,10 @@ func TestTargetsAnsiC(t *testing.T) {
 		{command: `cd $'d\x41'; echo > x`, want: []Target{at("dA/x", R)}},
 		// Git Bash writes " * : < > ? | in a name as other characters too
 		// (#207); DEL it keeps.
-		{command: `echo > 'a|b'`, unknown: 1, os: "windows"},
-		{command: `echo > 'a>b' 'q"1' 'l<3'`, unknown: 1, os: "windows"},
-		{command: `echo > $'a\x3eb'`, unknown: 1, os: "windows"},
-		{command: `echo > 'ab:c'`, unknown: 1, os: "windows"},
+		{command: `echo > 'a|b'`, want: []Target{at("a\uf07cb", R)}, os: "windows"}, // placed as Git Bash names it (#279)
+		{command: `echo > 'a>b' 'q"1' 'l<3'`, want: []Target{at("a\uf03eb", R)}, os: "windows"},
+		{command: `echo > $'a\x3eb'`, want: []Target{at("a\uf03eb", R)}, os: "windows"},
+		{command: `echo > 'ab:c'`, want: []Target{at("ab\uf03ac", R)}, os: "windows"},
 		{command: `echo > 'a:b'`, unknown: 1, os: "windows"},
 		{command: `echo > 'a?b'`, unknown: 1, os: "windows"},
 		{command: `echo > 'a*b'`, unknown: 1, os: "windows"},

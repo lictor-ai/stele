@@ -235,6 +235,8 @@ type word struct {
 	// tilde is set when the word starts with a ~ stele cannot place: ~user, ~N, or
 	// ~+ with the folder not known. Used as a path, it is Over.
 	tilde bool
+	// synth is set for a word read from an env -S string, not from the command's text (D119).
+	synth bool
 }
 
 // plain reports whether the word is written as its text: no quote, no
@@ -1624,10 +1626,22 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 	for _, r := range c.redirs {
 		p.redirTarget(r)
 	}
-	words, wrapped, chdirs := p.unwrap(c.words)
+	words, wr := p.unwrap(c.words)
+	wrapped, chdirs := wr.wrapped, wr.chdirs
 	words = p.expandArgs(words)
 	if len(words) == 0 {
 		return
+	}
+	if len(wr.chroots) > 0 {
+		old := p.res.chroot
+		defer func() { p.res.chroot = old }()
+		p.res.chroot = p.jail(wr.chroots)
+	}
+	if wr.external {
+		// env, sudo, nohup and the like run the command as a program: a cd, set
+		// or export in it is not a builtin of this shell, and moves nothing
+		// here, as in a pipeline (D119).
+		inPipe = true
 	}
 	if len(chdirs) > 0 {
 		// env -C and sudo -D run the command in another folder (#259). Its
@@ -1702,7 +1716,9 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 			p.leaves(name(words[0]))
 		}
 	case "export", "local", "declare", "readonly", "typeset":
-		p.declare(name(words[0]), args, wrapped)
+		if !wr.external {
+			p.declare(name(words[0]), args, wrapped)
+		}
 	case "unset":
 		p.unset(args)
 	case "read":
@@ -1978,17 +1994,24 @@ func (p *parser) eval(args []word, inPipe bool) {
 // unwrap drops what stands before the command's name: assignments, which it
 // records, and wrappers such as sudo or env with their options. wrapped
 // reports a wrapper.
-func (p *parser) unwrap(words []word) (_ []word, wrapped bool, chdirs []word) {
-	all := words
+func (p *parser) unwrap(words []word) (_ []word, wr wrapping) {
+	var assigned []word // the NAME=value words before the command
+	split := 0 // env -S strings read, which put words in front of the rest
 	for len(words) > 0 {
 		w := words[0]
 		switch {
+		case w.synth && strings.IndexByte(w.text, '=') > 0:
+			words = words[1:] // NAME=value from an env -S string: env's own, not the shell's
 		case w.assign != "":
 			p.assign(w)
+			assigned = append(assigned, w)
 			words = words[1:]
 		case wrappers[name(w)] != nil:
 			takes := wrappers[name(w)]
-			words, wrapped = words[1:], true
+			words, wr.wrapped = words[1:], true
+			if externalWrapper(w) {
+				wr.external = true
+			}
 			at := -1 // this wrapper's folder, in chdirs: the last of its options counts
 			for len(words) > 0 && strings.HasPrefix(words[0].text, "-") && words[0].text != "-" {
 				o := words[0]
@@ -1997,12 +2020,37 @@ func (p *parser) unwrap(words []word) (_ []word, wrapped bool, chdirs []word) {
 				if opt == "--" {
 					break
 				}
+				if name(w) == "env" {
+					if s, n, ok := splitOpt(o, words, takes); ok {
+						split++
+						if split > maxSplit || s.dynamic || s.glob || s.split || len(s.deps) > 0 {
+							p.res.over = true
+							p.res.unknown++
+							return nil, wr
+						}
+						parts, ok := splitString(s.text)
+						if !ok {
+							p.res.over = true // a string env reads in ways stele does not follow
+							p.res.unknown++
+							return nil, wr
+						}
+						words = append(parts, words[n:]...)
+						continue
+					}
+				}
+				if name(w) == "sudo" {
+					if d, n, ok := chrootOpt(o, words, takes); ok {
+						wr.chroots = append(wr.chroots, d)
+						words = words[n:]
+						continue
+					}
+				}
 				if d, n, ok := chdirOpt(name(w), o, words, takes); ok {
 					if at < 0 {
-						at = len(chdirs)
-						chdirs = append(chdirs, d)
+						at = len(wr.chdirs)
+						wr.chdirs = append(wr.chdirs, d)
 					} else {
-						chdirs[at] = d
+						wr.chdirs[at] = d
 					}
 					words = words[n:]
 					continue
@@ -2017,21 +2065,127 @@ func (p *parser) unwrap(words []word) (_ []word, wrapped bool, chdirs []word) {
 			}
 		default:
 			// X=v cmd: X is v for cmd only.
-			for _, a := range all[:len(all)-len(words)] {
+			for _, a := range assigned {
 				if a.assign != "" {
 					p.forget(a.assign)
 				}
 			}
-			return words, wrapped, chdirs
+			return words, wr
 		}
 	}
-	return words, wrapped, chdirs
+	return words, wr
+}
+
+// wrapping is what unwrap read before a command's name.
+type wrapping struct {
+	wrapped bool // a wrapper stood before it
+	// external is set when a wrapper runs the command as a program of its own,
+	// as env, sudo or nohup do: a cd, set or export in it is no builtin of this
+	// shell and moves nothing here (D119). command, builtin and time keep it.
+	external bool
+	chdirs   []word // env -C and sudo -D (D114)
+	chroots  []word // sudo -R and --chroot (D119)
+}
+
+// maxSplit caps the env -S strings read in one command.
+const maxSplit = 32
+
+// externalWrapper reports whether the wrapper w starts a program. command,
+// builtin and time are the shell's own, unless written as a path.
+func externalWrapper(w word) bool {
+	switch name(w) {
+	case "command", "builtin", "time":
+		return strings.ContainsAny(w.text, `/\`)
+	}
+	return true
+}
+
+// splitOpt reads env's -S or --split-string option: its string, as a word of
+// its own or attached, and how many words of rest it took.
+func splitOpt(opt word, rest []word, takes map[string]bool) (s word, used int, ok bool) {
+	t := opt.text
+	value := func(attached string, has bool) (word, int, bool) {
+		switch {
+		case has:
+			if opt.dynamic || opt.glob || opt.split {
+				return word{dynamic: true}, 0, true
+			}
+			return word{raw: attached, text: attached}, 0, true
+		case len(rest) > 0:
+			return rest[0], 1, true
+		}
+		return word{}, 0, false
+	}
+	switch {
+	case strings.HasPrefix(t, "--"):
+		n, v, has := strings.Cut(t[2:], "=")
+		if n != "" && strings.HasPrefix("split-string", n) {
+			return value(v, has)
+		}
+	case len(t) > 1:
+		for j := 1; j < len(t); j++ {
+			key := "-" + t[j:j+1]
+			if !takes[key] {
+				continue
+			}
+			if key == "-S" {
+				return value(t[j+1:], j+1 < len(t))
+			}
+			return word{}, 0, false
+		}
+	}
+	return word{}, 0, false
+}
+
+// splitString splits the string of env -S into words, at blanks and outside
+// single and double quotes. Anything else env reads there, a backslash, $, or a
+// # that starts a comment, is not followed: not ok.
+func splitString(s string) ([]word, bool) {
+	var out []word
+	var b strings.Builder
+	in, quote := false, byte(0)
+	flush := func() {
+		if !in {
+			return
+		}
+		t := b.String()
+		out = append(out, word{raw: t, text: t, synth: true})
+		b.Reset()
+		in = false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c == '\\' || c == '$' || c == 0:
+			return nil, false
+		case quote != 0:
+			if c == quote {
+				quote = 0
+			} else {
+				b.WriteByte(c)
+			}
+		case c == '\'' || c == '"':
+			quote, in = c, true
+		case c == ' ' || c == '\t' || c == '\n' || c == '\v' || c == '\f' || c == '\r':
+			flush()
+		case c == '#' && !in:
+			return nil, false
+		default:
+			in = true
+			b.WriteByte(c)
+		}
+	}
+	if quote != 0 {
+		return nil, false
+	}
+	flush()
+	return out, true
 }
 
 // wrappers run the command after them; each maps the options that take an
 // argument.
 var wrappers = map[string]map[string]bool{
-	"sudo":    {"-u": true, "-g": true, "-C": true, "-D": true, "-h": true, "-p": true, "-r": true, "-t": true, "-U": true},
+	"sudo":    {"-u": true, "-g": true, "-C": true, "-D": true, "-h": true, "-p": true, "-r": true, "-R": true, "-t": true, "-U": true},
 	"command": {},
 	"env":     {"-u": true, "-C": true, "-S": true},
 	"exec":    {"-a": true},
@@ -2042,6 +2196,7 @@ var wrappers = map[string]map[string]bool{
 	"builtin": {},
 	"stdbuf":  {"-i": true, "-o": true, "-e": true},
 	"ionice":  {"-c": true, "-n": true, "-t": false},
+	"setsid":  {},
 }
 
 // positional counts the words a wrapper takes after its options, before the
@@ -3090,9 +3245,37 @@ func unplacedAbs(path string) bool {
 // Only the word is checked: the directory was checked when cd resolved it,
 // and the one the command starts in comes from the system.
 func (p *parser) resolve(w word) (string, bool) {
+	rooted := p.res.chroot != "" && !p.quiet
+	if rooted {
+		// sudo -R: an absolute path is in the jail. A relative one is in the
+		// folder sudo leaves the command in, which stele does not know (D119).
+		if p.res.chroot == chrootUnnamed {
+			return "", false
+		}
+		if !w.dynamic && relative(w.text) {
+			p.res.over = true
+			return "", false
+		}
+	}
+	// On Windows Git Bash writes " * : < > ? | in the last part of a name as
+	// U+F000 plus the character: a relative name is placed so (#279). One with a *
+	// or ? may be a glob, whose matching stele does not follow: it stays unknown (#207).
+	if windows && !w.dynamic && !w.glob && !w.split && relative(w.text) && !strings.ContainsAny(w.text, "*?") && p.remapped(w.text, false) {
+		t, ok := cygwinName(w.text)
+		if !ok {
+			if !p.quiet {
+				p.res.over = true // a folder of the path is named so: not placed
+			}
+			return "", false
+		}
+		w.text = t
+	}
 	path, ok := p.abs(w)
 	if !ok || w.split || p.remapped(w.text, false) {
 		return "", false
+	}
+	if rooted {
+		return rebase(p.res.chroot, path)
 	}
 	return path, true
 }
@@ -3176,6 +3359,10 @@ var (
 // pattern ending in / matches directories only, and a quoted character
 // matches itself (#211).
 func (p *parser) glob(w word) (matches []string, ok bool) {
+	if p.res.chroot != "" {
+		p.res.over = true // sudo -R: it matches names in the jail, which stele does not read (D119)
+		return nil, false
+	}
 	if p.res.entries > maxGlobEntries || p.res.steps > maxGlobSteps {
 		p.res.over = true
 		return nil, false

@@ -140,6 +140,9 @@ type results struct {
 	// a budget of depth, nested scripts, expansion or copied directories. A
 	// word whose value is unknown does not set it (#229, D101).
 	over bool
+	// chroot is the root folder sudo -R gives the command being read, as a
+	// path outside it, or chrootUnnamed (D119).
+	chroot string
 	// sess is set for a command run in a session that lives between commands
 	// (D104); sessOver holds the causes it added to over: sessNet, sessSet.
 	sess     bool
