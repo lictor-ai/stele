@@ -43,6 +43,21 @@ func written(want []Target) ([]Target, int) {
 	return out, n
 }
 
+// placed maps, on Windows, the * and ? of the targets in want to the
+// characters Git Bash writes them as, U+F000 plus the character (#207, #279):
+// a word that is no glob, as one written after a glob matched nothing, is
+// placed so, and none is unknown.
+func placed(want []Target) ([]Target, int) {
+	var out []Target
+	for _, t := range want {
+		if windows {
+			t.Path = strings.NewReplacer("*", "", "?", "").Replace(t.Path)
+		}
+		out = append(out, t)
+	}
+	return out, 0
+}
+
 // env replaces the environment the lexer reads for the test.
 func env(t *testing.T, vars map[string]string) {
 	t.Helper()
@@ -1064,16 +1079,16 @@ func TestTargetsAnsiC(t *testing.T) {
 		{command: `echo > $'a\cAb\czc'`, want: []Target{at("a\x01b\x1ac", R)}, os: "unix"},
 		{command: `echo > $'a\x4g'`, want: []Target{at("a\x04g", R)}, os: "unix"},
 		{command: `echo > $'a\18'`, want: []Target{at("a\x018", R)}, os: "unix"},
-		{command: `echo > $'a\nb'`, unknown: 1, os: "windows"},
-		{command: `echo > $'a\tb'`, unknown: 1, os: "windows"},
-		{command: `echo > $'a\cAb'`, unknown: 1, os: "windows"},
-		{command: "echo > \"a\tb\"", unknown: 1, os: "windows"},
-		// So is a directory holding one, and what is written in it.
-		{command: `cd $'d\nx'; echo > x`, unknown: 1, os: "windows"},
-		{command: `cd $'d\nx' && touch y`, unknown: 1, os: "windows"},
-		{command: `pushd $'d\nx'; echo > x`, unknown: 1, os: "windows"},
-		{command: `cd $'d\x41'/$'\cA'; cp a b`, unknown: 1, os: "windows"},
-		{command: "cd \"d\tx\"; echo > y", unknown: 1, os: "windows"},
+		{command: `echo > $'a\nb'`, want: []Target{at("a\uf00ab", R)}, os: "windows"},
+		{command: `echo > $'a\tb'`, want: []Target{at("a\uf009b", R)}, os: "windows"},
+		{command: `echo > $'a\cAb'`, want: []Target{at("a\uf001b", R)}, os: "windows"},
+		{command: "echo > \"a\tb\"", want: []Target{at("a\uf009b", R)}, os: "windows"},
+		// So is a directory holding one, and what is written in it: placed as Git Bash names it (#279).
+		{command: `cd $'d\nx'; echo > x`, want: []Target{at("d\uf00ax/x", R)}, os: "windows"},
+		{command: `cd $'d\nx' && touch y`, want: []Target{at("d\uf00ax/y", Create)}, os: "windows"},
+		{command: `pushd $'d\nx'; echo > x`, want: []Target{at("d\uf00ax/x", R)}, os: "windows"},
+		{command: `cd $'d\x41'/$'\cA'; cp a b`, want: []Target{at("dA/\uf001/b", Copy)}, os: "windows"},
+		{command: "cd \"d\tx\"; echo > y", want: []Target{at("d\uf009x/y", R)}, os: "windows"},
 		{command: `cd $'d\nx'; echo > x`, want: []Target{at("d\nx/x", R)}, os: "unix"},
 		{command: `cd $'d\x41'; echo > x`, want: []Target{at("dA/x", R)}},
 		// Git Bash writes " * : < > ? | in a name as other characters too
@@ -1083,8 +1098,8 @@ func TestTargetsAnsiC(t *testing.T) {
 		{command: `echo > $'a\x3eb'`, want: []Target{at("a\uf03eb", R)}, os: "windows"},
 		{command: `echo > 'ab:c'`, want: []Target{at("ab\uf03ac", R)}, os: "windows"},
 		{command: `echo > 'a:b'`, unknown: 1, os: "windows"},
-		{command: `echo > 'a?b'`, unknown: 1, os: "windows"},
-		{command: `echo > 'a*b'`, unknown: 1, os: "windows"},
+		{command: `echo > 'a?b'`, want: []Target{at("a\uf03fb", R)}, os: "windows"},
+		{command: `echo > 'a*b'`, want: []Target{at("a\uf02ab", R)}, os: "windows"},
 		{command: `echo > nomatch*`, unknown: 1, os: "windows"},
 		{command: `cd 'e:y'; echo > z`, unknown: 1, os: "windows"},
 		{command: `cp a 'x|y/'`, unknown: 1, os: "windows"},
@@ -1208,7 +1223,7 @@ func TestTargetsGlob(t *testing.T) {
 	got, unknown = Targets(`echo > "src/*.go"`, dir)
 	want, n = []Target{{Path: filepath.Join(dir, "src", "*.go"), Kind: Redirect}}, 0
 	if runtime.GOOS == "windows" {
-		want, n = nil, 1
+		want, n = []Target{{Path: filepath.Join(dir, "src", "\uf02a.go"), Kind: Redirect}}, 0 // placed as Git Bash names it (#207, #279)
 	}
 	if diff := cmp.Diff(want, got); diff != "" || unknown != n {
 		t.Errorf("quoted (-want +got):\n%s, unknown %d, want %d", diff, unknown, n)
@@ -1450,7 +1465,7 @@ func TestTargetsCopyGlob(t *testing.T) {
 	}
 	for _, tt := range tests {
 		got, unknown := Targets(tt.command, dir)
-		want, n := written(tt.want)
+		want, n := placed(tt.want)
 		if diff := cmp.Diff(want, got); diff != "" {
 			t.Errorf("Targets(%q) (-want +got):\n%s", tt.command, diff)
 		}

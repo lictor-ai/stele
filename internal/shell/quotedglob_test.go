@@ -74,7 +74,7 @@ func TestTargetsQuotedGlob(t *testing.T) {
 		{command: `X='c*'; rm ${X}`, want: []string{"cx"}},
 		{command: `X='[!a]x'; rm $X`, want: []string{"!x", "-x", "]x", "cx"}},
 		{os: "unix", command: `X='c*'; rm "$X"`, want: []string{"c*"}},
-		{os: "windows", command: `X='c*'; rm "$X"`, unknown: 1},
+		{os: "windows", command: `X='c*'; rm "$X"`, want: []string{"c\uf02a"}},
 		{command: `X='[ab]'; rm "$X"x`, want: []string{"[ab]x"}},
 		{command: `X='[ab]'; rm "$X"*`, want: []string{"[ab]x"}},
 		// bash reads a backslash an unquoted expansion wrote in a glob as an

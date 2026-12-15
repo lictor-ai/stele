@@ -92,7 +92,7 @@ func TestTargetsGlobFolderOrDestination(t *testing.T) {
 		// A quoted wildcard is a name; so is a quoted expansion.
 		{os: "unix", command: `cd "a*"; rm f`, want: []target{rm("a*/f")}},
 		{os: "unix", command: `X='a*'; cd "$X"; rm f`, want: []target{rm("a*/f")}},
-		{os: "windows", command: `cd "a*"; rm f`, unknown: 1},
+		{os: "windows", command: `cd "a*"; rm f`, want: []target{rm("a\uf02a/f")}},
 		// A name starting with - is an option to cd.
 		{cwd: "dash", command: `cd *; rm f`, unknown: 1},
 		{cwd: "dash", command: `cd [-]d; rm f`, unknown: 1},
@@ -150,7 +150,7 @@ func TestTargetsGlobFolderOrDestination(t *testing.T) {
 		// None: the word as written, as bash passes it.
 		{os: "unix", command: `cp x z*`, want: []target{cp("z*")}},
 		{os: "unix", command: `mv x z*`, want: []target{rm("x"), cp("z*")}},
-		{os: "windows", command: `cp x z*`, unknown: 1},
+		{os: "windows", command: `cp x z*`, want: []target{cp("z\uf02a")}},
 		{os: "unix", command: `cp x "a*"`, want: []target{cp("a*")}},
 		// A name starting with - is an option to cp.
 		{cwd: "dash", command: `cp x *`, want: []target{cp("dash/-d/x")}, unknown: 1},

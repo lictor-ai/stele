@@ -10,13 +10,13 @@
 // It follows cd, simple NAME=value variables and globs, and reads the literal
 // string of bash -c, sh -c, zsh -c, dash -c, ksh -c and eval as commands: one
 // it cannot read whole counts as unknown.
-// Scripts, generators, xargs, find -exec and targets it cannot
+// Scripts, generators, find -exec and targets it cannot
 // resolve are not seen: Targets counts the last kind as unknown. A command it
 // cannot parse is read up to the error: nothing after it runs when bash agrees,
 // and it hides only what follows a form stele does not know when bash does not.
 // (( is always read as arithmetic up to its )): what subshells written that way
 // write is not seen, and with no )) nothing after it is. shopt options are not
-// followed.
+// followed. xargs is Over unless its command only reads (D119).
 package shell
 
 import (

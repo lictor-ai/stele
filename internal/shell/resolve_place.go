@@ -1,6 +1,7 @@
 package shell
 
 import (
+	"path"
 	"path/filepath"
 	"strings"
 )
@@ -14,22 +15,28 @@ const chrootUnnamed = "\x00"
 const remapChars = `"*:<>?|`
 
 // cygwinName is the name Git Bash gives a relative path t on Windows: each of
-// " * : < > ? | in its last part written as U+F000 plus the character. A folder
-// part holding one is not ok: it is not placed (#279).
+// " * : < > ? | and each control character in its last part written as U+F000
+// plus the character. A folder part holding one is not ok: it is not placed
+// (#279).
 func cygwinName(t string) (string, bool) {
 	i := strings.LastIndexAny(t, `/\`)
-	if strings.ContainsAny(t[:i+1], remapChars) {
+	if strings.IndexFunc(t[:i+1], mapped) >= 0 {
 		return "", false
 	}
 	var b strings.Builder
 	b.WriteString(t[:i+1])
 	for _, r := range t[i+1:] {
-		if r < 0x80 && strings.IndexByte(remapChars, byte(r)) >= 0 {
+		if mapped(r) {
 			r += 0xF000
 		}
 		b.WriteRune(r)
 	}
 	return b.String(), true
+}
+
+// mapped reports whether Git Bash writes r in a name as U+F000 plus r.
+func mapped(r rune) bool {
+	return 0 < r && r < 0x20 || r < 0x80 && strings.IndexByte(remapChars, byte(r)) >= 0
 }
 
 // rebase puts the absolute path under the root folder jail.
@@ -54,4 +61,13 @@ func (p *parser) jail(ws []word) string {
 		return chrootUnnamed
 	}
 	return to
+}
+
+// baseName is the last part of the path n: filepath.Base reads the x: of
+// x:y.go as a drive on Windows, where Git Bash names the file xy.go (#279).
+func baseName(n string) string {
+	if windows {
+		n = strings.ReplaceAll(n, `\`, "/")
+	}
+	return path.Base(n)
 }

@@ -1,6 +1,7 @@
 package shell
 
 import (
+	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -30,7 +31,6 @@ func TestBashExternalWrapperBuiltins(t *testing.T) {
 		{`setsid cd exists; echo x > a`, []string{"a"}},
 		{`chrt 1 cd exists; echo x > a`, []string{"a"}},
 		{`taskset 1 cd exists; echo x > a`, []string{"a"}},
-		{`xargs cd exists; echo x > a`, []string{"a"}},
 		{`env pushd exists; echo x > a`, []string{"a"}},
 		{`env cd exists && echo x > a`, []string{"a"}},
 		{`cd exists; env cd internal; echo x > a`, []string{"exists/a"}},
@@ -178,7 +178,8 @@ func TestBashSudoChroot(t *testing.T) {
 		{`sudo -R {ROOT}/docs touch a`, true, nil},
 		{`sudo -R {ROOT}/docs sh -c 'echo > a'`, true, nil},
 		{`sudo -R {ROOT}/docs rm /a*`, true, nil},
-		{`sudo -R {ROOT}/docs cp /a* /b`, true, nil},
+		// The calling shell expands a source glob before sudo starts, outside the jail.
+		{`sudo -R {ROOT}/docs cp /a* /b`, false, []string{"docs/b"}},
 		{`sudo -R $RANDOM touch /a`, true, nil},
 		{`sudo -R "$RANDOM/x" touch /a`, true, nil},
 		{`sudo -R '' touch /a`, true, nil},
@@ -227,12 +228,21 @@ func TestBashRemappedNames(t *testing.T) {
 	m := func(s string) string { // the name Git Bash writes
 		var b strings.Builder
 		for _, r := range s {
-			if strings.ContainsRune(remapChars, r) {
+			if mapped(r) {
 				r += 0xF000
 			}
 			b.WriteRune(r)
 		}
 		return b.String()
+	}
+	folder := "fo:ld"
+	if windows {
+		folder = m(folder)
+	}
+	for _, d := range []string{"d", folder} {
+		if err := os.Mkdir(filepath.Join(dir, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
 	}
 	type row struct {
 		os      string // "" for every system, else "windows" or "unix"
@@ -247,8 +257,8 @@ func TestBashRemappedNames(t *testing.T) {
 		{"windows", `echo > 'a<b'`, []string{m(`a<b`)}, false},
 		{"windows", `echo > 'a>b'`, []string{m(`a>b`)}, false},
 		{"windows", `echo > 'a|b'`, []string{m(`a|b`)}, false},
-		{"windows", `echo > 'a*b'`, nil, false}, // may be a glob: unknown as before (#207)
-		{"windows", `echo > 'a?b'`, nil, false},
+		{"windows", `echo > 'a*b'`, []string{m("a*b")}, false},
+		{"windows", `echo > 'a?b'`, []string{m("a?b")}, false},
 		{"windows", `echo > ab:c:d`, []string{m("ab:c:d")}, false},
 		{"windows", `echo > d/ab:c`, []string{"d/" + m("ab:c")}, false},
 		{"windows", `echo > ./ab:c`, []string{m("ab:c")}, false},
@@ -265,7 +275,13 @@ func TestBashRemappedNames(t *testing.T) {
 		{"windows", `cp x 'ab:c/'`, nil, true},
 		{"windows", `echo > a:b`, nil, true},
 		{"windows", `echo > /tmp/a:b`, nil, true},
-		{"windows", `echo > $'a\nb'`, nil, false},
+		{"windows", `echo > $'a\nb'`, []string{m("a\nb")}, false},
+		{"windows", `X='a*b.go'; echo > "$X"`, []string{m("a*b.go")}, false},
+		{"windows", `echo > a*b.go`, nil, true},
+		{"windows", `cp 'x:y.go' d`, []string{"d/" + m("x:y.go")}, false},
+		{"unix", `cp 'x:y.go' d`, []string{"d/x:y.go"}, false},
+		{"windows", `cp a.go 'fo:ld'`, nil, true},
+		{"unix", `cp a.go 'fo:ld'`, []string{"fo:ld/a.go"}, false},
 		// A drive path is not changed.
 		{"windows", `echo > C:/x/a.go`, []string{"../x/a.go"}, false},
 		// Not placed, as before.
@@ -302,6 +318,244 @@ func TestBashRemappedNames(t *testing.T) {
 			}
 			if !slices.Equal(got, want) && !(len(got) == 0 && len(want) == 0) {
 				t.Errorf("targets %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// time is the shell's keyword only as the unquoted first word of a command:
+// after an assignment or another wrapper, quoted or written \time, it is a
+// program, and a cd in it moves nothing (D119).
+func TestBashTimeKeyword(t *testing.T) {
+	realFolders(t)
+	for _, tt := range []struct {
+		command string
+		want    []string
+	}{
+		{`time cd exists; echo x > a`, []string{"exists/a"}},
+		{`time -p cd exists; echo x > a`, []string{"exists/a"}},
+		{`echo | time cd exists; echo x > a`, []string{"a"}},
+		{`X=1 time cd exists; echo x > a`, []string{"a"}},
+		{`\time cd exists; echo x > a`, []string{"a"}},
+		{`"time" cd exists; echo x > a`, []string{"a"}},
+		{`'time' cd exists; echo x > a`, []string{"a"}},
+		{`command time cd exists; echo x > a`, []string{"a"}},
+		{`env time cd exists; echo x > a`, []string{"a"}},
+		{`time sudo cd exists; echo x > a`, []string{"a"}},
+		// command -v and -V print: they run nothing.
+		{`command -v cd exists; echo x > a`, []string{"a"}},
+		{`command -V cd; echo x > a`, []string{"a"}},
+		{`command -pv cd exists; echo x > a`, []string{"a"}},
+		{`command -p cd exists; echo x > a`, []string{"exists/a"}},
+		{`command -v touch a`, nil},
+	} {
+		t.Run(tt.command, func(t *testing.T) {
+			dir := andOrRoot(t)
+			r := Read(tt.command, dir)
+			got := rels(t, r, dir)
+			if r.Over || !(slices.Equal(got, tt.want) || len(got) == 0 && len(tt.want) == 0) {
+				t.Errorf("targets %v, over %v; want %v", got, r.Over, tt.want)
+			}
+		})
+	}
+}
+
+// An external wrapper runs every builtin as a program: none changes a variable,
+// the arguments, the traps or the functions of this shell (D119).
+func TestBashExternalWrapperState(t *testing.T) {
+	realFolders(t)
+	for _, tt := range []struct {
+		command string
+		want    []string
+	}{
+		{`X=docs; env unset X; echo x > $X/f`, []string{"docs/f"}},
+		{`X=docs; sudo read X; echo x > $X/f`, []string{"docs/f"}},
+		{`X=docs; nohup mapfile X; echo x > $X/f`, []string{"docs/f"}},
+		{`X=docs; env getopts a X; echo x > $X/f`, []string{"docs/f"}},
+		{`X=docs; env source x; echo x > $X/f`, []string{"docs/f"}},
+		{`X=docs; env . x; echo x > $X/f`, []string{"docs/f"}},
+		{`X=docs; env eval 'X=exists'; echo x > $X/f`, []string{"docs/f"}},
+		{`X=docs; env trap 'X=exists' EXIT; echo x > $X/f`, []string{"docs/f"}},
+		{`X=docs; env set -- a; echo x > $X/f`, []string{"docs/f"}},
+		{`X=docs; env shift; echo x > $X/f`, []string{"docs/f"}},
+		{`X=docs; env alias a=b; echo x > $X/f`, []string{"docs/f"}},
+		{`X=docs; env hash -r; echo x > $X/f`, []string{"docs/f"}},
+		{`X=docs; env wait; echo x > $X/f`, []string{"docs/f"}},
+		{`X=docs; env let X=1; echo x > $X/f`, []string{"docs/f"}},
+		// Its own: they do.
+		{`X=docs; unset X; echo x > $X/f`, nil},
+		{`X=docs; command unset X; echo x > $X/f`, nil},
+	} {
+		t.Run(tt.command, func(t *testing.T) {
+			dir := andOrRoot(t)
+			r := Read(tt.command, dir)
+			got := rels(t, r, dir)
+			if tt.want == nil {
+				if len(got) != 0 {
+					t.Errorf("targets %v, want none", got)
+				}
+				return
+			}
+			if r.Over || !slices.Equal(got, tt.want) {
+				t.Errorf("targets %v, over %v; want %v", got, r.Over, tt.want)
+			}
+		})
+	}
+}
+
+// The options of a wrapper, long ones with a value in a word of its own too, are
+// skipped to reach the command; one stele does not know asks (D119).
+func TestBashWrapperOptions(t *testing.T) {
+	realFolders(t)
+	for _, tt := range []struct {
+		command string
+		over    bool
+		want    []string
+	}{
+		{`sudo --user root touch a`, false, []string{"a"}},
+		{`sudo --user=root touch a`, false, []string{"a"}},
+		{`sudo --use root touch a`, false, []string{"a"}},
+		{`sudo -T 10 touch a`, false, []string{"a"}},
+		{`sudo -nH touch a`, false, []string{"a"}},
+		{`sudo -E -n make > out`, false, []string{"out"}},
+		{`sudo --preserve-env=PATH touch a`, false, []string{"a"}},
+		{`sudo --non-interactive touch a`, false, []string{"a"}},
+		{`sudo --group wheel --host h touch a`, false, []string{"a"}},
+		{`timeout --signal KILL 5 touch a`, false, []string{"a"}},
+		{`timeout --kill-after 1 5 touch a`, false, []string{"a"}},
+		{`timeout -k 1 -s KILL 5 touch a`, false, []string{"a"}},
+		{`timeout -sKILL 5 touch a`, false, []string{"a"}},
+		{`timeout --foreground 5 touch a`, false, []string{"a"}},
+		{`timeout --preserve-status 5 touch a`, false, []string{"a"}},
+		{`nice --adjustment 5 touch a`, false, []string{"a"}},
+		{`nice --adjustment=5 touch a`, false, []string{"a"}},
+		{`nice -5 touch a`, false, []string{"a"}},
+		{`nice -n5 touch a`, false, []string{"a"}},
+		{`env --unset X touch a`, false, []string{"a"}},
+		{`env -u X -u Y touch a`, false, []string{"a"}},
+		{`env -i -0 touch a`, false, []string{"a"}},
+		{`env --ignore-environment touch a`, false, []string{"a"}},
+		{`env --argv0 x touch a`, false, []string{"a"}},
+		{`env -- touch a`, false, []string{"a"}},
+		{`stdbuf --output L touch a`, false, []string{"a"}},
+		{`stdbuf -oL -eL touch a`, false, []string{"a"}},
+		{`ionice --class 2 touch a`, false, []string{"a"}},
+		{`ionice -c 2 -n 7 touch a`, false, []string{"a"}},
+		{`ionice -t touch a`, false, []string{"a"}},
+		{`setsid -w touch a`, false, []string{"a"}},
+		{`setsid --fork --wait touch a`, false, []string{"a"}},
+		{`chrt -f 1 touch a`, false, []string{"a"}},
+		{`chrt --fifo 1 touch a`, false, []string{"a"}},
+		{`chrt 0 touch a`, false, []string{"a"}},
+		{`taskset 0x1 touch a`, false, []string{"a"}},
+		{`taskset -c 0,1 touch a`, false, []string{"a"}},
+		{`taskset --cpu-list 0 touch a`, false, []string{"a"}},
+		{`nohup nice -n 5 timeout --signal KILL 5 touch a`, false, []string{"a"}},
+		{`exec -a x touch a`, false, []string{"a"}},
+		{`/usr/bin/time -o log touch a`, false, []string{"a"}},
+		// Unknown options.
+		{`sudo --bogus touch a`, true, nil},
+		{`sudo -Z touch a`, true, nil},
+		{`sudo --s touch a`, true, nil},
+		{`timeout --bogus 5 touch a`, true, nil},
+		{`nice -x touch a`, true, nil},
+		{`env -x touch a`, true, nil},
+		{`env --bogus touch a`, true, nil},
+		{`stdbuf -x touch a`, true, nil},
+		{`ionice -Z touch a`, true, nil},
+		{`setsid -Z touch a`, true, nil},
+		{`chrt -Z 1 touch a`, true, nil},
+		{`nohup -x touch a`, true, nil},
+	} {
+		t.Run(tt.command, func(t *testing.T) {
+			dir := andOrRoot(t)
+			r := Read(tt.command, dir)
+			got := rels(t, r, dir)
+			if r.Over != tt.over {
+				t.Errorf("Over = %v, want %v (targets %v)", r.Over, tt.over, got)
+			}
+			if !tt.over && !slices.Equal(got, tt.want) {
+				t.Errorf("targets %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// xargs runs a command on words it reads: one that writes, or that stele cannot
+// tell, asks; one that only reads does not (D119).
+func TestBashXargs(t *testing.T) {
+	realFolders(t)
+	for _, tt := range []struct {
+		command string
+		over    bool
+		want    []string
+	}{
+		{`ls | xargs -I{} touch out/{}`, true, nil},
+		{`ls | xargs rm`, true, nil},
+		{`ls | xargs -I {} cp {} out/`, true, nil},
+		{`xargs -n1 sed -i s/a/b/`, true, nil},
+		{`xargs -0 sh -c 'echo x'`, true, nil},
+		{`xargs mkdir -p`, true, nil},
+		{`xargs chmod +x`, true, nil},
+		{`xargs tee a`, true, nil},
+		{`xargs $CMD`, true, nil},
+		{`xargs cd exists; echo x > a`, true, []string{"a"}},
+		{`xargs --bogus grep x`, true, nil},
+		{`sudo xargs rm`, true, nil},
+		{`find . | xargs grep -l x`, false, nil},
+		{`xargs echo`, false, nil},
+		{`xargs`, false, nil},
+		{`xargs -n 1 -P4 wc -l`, false, nil},
+		{`xargs -I {} echo {}`, false, nil},
+		{`xargs -I{} -0 cat`, false, nil},
+		{`xargs --max-args 1 --null cat`, false, nil},
+		{`xargs -a list grep x`, false, nil},
+		{`xargs grep x > out`, false, []string{"out"}},
+	} {
+		t.Run(tt.command, func(t *testing.T) {
+			dir := andOrRoot(t)
+			r := Read(tt.command, dir)
+			got := rels(t, r, dir)
+			if r.Over != tt.over {
+				t.Errorf("Over = %v, want %v (targets %v)", r.Over, tt.over, got)
+			}
+			if !slices.Equal(got, tt.want) && !(len(got) == 0 && len(tt.want) == 0) {
+				t.Errorf("targets %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// env -S splits at a space or tab; env takes every word with an = as a
+// variable, whatever its name (D119).
+func TestBashEnvSplitEdges(t *testing.T) {
+	realFolders(t)
+	for _, tt := range []struct {
+		command string
+		over    bool
+		want    []string
+	}{
+		{"env -S 'touch\na'", true, nil},
+		{"env -S 'touch a\rb'", true, nil},
+		{"env -S $'touch a\\vb'", true, nil},
+		{"env -S $'touch a\\fb'", true, nil},
+		{"env -S 'touch \"a\nb\"'", true, nil},
+		{`env -S '=x touch a'`, false, []string{"a"}},
+		{`env =x touch a`, false, []string{"a"}},
+		{`env a-b=1 touch a`, false, []string{"a"}},
+		{`env -S 'a-b=1 touch a'`, false, []string{"a"}},
+		{`env FOO=1 =x touch a`, false, []string{"a"}},
+		{`env =x FOO=1 touch a`, false, []string{"a"}},
+	} {
+		t.Run(tt.command, func(t *testing.T) {
+			dir := andOrRoot(t)
+			r := Read(tt.command, dir)
+			got := rels(t, r, dir)
+			if r.Over != tt.over {
+				t.Errorf("Over = %v, want %v (targets %v)", r.Over, tt.over, got)
+			}
+			if !tt.over && !slices.Equal(got, tt.want) {
+				t.Errorf("targets %v, want %v", got, tt.want)
 			}
 		})
 	}
