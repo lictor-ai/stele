@@ -81,6 +81,15 @@ func TestPowerShellRootRelative(t *testing.T) {
 		{"Start-Process, unnameable cd", `cd $v; Start-Process cmd -RedirectStandardOutput \x`, c, nil, true},
 		// cmd writes \x at the root of the drive.
 		{"cmd, root of the drive", `cmd /c "echo x > \stele.md"`, c, []string{"C:/stele.md"}, false},
+		{"cmd, an apostrophe in the text", `cmd /c "echo it's> stele.md"`, c, []string{"C:/proj/stele.md"}, false},
+		{"cmd, an escaped apostrophe", `cmd /c "echo it\'s> stele.md"`, c, []string{"C:/proj/stele.md"}, false},
+		{"cmd, $ and a backtick are text", "cmd /c 'echo $x `y> stele.md'", c, []string{"C:/proj/stele.md"}, false},
+		{"cmd, a script bash cannot read", `cmd /c "echo ( > stele.md"`, c, nil, true},
+		{"cmd, & runs the next command after", `cmd /c "cd sub & echo x> y1"`, c, []string{"C:/proj/sub/y1"}, false},
+		{"cmd, cd /d", `cmd /c "cd /d D:\x & echo x> y"`, c, []string{"D:/x/y"}, false},
+		{"cmd, CD /D", `cmd /c "CD /D D:\x & echo x> y"`, c, []string{"D:/x/y"}, false},
+		{"cmd, &&", `cmd /c "echo a && echo b> z"`, c, []string{"C:/proj/z"}, false},
+		{"cmd, 2>&1", `cmd /c "echo a 2>&1 > z"`, c, []string{"C:/proj/z"}, false},
 		{"cmd, a path below the folder", `cmd /c "echo x > sub\a.go"`, c, []string{"C:/proj/sub/a.go"}, false},
 		{"cmd, a full path", `cmd /c "echo x > C:\a\b.go"`, c, []string{"C:/a/b.go"}, false},
 		{"cmd, root, from drive D", `cmd /c "echo x > \x"`, `D:\w`, []string{"D:/x"}, false},
@@ -139,22 +148,30 @@ func TestPowerShellRootRelativeProvider(t *testing.T) {
 	for _, tt := range []struct {
 		name, cmd, cwd, want string
 	}{
-		{"cd to a UNC folder", `cd \\srv\sh\a; Set-Content \x y`, `C:\proj`, "C:/x"},
-		{"pushd to a UNC folder", `pushd \\srv\sh\a; Set-Content /x y`, `C:\proj`, "C:/x"},
-		{"FileSystem::", `cd FileSystem::D:\a; Set-Content \x y`, `C:\proj`, "C:/x"},
-		{"a qualified FileSystem::", `cd Microsoft.PowerShell.Core\FileSystem::D:\a; Set-Content \x y`, `C:\proj`, "C:/x"},
-		{"extended-length prefix", `cd \\?\D:\a; Set-Content \x y`, `C:\proj`, "C:/x"},
-		{"a UNC location the hook starts in", `Set-Content \x y`, `\\srv\sh\a`, "//srv/sh/x"},
+		{"cd to a UNC folder", `cd \\srv\sh\a; Set-Content \x y`, `C:\proj`, "C:/proj/x"},
+		{"pushd to a UNC folder", `pushd \\srv\sh\a; Set-Content /x y`, `C:\proj`, "C:/proj/x"},
+		{"FileSystem::", `cd FileSystem::D:\a; Set-Content \x y`, `C:\proj`, "C:/proj/x"},
+		{"a qualified FileSystem::", `cd Microsoft.PowerShell.Core\FileSystem::D:\a; Set-Content \x y`, `C:\proj`, "C:/proj/x"},
+		{"extended-length prefix", `cd \\?\D:\a; Set-Content \x y`, `C:\proj`, "C:/proj/x"},
+		{"a UNC location the hook starts in", `Set-Content \x y`, `\\srv\sh\a`, "//srv/sh/a/x"},
+		{"below the process folder", `cd \\srv\sh\a; Set-Content \d\x y`, `C:\proj`, "C:/proj/d/x"},
+		{"a drive cd leaves it", `cd FileSystem::D:\a; cd D:\w; Set-Content \x y`, `C:\proj`, "D:/x"},
+		{"a UNC cd and back to a drive", `cd \\srv\sh\a; cd D:\w; Set-Content \x y`, `C:\proj`, "D:/x"},
+		{"a pushd of a drive, and its popd", `cd FileSystem::D:\a; pushd D:\w; Set-Content \x y`, `C:\proj`, "D:/x"},
+		{"a popd back into it", `cd D:\w; pushd FileSystem::D:\a; popd; Set-Content \x y`, `C:\proj`, "D:/x"},
 		{"a path from the UNC location is the share's", `Set-Content \\srv\sh\x y`, `\\srv\sh\a`, "//srv/sh/x"},
 	} {
 		t.Run(tt.name+"/codex", func(t *testing.T) {
 			r := ReadPowerShellIn(tt.cmd, tt.cwd, true)
+			if r2 := ReadPowerShellIn(tt.cmd, tt.cwd, false); tt.want == "D:/x" && (r2.Over || len(r2.Targets) != 1 || filepath.ToSlash(r2.Targets[0].Path) != "D:/x") {
+				t.Errorf("session: %+v, want D:/x", r2)
+			}
 			if r.Over || len(r.Targets) != 1 || filepath.ToSlash(r.Targets[0].Path) != tt.want {
 				t.Errorf("%+v, want %s", r, tt.want)
 			}
 		})
-		if tt.name == "a path from the UNC location is the share's" {
-			continue // absolute: exact in a session too
+		if tt.want == "D:/x" || tt.name == "a path from the UNC location is the share's" {
+			continue // a drive named by a cd, or an absolute path: exact in a session too
 		}
 		t.Run(tt.name+"/session", func(t *testing.T) {
 			r := ReadPowerShellIn(tt.cmd, tt.cwd, false)
@@ -162,6 +179,20 @@ func TestPowerShellRootRelativeProvider(t *testing.T) {
 				t.Errorf("%+v, want NetFolder", r)
 			}
 		})
+	}
+	// The process's drive is not changed by the folder: \x after a qualified
+	// folder that was pushed over is the process's again.
+	r0 := ReadPowerShellIn(`cd FileSystem::D:\a; pushd D:\w; popd; Set-Content \x y`, `C:\proj`, true)
+	if r0.Over || len(r0.Targets) != 1 || filepath.ToSlash(r0.Targets[0].Path) != "C:/proj/x" {
+		t.Errorf("popd into a qualified folder: %+v", r0)
+	}
+	// C:x is relative to drive C's own last location, not tracked; and a .. does not leave the folder.
+	for _, c := range []string{`cd FileSystem::D:\a; Set-Content C:x y`, `cd \\srv\sh\a; Set-Content C:x y`, `cd \\srv\sh\a; Set-Content \..\x y`} {
+		for _, net := range []bool{true, false} {
+			if r := ReadPowerShellIn(c, `C:\proj`, net); !r.Over {
+				t.Errorf("%s (codex=%v): %+v, want Over", c, net, r)
+			}
+		}
 	}
 	// A relative path is the location's, as before.
 	r := ReadPowerShellIn(`cd \\srv\sh\a; Set-Content x y`, `C:\proj`, false)
