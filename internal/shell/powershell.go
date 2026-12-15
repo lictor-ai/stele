@@ -86,14 +86,16 @@ func ReadPowerShellIn(command, cwd string, netKnown bool) Result {
 	// ($env:BASH_ENV), and which may set IFS (#224); readBash looks for
 	// one in the environment.
 	r.ifs = strings.Contains(command, "BASH_ENV")
+	r.ifsEnv = r.ifs
 	from := r.ifs
+	fromEnv := r.ifsEnv
 	p := &psReader{res: r, vars: map[string]string{}, set: map[string]bool{}, dir: clean(cwd), dirOK: cwd != "", net: clean(cwd), netOK: cwd != "" && netKnown, persist: !netKnown}
 	p.start()
 	p.run(command)
-	if r.ifs && !from {
+	if r.ifs && !from || r.ifsEnv && !fromEnv {
 		// A bash script in it noted IFS as set: read it again with IFS
 		// set from the start, as Targets does (#224).
-		r = &results{seen: map[string]int{}, ifs: true}
+		r = &results{seen: map[string]int{}, ifs: true, ifsEnv: r.ifsEnv}
 		p = &psReader{res: r, vars: map[string]string{}, set: map[string]bool{}, dir: clean(cwd), dirOK: cwd != "", net: clean(cwd), netOK: cwd != "" && netKnown, persist: !netKnown}
 		p.start()
 		p.run(command)
@@ -2791,7 +2793,7 @@ func (p *psReader) nestedText(script string, bash bool) {
 		// The set is kept as the command sets, not built for each read, which
 		// would cost the variables set times the scripts read (#226).
 		if p.res.foldIFS {
-			p.res.ifs = true
+			p.res.ifs, p.res.ifsEnv = true, true
 		}
 		if p.res.foldGlob {
 			p.res.globOpt = true
@@ -2799,7 +2801,7 @@ func (p *psReader) nestedText(script string, bash bool) {
 		if p.cmdScript {
 			script = cmdAsBash(script, p.dir)
 		}
-		if !readBash(p.res, script, p.dir, p.dirOK, p.depth, map[string]bool{}, p.res.folded) {
+		if !readBash(p.res, script, p.dir, p.dirOK, p.depth, map[string]bool{}, p.res.folded, []word{}) {
 			p.res.unknown++
 			if p.cmdScript {
 				p.res.over = true // a script read as bash's that bash cannot read: not a path stele knows (D118)

@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 )
 
 // In bash a quoted * ? [ or ], or one after a backslash, is a character, not
@@ -95,7 +96,7 @@ func TestTargetsQuotedGlob(t *testing.T) {
 			want = append(want, Target{Path: filepath.Join(dir, f), Kind: Remove})
 		}
 		got, unknown := Targets(tt.command, dir)
-		if diff := cmp.Diff(want, got); diff != "" {
+		if diff := cmp.Diff(want, got, cmpopts.EquateEmpty()); diff != "" {
 			t.Errorf("Targets(%q) (-want +got):\n%s", tt.command, diff)
 		}
 		if unknown != tt.unknown {
@@ -138,7 +139,7 @@ func TestTargetsGlobInDirectory(t *testing.T) {
 			want = append(want, Target{Path: filepath.Join(root, filepath.FromSlash(f)), Kind: Remove})
 		}
 		got, unknown := Targets(tt.command, cwd)
-		if diff := cmp.Diff(want, got); diff != "" {
+		if diff := cmp.Diff(want, got, cmpopts.EquateEmpty()); diff != "" {
 			t.Errorf("Targets(%q) (-want +got):\n%s", tt.command, diff)
 		}
 		if unknown != 0 {
@@ -170,9 +171,12 @@ func TestTargetsSplitExpansion(t *testing.T) {
 		{command: "X='a\tb'; rm $X; X='a\nb'; rm $X", unknown: 2},
 		{command: "X=$'a\tb'; rm $X", unknown: 1},
 		{command: `IFS=x; X=axb; rm $X`, unknown: 1},
-		{command: `X=a; IFS=x; rm $X`, unknown: 1},
-		{command: `X=a; bash -c 'IFS=x'; rm $X`, unknown: 1},
-		{command: `X=a; rm $X; IFS=x`, unknown: 1},
+		// IFS is followed as a variable is (D120): a value with none of its
+		// characters is not split, and what is set in another shell or after
+		// the use does not reach it.
+		{command: `X=a; IFS=x; rm $X`, want: []string{"a"}},
+		{command: `X=a; bash -c 'IFS=x'; rm $X`, want: []string{"a"}},
+		{command: `X=a; rm $X; IFS=x`, want: []string{"a"}},
 		// IFS named across a line continuation, or by a name an expansion
 		// builds: bash still splits on x.
 		{command: "I\\\nFS=x; Y=axb; rm $Y", unknown: 1},
@@ -233,7 +237,7 @@ func TestTargetsSplitExpansion(t *testing.T) {
 		if tt.command == `X='a b'; cp a $X` {
 			want, got = nil, nil // cp's targets aside: only the unknown counts
 		}
-		if diff := cmp.Diff(want, got); diff != "" {
+		if diff := cmp.Diff(want, got, cmpopts.EquateEmpty()); diff != "" {
 			t.Errorf("Targets(%q) (-want +got):\n%s", tt.command, diff)
 		}
 		if unknown != tt.unknown {

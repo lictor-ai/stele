@@ -119,7 +119,7 @@ func TestBashFunctionCall(t *testing.T) {
 		{"a return after a pushd", `f() { pushd exists; [ -f x ] || return; popd; }; f; echo > a`, true, 0, nil},
 		{"a helper that runs its arguments", `run() { "$@"; }; run make; echo > a`, false, 0, []string{"a"}},
 		{"a helper that runs its arguments, cp", `run() { "$@"; }; run cp a exists/x.go`, false, 0, []string{"exists/x.go"}},
-		{"a helper that runs $1", `run() { $1 "${@:2}"; }; run touch exists/x.go`, false, 1, nil},
+		{"a helper that runs $1", `run() { $1 "${@:2}"; }; run touch exists/x.go`, true, 0, nil},
 		{"retry", `retry() { "$@" && return 0; }; retry tee exists/x`, false, 0, []string{"exists/x"}},
 		{"a logger", `log() { echo "$@" >&2; }; log hi`, false, 0, nil},
 		{"a dynamic command word", `h() { "$Y"; }; g() { cd exists; }; g; echo > a`, false, 0, []string{"exists/a"}},
@@ -145,7 +145,7 @@ func TestBashFunctionCall(t *testing.T) {
 		{"trap -p is not an action", `f() { echo > t; }; trap f EXIT; trap -p EXIT; cd exists`, false, 0, []string{"exists/t"}},
 		{"set -- in a body", `f() { set -- touch t; "$@"; }; f echo hi`, false, 0, []string{"t"}},
 		{"shift in a body", `f() { shift; "$@"; }; f x cp a internal/x.go`, false, 0, []string{"internal/x.go"}},
-		{"shift in a branch", `f() { if c; then shift; fi; "$@"; }; f cp a internal/x.go`, false, 0, nil},
+		{"shift in a branch", `f() { if c; then shift; fi; "$@"; }; f cp a internal/x.go`, true, 0, nil}, // the arguments are not known: the command word asks (D120)
 		{"arguments handed on", `run() { "$@"; }; wrap() { run "$@"; }; wrap cp a internal/x.go`, false, 0, []string{"internal/x.go"}},
 		{"an argument from a variable", `X=internal; run() { "$@"; }; run touch $X/x.go`, false, 0, []string{"internal/x.go"}},
 
