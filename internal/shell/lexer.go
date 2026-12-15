@@ -2137,7 +2137,7 @@ func (p *parser) evalBuilt(s string, inPipe bool) *parser {
 		return nil
 	}
 	p.res.readIFS(s)
-	q := &parser{src: s, res: p.res, vars: p.vars, dyn: p.dyn, fold: p.fold, dir: p.dir, dirOK: p.dirOK, alts: p.alts, depth: p.depth, since: p.since, args: p.args, zero: p.zero, loopArgs: p.loopArgs, inEval: true}
+	q := &parser{src: s, res: p.res, vars: p.vars, dyn: p.dyn, fold: p.fold, dir: p.dir, dirOK: p.dirOK, alts: p.alts, depth: p.depth, since: p.since, args: p.args, zero: p.zero, loopArgs: p.loopArgs, inEval: true, retAbove: p.sawReturn || p.retAbove}
 	if !inPipe {
 		// What it assigns in a body here is unknown at the body's end. Its
 		// list closes every frame it opens, so q.last ends as p.last began

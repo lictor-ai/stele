@@ -337,6 +337,10 @@ func TestBashTrapNumberReturn(t *testing.T) {
 		{"two callers up", pre + `f() { [ -n "$PID" ] && return; g; }; g() { h; }; h() { sleep 0 & PID=$!; }; f; trap "echo $PID" EXIT`, true, nil},
 		{"a callee returned, not a caller", `g() { return; }; f() { g; sleep 0 & PID=$!; }; f; trap "kill $PID" EXIT`, false, nil},
 		{"a call before a return", `g() { sleep 0 & PID=$!; }; f() { g; return; }; f; trap "kill $PID" EXIT`, false, nil},
+		{"an eval of a function after a return", pre + `f() { [ -n "$PID" ] && return; eval g; }; g() { sleep 0 & PID=$!; }; f; trap "echo $PID" EXIT`, true, nil},
+		{"an eval of the assignment after a return", pre + `f() { [ -n "$PID" ] && return; eval "sleep 0 & PID=\$!"; }; f; trap "echo $PID" EXIT`, true, nil},
+		{"an eval with no return", `f() { eval "./server & PID=\$!"; }; f; trap "kill $PID" EXIT`, false, nil},
+		{"a bash -c does not set it here", pre + `f() { [ -n "$PID" ] && return; bash -c 'sleep 0 & PID=$!'; }; f; trap "echo $PID" EXIT`, true, nil},
 		{"no return", `start() { ./server & PID=$!; }; start; trap "kill $PID" EXIT`, false, nil},
 		{"a return after it", `start() { ./server & PID=$!; return; }; start; trap "kill $PID" EXIT`, false, nil},
 	})
