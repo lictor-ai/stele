@@ -74,6 +74,8 @@ type parser struct {
 	zero      *word  // $0: the name word of bash -c SCRIPT NAME, nil when not known (D120)
 	prefixing bool   // a prefix assignment is being made, for the command that follows it (D120)
 	loopArgs  bool   // the command has a loop and a shift or set: its own arguments are not the same at each lap
+	bak       string // the backup suffix of the sed -i or perl -i being read: the files it edits leave one (D125)
+	bakPerl   bool   // bak is perl's
 	defEnd    bool // a function's definition was just read: a redirection after it is run by each call (D115)
 	top       bool // the script is the command's own or a bash -c's, read line by line: the aliases in effect are known (D121)
 	aregs     []aliasReg // the values of aliases being read, which their own name does not expand (D121)
@@ -84,6 +86,7 @@ type parser struct {
 	frames  []frame
 	last    [kinds]int
 	forNext bool // the next { … } is the body of a for or select
+	forPend *forBind // the for command just read: the do after it starts its loop (D125)
 	piped   bool // the command finished is in a pipeline or the background
 	// log are the assignments made while a { … } group is open, which a |
 	// or & after it puts in a subshell. ended is the group just closed,
@@ -152,6 +155,9 @@ type frame struct {
 	dflt    bool   // a case with a * arm
 	iter    bool   // a loop: a break, continue or return read after the folder changed
 	loop    bool   // a loop, with a record in results.loops (D116)
+	forVar  string   // a for loop whose words are all known: the variable, its words and where its body starts (D125)
+	forVals []string
+	forAt   int
 	begin   dstate // where it began, as it was read: a redirection of the whole is placed there
 	cond    int
 	prev    int // the frame of this kind it hides, as in last
@@ -549,6 +555,7 @@ func (p *parser) list(term string) {
 						p.frames[len(p.frames)-1].fn = true
 					case p.forNext:
 						p.forNext = false
+						p.forPend = nil // for X in …; { …; }: read once, as before
 						p.push(kBody)
 						p.openLoop()
 					default:
@@ -606,8 +613,10 @@ func (p *parser) list(term string) {
 							p.frames[l-1].head = false
 						} else {
 							p.push(kLoop) // for, select
+							p.forDo()
 						}
 					case "done":
+						p.forEach(p.last[kLoop], base)
 						p.closeCompound(p.last[kLoop], base)
 					case "fi":
 						p.closeCompound(p.last[kIf], base)
@@ -1272,6 +1281,14 @@ func (p *parser) readWord() word {
 	}
 	for p.i < len(p.src) && !p.err {
 		c := p.src[p.i]
+		if (c == '<' || c == '>') && p.has(string(c)+"(") && openBrace(w.lit) {
+			// <( ) and >( ) inside a brace group: bash runs the substitution and the
+			// word is /dev/fd/N, which is no file (D125).
+			p.i += 2
+			p.sub()
+			b.WriteString("/dev/fd/63")
+			continue
+		}
 		if strings.IndexByte(" \t\r\n;&|()<>", c) >= 0 {
 			break
 		}
@@ -1355,6 +1372,20 @@ func (p *parser) readWord() word {
 	}
 	p.tail(&w)
 	return w
+}
+
+// openBrace reports whether the unquoted braces a word has written leave a { open.
+func openBrace(ls []lit) bool {
+	n := 0
+	for _, l := range ls {
+		switch l.c {
+		case '{':
+			n++
+		case '}':
+			n--
+		}
+	}
+	return n > 0
 }
 
 // crlfContinued reports whether script holds a backslash before CR LF. Linux's
@@ -1572,6 +1603,7 @@ func (p *parser) expand(b *strings.Builder, w *word, name string, quoted bool) {
 	if p.dyn[name] {
 		p.dep(w, name)
 		w.dynamic = true
+		w.param = w.param || p.dyn[askVar+name] // a loop variable made of words that ask (D125)
 		return
 	}
 	v, ok := p.vars[name]
@@ -1944,10 +1976,8 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 		}
 	case "for", "select":
 		p.forNext = true // for X in …; { …; } may run its body no time
-		// for X in …: X is each word in turn, and the last one after.
-		if len(args) > 0 {
-			p.forgetWord(args[0])
-		}
+		// for X in …: X is each word in turn, and the last one after (D125).
+		p.forStart(name(words[0]) == "for", args)
 	case "let":
 		for _, a := range args {
 			p.arith(a.raw)
@@ -1968,7 +1998,7 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 		for _, a := range args {
 			p.useDeps(a)
 			if _, ok := p.dynTrapText(a); a.dynamic && !ok {
-				p.res.ifs = true
+				p.res.ifs, p.res.globDyn = true, true
 				p.forget("IFS") // a DEBUG or ERR trap runs between the commands after it (D120)
 			} else if strings.Contains(a.text, "IFS") {
 				p.forget("IFS")
@@ -2132,7 +2162,7 @@ func readBash(res *results, script, dir string, dirOK bool, depth int, dyn, fold
 	// the scripts read.
 	res.readIFS(script)
 	q := &parser{src: script, res: res, vars: map[string]string{}, dyn: dyn, fold: fold, dir: dir, dirOK: dirOK, depth: depth, args: args, zero: zero}
-	q.loopArgs = loopWord.MatchString(script) && shiftWord.MatchString(script)
+	q.loopArgs = loopShifts(script)
 	q.top = true
 	if q.loopArgs {
 		q.args = nil // a loop that shifts reads another argument at each lap (D120)
@@ -2759,6 +2789,9 @@ func (p *parser) forget(name string) {
 	if name == "IFS" {
 		p.res.ifs = true
 	}
+	if p.dyn[askVar+name] {
+		p.setDyn(askVar+name, false)
+	}
 	p.delVar(name)
 	p.setDyn(name, true)
 	if p.dyn[nameref+name] {
@@ -2768,7 +2801,7 @@ func (p *parser) forget(name string) {
 
 // forgetAll makes every variable unknown, as unset $n may unset any.
 func (p *parser) forgetAll() {
-	p.res.ifs = true // IFS among them: bash may split differently (#224)
+	p.res.ifs, p.res.globDyn = true, true // IFS among them: bash may split differently (#224)
 	p.clearVars("")  // clear walks the map's whole capacity
 	p.setDyn(allVars, true)
 }
@@ -3065,7 +3098,7 @@ func (p *parser) cd(pushd bool, args []word) {
 		p.lost()
 		return
 	case w.glob:
-		if p.res.globOpts() || dotdotAfterGlob(w.text) {
+		if p.globOpts() || dotdotAfterGlob(w.text) {
 			p.lost()
 			return
 		}
@@ -3196,9 +3229,11 @@ func operands(args []word, takes []string) []word {
 	return out
 }
 
-// sed adds the files of sed -i.
+// sed adds the files of sed -i, and the backup each one leaves when the last -i
+// or --in-place gives a suffix (D125).
 func (p *parser) sed(args []word) {
 	inPlace, script := false, false
+	suffix := ""
 	var ops []word
 	for i := 0; i < len(args); i++ {
 		a := args[i].text
@@ -3212,7 +3247,10 @@ func (p *parser) sed(args []word) {
 			opt, _, hasValue := strings.Cut(a, "=")
 			switch opt {
 			case "--in-place":
-				inPlace = true
+				inPlace, suffix = true, ""
+				if hasValue {
+					suffix = a[len(opt)+1:]
+				}
 			case "--expression", "--file":
 				script = true
 				if !hasValue {
@@ -3229,7 +3267,7 @@ func (p *parser) sed(args []word) {
 			for j := 0; j < len(c); j++ {
 				switch c[j] {
 				case 'i': // the rest is the backup suffix
-					inPlace = true
+					inPlace, suffix = true, c[j+1:]
 					// BSD sed takes the suffix as its own word: sed -i '' …
 					if c == "i" && i+1 < len(args) && args[i+1].text == "" {
 						i++
@@ -3256,14 +3294,17 @@ func (p *parser) sed(args []word) {
 	if !script && len(ops) > 0 {
 		ops = ops[1:] // the script
 	}
+	p.bak = suffix
 	for _, a := range ops {
 		p.add(a, SedInPlace)
 	}
+	p.bak = ""
 }
 
 // perl adds the files of perl -i.
 func (p *parser) perl(args []word) {
 	inPlace, script := false, false
+	suffix := ""
 	var ops []word
 loop:
 	for i := 0; i < len(args); i++ {
@@ -3287,7 +3328,7 @@ loop:
 				}
 				break cluster
 			case 'i': // the rest is the backup extension
-				inPlace = true
+				inPlace, suffix = true, c[j+1:]
 				break cluster
 			case 'M', 'm', 'I', 'x', 'C', 'd', 'D', 'F':
 				break cluster // the rest is the option's argument
@@ -3304,9 +3345,11 @@ loop:
 	if !script && len(ops) > 0 {
 		ops = ops[1:] // the script file
 	}
+	p.bak, p.bakPerl = suffix, true
 	for _, a := range ops {
 		p.add(a, PerlInPlace)
 	}
+	p.bak, p.bakPerl = "", false
 }
 
 // copyTo adds what mv, cp or ln leave behind: the last operand, or each
@@ -3353,7 +3396,7 @@ func (p *parser) copyDest(cmd string, ops []word, dirWord *word, optForm bool) {
 			}
 			switch {
 			case len(ms) == 0:
-				if p.res.globOpts() {
+				if p.globOpts() {
 					p.copyOps(cmd, base, nil) // nullglob: the word is gone
 				}
 				p.res.over = p.res.over || windows // Git Bash names the pattern another way
@@ -3528,11 +3571,11 @@ func (p *parser) destGlob(cmd string, d word, srcs []word) (ms []string, unsure,
 	if !dotdot {
 		var ok bool
 		if ms, ok = p.glob(d); ok {
-			unsure = len(ms) > 1 || p.res.globOpts()
+			unsure = len(ms) > 1 || p.globOpts()
 			for _, m := range ms {
 				unsure = unsure || p.optionLike(d, m, false)
 			}
-			if p.res.globOpts() {
+			if p.globOpts() {
 				p.add(asWritten(d), Copy) // nullglob, or other names than stele matched
 			}
 			return ms, unsure, false
@@ -3593,12 +3636,12 @@ func (p *parser) add(w word, k Kind) {
 		}
 		// A shell whose matching stele does not follow (nullglob, failglob, dotglob,
 		// noglob…) may match other names, or none and write nothing (D117).
-		if p.res.globOpts() {
+		if p.globOpts() {
 			p.res.over = true
 		}
 		if len(matches) > 0 {
 			for _, m := range matches {
-				p.res.add(m, k)
+				p.put(m, k, w)
 			}
 			return
 		}
@@ -3618,7 +3661,42 @@ func (p *parser) add(w word, k Kind) {
 		}
 		return
 	}
+	p.put(path, k, w)
+}
+
+// put adds the target path of the word w, and the backup an in-place edit
+// leaves beside it when -i, or --in-place, gave a suffix (D125).
+func (p *parser) put(path string, k Kind, w word) {
 	p.res.add(path, k)
+	if p.bak == "" || k != SedInPlace && k != PerlInPlace {
+		return
+	}
+	if !strings.ContainsAny(p.bak, `*/\`) {
+		p.res.add(path+p.bak, Create) // FILE+SUFFIX
+		return
+	}
+	// A suffix with a * or a / is a template: each * is the name of the file as it
+	// was given and a / puts the backup in another folder, which must exist (GNU
+	// sed 4.9: -i'bk/*' on sub/g makes bk/sub/g). perl does the same with its own
+	// rule for the name. Where the name is not one stele can place, or the file
+	// is given with a folder, the rule is not certain: the backup is asked about.
+	if p.bakPerl || w.glob || w.dynamic || strings.ContainsAny(w.text, `/\`) {
+		p.res.over = true
+		p.res.unknown++
+		if p.bakPerl || w.glob || w.dynamic {
+			return
+		}
+	}
+	tpl := p.bak
+	if !strings.Contains(tpl, "*") {
+		tpl = "*" + tpl
+	}
+	if b, ok := p.resolve(word{text: strings.ReplaceAll(tpl, "*", w.text)}); ok {
+		p.res.add(b, Create)
+		return
+	}
+	p.res.over = true
+	p.res.unknown++
 }
 
 // unread asks, as Result.Over, when the word w, a write target or the command

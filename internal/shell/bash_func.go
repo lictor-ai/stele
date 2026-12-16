@@ -755,3 +755,12 @@ var (
 	loopWord  = regexp.MustCompile(`\b(while|until|for|select)\b`)
 	shiftWord = regexp.MustCompile(`\b(shift|set)\b`)
 )
+
+// loopShifts reports whether a shift or a set follows the first loop of the
+// script: only then may a loop read another argument at each lap. A set before
+// every loop (`set -- a b; for x; do …`) leaves the arguments the loop reads
+// as they are (D125).
+func loopShifts(script string) bool {
+	l := loopWord.FindStringIndex(script)
+	return l != nil && shiftWord.FindStringIndex(script[l[0]:]) != nil
+}

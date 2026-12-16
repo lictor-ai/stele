@@ -500,14 +500,14 @@ func (p *parser) aliasHarmless(name string, d *aliasDef, rest string) bool {
 	r.aliasBusy[name] = true
 	r.aliasDepth++
 	r.probing++
-	ifs, ifsEnv, globOpt, noBrace, errexit, fx := r.ifs, r.ifsEnv, r.globOpt, r.noBrace, r.errexit, r.probeFx
+	ifs, ifsEnv, globOpt, noBrace, errexit, fx, gd := r.ifs, r.ifsEnv, r.globOpt, r.noBrace, r.errexit, r.probeFx, r.globDyn
 	moves := r.moves
 	// The use as written, without the alias, and as the alias reads it: what the
 	// words and redirections of the use do by themselves is not the alias's.
 	as := p.probeRead(name + rest)
 	was := p.probeRead(text)
 	r.moves = moves
-	r.ifs, r.ifsEnv, r.globOpt, r.noBrace, r.errexit, r.probeFx = ifs, ifsEnv, globOpt, noBrace, errexit, fx
+	r.ifs, r.ifsEnv, r.globOpt, r.noBrace, r.errexit, r.probeFx, r.globDyn = ifs, ifsEnv, globOpt, noBrace, errexit, fx, gd
 	r.probing--
 	delete(r.aliasBusy, name)
 	r.aliasDepth--

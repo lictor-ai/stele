@@ -95,7 +95,7 @@ func ReadPowerShellIn(command, cwd string, netKnown bool) Result {
 	if r.ifs && !from || r.ifsEnv && !fromEnv {
 		// A bash script in it noted IFS as set: read it again with IFS
 		// set from the start, as Targets does (#224).
-		r = &results{seen: map[string]int{}, ifs: true, ifsEnv: r.ifsEnv}
+		r = &results{seen: map[string]int{}, ifs: true, ifsEnv: r.ifsEnv, globDyn: r.globDyn}
 		p = &psReader{res: r, vars: map[string]string{}, set: map[string]bool{}, dir: clean(cwd), dirOK: cwd != "", net: clean(cwd), netOK: cwd != "" && netKnown, persist: !netKnown}
 		p.start()
 		p.run(command)

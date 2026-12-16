@@ -150,16 +150,16 @@ func TestTargets(t *testing.T) {
 
 		// sed -i and perl -i.
 		{command: "sed -i 's/a/b/' a.go b.go", want: []Target{at("a.go", S), at("b.go", S)}},
-		{command: "sed -i.bak -e s/a/b/ a.go", want: []Target{at("a.go", S)}},
+		{command: "sed -i.bak -e s/a/b/ a.go", want: []Target{at("a.go", S), at("a.go.bak", Create)}},
 		{command: "sed -Ei s/x/y/ f", want: []Target{at("f", S)}},
-		{command: "sed --in-place=.b s/x/y/ f", want: []Target{at("f", S)}},
+		{command: "sed --in-place=.b s/x/y/ f", want: []Target{at("f", S), at("f.b", Create)}},
 		{command: "sed --in-place --expression=s/x/y/ f", want: []Target{at("f", S)}},
 		{command: "sed -i '' s/x/y/ f", want: []Target{at("f", S)}},
-		{command: "sed -ie s/a/b/ x.go", want: []Target{at("x.go", S)}},
+		{command: "sed -ie s/a/b/ x.go", want: []Target{at("x.go", S), at("x.goe", Create)}},
 		{command: "sed -n 's/a/b/p' a.go", want: nil},
 		{command: "sed s/x/y/ f > f2", want: []Target{at("f2", R)}},
 		{command: "perl -pi -e 's/a/b/' a.go", want: []Target{at("a.go", P)}},
-		{command: "perl -i.bak -pe 's/a/b/' a.go", want: []Target{at("a.go", P)}},
+		{command: "perl -i.bak -pe 's/a/b/' a.go", want: []Target{at("a.go", P), at("a.go.bak", Create)}},
 		{command: "perl -0777 -pi -e 's/a/b/' a.go", want: []Target{at("a.go", P)}},
 		{command: "perl -i script.pl a.go", want: []Target{at("a.go", P)}},
 		{command: "perl -ne print a.go", want: nil},
@@ -181,7 +181,7 @@ func TestTargets(t *testing.T) {
 		{command: `echo >out\ file`, want: []Target{at("out file", R)}},
 		{command: `$'x' > f`, want: []Target{at("f", R)}},
 		{command: "if true; then echo > a.go; fi", want: []Target{at("a.go", R)}},
-		{command: "for f in x; do echo > $f; done", unknown: 1},
+		{command: "for f in x; do echo > $f; done", want: []Target{at("x", R)}},
 		{command: "case x in a) echo > a.go;; esac", want: []Target{at("a.go", R)}},
 		{command: "echo one \\\n  > a.go", want: []Target{at("a.go", R)}},
 		{command: "echo x > a.go\r\necho y > a.go", want: []Target{at("a.go", R)}},
@@ -522,13 +522,13 @@ func TestTargetsVarsSetByCommand(t *testing.T) {
 		{command: "OPTARG=a; getopts ab: o; echo > $OPTARG/b", unknown: 1},
 		{command: "X=a; wait -p X; echo > $X/b", unknown: 1},
 		// A loop variable, inside the loop and after it.
-		{command: "X=a; for X in c d; do echo > $X/b; done", unknown: 1},
+		{command: "X=a; for X in c d; do echo > $X/b; done", want: []Target{at("c/b", R), at("d/b", R)}},
 		{command: "X=a; for X in c d; do :; done; echo > $X/b", unknown: 1},
 		{command: "for E in c; do :; done; echo > $E/b", unknown: 1},
 		{command: "X=a; for X\ndo :; done; echo > $X/b", unknown: 1},
 		{command: "X=a; select X in c d; do break; done; echo > $X/b", unknown: 1},
 		{command: "X=a; for f in *.go; do :; done; echo > $X/b", want: []Target{at("a/b", R)}},
-		{command: "for f in a; do echo > $f.go; done; echo > c", want: []Target{at("c", R)}, unknown: 1},
+		{command: "for f in a; do echo > $f.go; done; echo > c", want: []Target{at("a.go", R), at("c", R)}},
 		// Arithmetic that assigns.
 		{command: "X=a; for ((X=0; X<3; X++)); do :; done; echo > $X/b", unknown: 1},
 		{command: "X=a; for ((i=0; i<3; i++)); do :; done; echo > $X/b", want: []Target{at("a/b", R)}},
@@ -586,7 +586,7 @@ func TestTargetsVarsSetByCommand(t *testing.T) {
 		{command: "X=a; eval \"$cmd\"; echo > $X/b", unknown: 2},
 		// A cd to an unknown variable leaves the directory unknown.
 		{command: "read d; cd $d; echo > b", unknown: 1},
-		{command: "for d in a c; do cd $d; done; echo > b", unknown: 1},
+		{command: "for d in a c; do cd $d; done; echo > b", want: []Target{at("a/c/b", R), at("b", R)}},
 		// What a nested shell sets stays there.
 		{command: "X=a; bash -c 'read X'; echo > $X/b", want: []Target{at("a/b", R)}},
 	}
