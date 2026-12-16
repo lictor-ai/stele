@@ -358,6 +358,7 @@ func (p *parser) sourceUnknown(cmd word) {
 	p.clearVars("HOME")
 	p.setDyn(sourced, true)
 	p.res.ifs = p.res.ifs || p.res.muted == 0 // the script may set IFS (#224); a body being defined is read again at a call
+	p.res.globDyn = p.res.globDyn || p.res.muted == 0
 	p.args = nil                              // and shift or set the arguments (D120)
 	if !cmd.dynamic {
 		p.res.setFnsAny() // and define or remove functions (D115)

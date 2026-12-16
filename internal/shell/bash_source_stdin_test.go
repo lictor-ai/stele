@@ -33,7 +33,7 @@ func TestSourceStdin(t *testing.T) {
 		{"in a pipeline", "cat <<E | . /dev/stdin\nX=3\nE\necho x > $X", nil, 1},
 		{"a process substitution", ". <(echo X=3)\necho x > $X", nil, 1},
 		{"the terminal", ". /dev/stdin\necho x > $X", nil, 1},
-		{"a loop", "for i in a b; do\n. /dev/stdin <<E\nX=$i\nE\necho x > $X\ndone", nil, 1},
+		{"a loop", "for i in a b; do\n. /dev/stdin <<E\nX=$i\nE\necho x > $X\ndone", []string{"a", "b"}, 0},
 		{"return in the body", ". /dev/stdin <<'E'\nX=1\nreturn\nX=2\nE\necho x > $X", nil, 1},
 		{"return in a here-string", ". /dev/stdin <<<'X=1; return; X=2'\necho x > $X", nil, 1},
 		{"a conditional return", ". /dev/stdin <<'E'\nX=1\ntrue && return\nX=2\nE\necho x > $X", nil, 1},

@@ -150,18 +150,18 @@ func Read(command, cwd string) Result {
 // IFS as set midway, it is read again with IFS set from the start, with
 // budgets of its own, so a command costs at most twice its reading (#224).
 func readCommand(command, cwd string, ifs bool) *results {
-	return readCommandEnv(command, cwd, ifs, false)
+	return readCommandEnv(command, cwd, ifs, false, false)
 }
 
 // readCommandEnv is readCommand with env set when IFS may come from outside the
 // command from the start (BASH_ENV), as a read again does after one noted it midway.
-func readCommandEnv(command, cwd string, ifs, env bool) *results {
-	r := &results{seen: map[string]int{}, ifs: ifs, ifsEnv: env, src: command}
+func readCommandEnv(command, cwd string, ifs, env, gd bool) *results {
+	r := &results{seen: map[string]int{}, ifs: ifs, ifsEnv: env, globDyn: gd, src: command}
 	r.bashEnv()
 	r.readIFS(command)
 	from, fromEnv := r.ifs, r.ifsEnv
 	p := &parser{src: command, res: r, vars: map[string]string{}, dyn: map[string]bool{}, dir: clean(cwd), dirOK: cwd != "", args: []word{}, top: true}
-	p.loopArgs = loopWord.MatchString(command) && shiftWord.MatchString(command)
+	p.loopArgs, p.relaxed = loopShifts(command)
 	if p.loopArgs {
 		p.args = nil // a loop that shifts reads another argument at each lap (D120)
 	}
@@ -169,7 +169,7 @@ func readCommandEnv(command, cwd string, ifs, env bool) *results {
 	p.endTraps(0)
 	r.finishFns(0)
 	if r.ifs && !from || r.ifsEnv && !fromEnv {
-		return readCommandEnv(command, cwd, true, r.ifsEnv)
+		return readCommandEnv(command, cwd, true, r.ifsEnv, r.globDyn)
 	}
 	return r
 }
@@ -239,6 +239,12 @@ type results struct {
 	// variable has. Every unquoted expansion may then split. Otherwise the
 	// parser follows IFS as it does a variable, and a subshell puts it back (D120).
 	ifsEnv bool
+	// globDyn is set when a script stele does not read, or a name an expansion
+	// builds, may set GLOBIGNORE or a shell option: a glob may then match other
+	// names than stele finds (D117, D125). IFS alone does not set it: an
+	// assignment to IFS is followed, and only one in effect where a glob is
+	// expanded counts (parser.globOpts).
+	globDyn bool
 	// folded are the environment variables a PowerShell command set, lower
 	// case, unknown in a bash it runs; "\x00" stands for all. foldIFS is set
 	// once one is BASH_ENV, which a bash -c sources first and which may set
@@ -314,6 +320,7 @@ type results struct {
 	gen             int
 	quiet           int
 	loopWork        int
+	unrolled        int // bytes of for-loop bodies read again, a word each pass (D125)
 	dropWork        int
 
 	// Brace expansion (D117): the words and bytes brace expansion wrote, in all, and
@@ -339,12 +346,26 @@ func (r *results) fold(name string) {
 	}
 }
 
-// globOpts reports whether bash may match globs other than as stele does: the
-// command names shopt, which sets dotglob, nocaseglob, extglob, globstar,
-// nullglob and failglob, or GLOBIGNORE, which turns dotglob on, or noglob is
-// set, or it sets IFS or a variable by a name an expansion builds, which may
-// be GLOBIGNORE (#224).
-func (r *results) globOpts() bool { return r.globOpt || r.ifs }
+// globOpts reports whether bash may match globs other than as stele does, where
+// the glob being read is expanded: the command names shopt, which sets dotglob,
+// nocaseglob, extglob, globstar, nullglob and failglob, or GLOBIGNORE, which
+// turns dotglob on, or noglob is set; it sets a variable by a name an expansion
+// builds, or sources a script, which may set GLOBIGNORE (#224); or IFS is set,
+// or not known, at this point, or may come from the environment (D125). The
+// mere mention of IFS, an assignment that was put back (`IFS= read -r l`) or
+// one that has not run yet does not count.
+func (p *parser) globOpts() bool {
+	r := p.res
+	if r.globOpt || r.globDyn || r.ifsEnv {
+		return true
+	}
+	p.noteRead("IFS", false) // a loop that sets it after this glob reads it again (D116)
+	if p.dyn["IFS"] {
+		return true
+	}
+	v, ok := p.vars["IFS"]
+	return ok && v != " \t\n"
+}
 
 // readIFS notes a bash script about to be read that names IFS, a line
 // continuation inside the name too, or BASH_ENV, the script a bash -c

@@ -24,7 +24,7 @@ func loopRoot(t *testing.T) string {
 // A variable changed later in a loop's body is not the value an earlier part of
 // the body read on the first pass: the next pass reads the new one, so what the
 // body wrote on it was not all seen, and the command asks (D116, #195). The
-// targets read stay the first pass's.
+// targets are those of every pass a loop over a known list makes (D125).
 func TestBashLoopLaterAssign(t *testing.T) {
 	realFolders(t)
 	env(t, map[string]string{"ENVX": "e", "HOME": filepath.Join(cwd, "home")})
@@ -34,28 +34,28 @@ func TestBashLoopLaterAssign(t *testing.T) {
 		want          []string // the targets, relative to the folder the command starts in
 	}{
 		// The input of the issue, in each kind of loop.
-		{"for", `X=a; for i in 1 2; do echo > $X/f; X=b; done`, true, []string{"a/f"}},
+		{"for", `X=a; for i in 1 2; do echo > $X/f; X=b; done`, true, []string{"a/f", "b/f"}},
 		{"while", `X=a; while c; do echo > $X/f; X=b; done`, true, []string{"a/f"}},
 		{"until", `X=a; until c; do echo > $X/f; X=b; done`, true, []string{"a/f"}},
 		{"select", `X=a; select i in 1 2; do echo > $X/f; X=b; done`, true, []string{"a/f"}},
 		{"for ((…))", `X=a; for ((i=0; i<2; i++)); do echo > $X/f; X=b; done`, true, []string{"a/f"}},
 		{"for, braces", `X=a; for i in 1 2; { echo > $X/f; X=b; }`, true, []string{"a/f"}},
-		{"newlines", "X=a\nfor i in 1 2\ndo\n  echo > $X/f\n  X=b\ndone", true, []string{"a/f"}},
-		{"braced and quoted", `X=a; for i in 1 2; do echo > "${X}/f"; X=b; done`, true, []string{"a/f"}},
-		{"part of a name", `X=a; for i in 1 2; do echo > f$X.go; X=b; done`, true, []string{"fa.go"}},
+		{"newlines", "X=a\nfor i in 1 2\ndo\n  echo > $X/f\n  X=b\ndone", true, []string{"a/f", "b/f"}},
+		{"braced and quoted", `X=a; for i in 1 2; do echo > "${X}/f"; X=b; done`, true, []string{"a/f", "b/f"}},
+		{"part of a name", `X=a; for i in 1 2; do echo > f$X.go; X=b; done`, true, []string{"fa.go", "fb.go"}},
 		{"in the condition of a while", `X=a; while echo > $X/f; do X=b; done`, true, []string{"a/f"}},
 		{"in the condition of an until", `X=a; until echo > $X/f; do X=b; done`, true, []string{"a/f"}},
-		{"a write by tee", `X=a; for i in 1 2; do echo | tee $X/f; X=b; done`, true, []string{"a/f"}},
-		{"a write by touch", `X=a; for i in 1 2; do touch $X/f; X=b; done`, true, []string{"a/f"}},
-		{"a write by cp", `X=a; for i in 1 2; do cp s $X/f; X=b; done`, true, []string{"a/f"}},
-		{"the environment's variable", `for i in 1 2; do echo > $ENVX/f; ENVX=b; done`, true, []string{"e/f"}},
+		{"a write by tee", `X=a; for i in 1 2; do echo | tee $X/f; X=b; done`, true, []string{"a/f", "b/f"}},
+		{"a write by touch", `X=a; for i in 1 2; do touch $X/f; X=b; done`, true, []string{"a/f", "b/f"}},
+		{"a write by cp", `X=a; for i in 1 2; do cp s $X/f; X=b; done`, true, []string{"a/f", "b/f"}},
+		{"the environment's variable", `for i in 1 2; do echo > $ENVX/f; ENVX=b; done`, true, []string{"b/f", "e/f"}},
 
 		// Each way a name is set.
 		{"read", `X=a; for i in 1 2; do echo > $X/f; read X; done`, true, []string{"a/f"}},
 		{"read -r", `X=a; for i in 1 2; do echo > $X/f; read -r Y X; done`, true, []string{"a/f"}},
-		{"declare", `X=a; for i in 1 2; do echo > $X/f; declare X=b; done`, true, []string{"a/f"}},
-		{"export", `X=a; for i in 1 2; do echo > $X/f; export X=b; done`, true, []string{"a/f"}},
-		{"export, no value", `X=a; for i in 1 2; do echo > $X/f; X=b; export X; done`, true, []string{"a/f"}},
+		{"declare", `X=a; for i in 1 2; do echo > $X/f; declare X=b; done`, true, []string{"a/f", "b/f"}},
+		{"export", `X=a; for i in 1 2; do echo > $X/f; export X=b; done`, true, []string{"a/f", "b/f"}},
+		{"export, no value", `X=a; for i in 1 2; do echo > $X/f; X=b; export X; done`, true, []string{"a/f", "b/f"}},
 		{"unset", `X=a; for i in 1 2; do echo > $X/f; unset X; done`, true, []string{"a/f"}},
 		{"let", `X=a; for i in 1 2; do echo > $X/f; let X=b; done`, true, []string{"a/f"}},
 		{"((X++))", `X=1; for i in 1 2; do echo > f$X; ((X++)); done`, true, []string{"f1"}},
@@ -70,26 +70,26 @@ func TestBashLoopLaterAssign(t *testing.T) {
 		{"a command substitution as the value", `X=a; for i in 1 2; do echo > $X/f; X=$(pwd); done`, true, []string{"a/f"}},
 		{"set by a name an expansion builds", `X=a; for i in 1 2; do echo > $X/f; eval "$n=b"; done`, true, nil},
 		{"source", `X=a; for i in 1 2; do echo > $X/f; source env.sh; done`, true, nil},
-		{"eval", `X=a; for i in 1 2; do echo > $X/f; eval X=b; done`, true, []string{"a/f"}},
+		{"eval", `X=a; for i in 1 2; do echo > $X/f; eval X=b; done`, true, []string{"a/f", "b/f"}},
 		{"in an if", `X=a; for i in 1 2; do echo > $X/f; if c; then X=b; fi; done`, true, []string{"a/f"}},
 		{"in a case", `X=a; for i in 1 2; do echo > $X/f; case $i in 1) X=b;; esac; done`, true, []string{"a/f"}},
-		{"in a group", `X=a; for i in 1 2; do echo > $X/f; { X=b; }; done`, true, []string{"a/f"}},
+		{"in a group", `X=a; for i in 1 2; do echo > $X/f; { X=b; }; done`, true, []string{"a/f", "b/f"}},
 		{"head -n counts", `i=1; while [ $i -le 3 ]; do head -n$i f; i=$((i+1)); done`, false, nil},
 		{"echo -n counts", `n=1; for j in 1 2; do echo -n$n; n=$((n+1)); done`, false, nil},
 		{"grep with a variable option", `O=-c; for j in 1 2; do grep $O a f; O=-v; done`, false, nil},
 		{"a counter in a name", `n=1; for f in a b; do mv $f $n.txt; n=$((n+1)); done`, true, nil},
-		{"a path that grows", `d=out; for i in 1 2; do echo > $d/f; d=$d/sub; done`, true, []string{"out/f"}},
+		{"a path that grows", `d=out; for i in 1 2; do echo > $d/f; d=$d/sub; done`, true, []string{"out/f", "out/sub/f"}},
 		// A loop in a function that changes its own local, and one that a function it calls changes.
-		{"a local declared in the body", `X=a; o() { for i in 1 2; do echo > $X/f; local X=b; done; }; o`, true, []string{"a/f"}},
-		{"a declare in the body", `X=a; o() { for i in 1 2; do echo > $X/f; declare X=b; done; }; o`, true, []string{"a/f"}},
+		{"a local declared in the body", `X=a; o() { for i in 1 2; do echo > $X/f; local X=b; done; }; o`, true, []string{"a/f", "b/f"}},
+		{"a declare in the body", `X=a; o() { for i in 1 2; do echo > $X/f; declare X=b; done; }; o`, true, []string{"a/f", "b/f"}},
 		{"an option that expands to nothing", `F=; for i in 1 2; do sed $F s/a/b/ f; F=-i; done`, true, nil},
 		{"sort -o", `O=-c; for i in 1 2; do sort $O f; O=-o; done`, true, nil},
-		{"a local, in a function", `f() { local X=a; for i in 1 2; do echo > $X/f; X=b; done; }; f`, true, []string{"a/f"}},
+		{"a local, in a function", `f() { local X=a; for i in 1 2; do echo > $X/f; X=b; done; }; f`, true, []string{"a/f", "b/f"}},
 		{"a local, a counter", `retry() { local n=0; while c; do make > log$n; n=$((n+1)); done; }; retry`, true, nil},
-		{"a declare, in a function", `f() { declare X=a; for i in 1 2; do echo > $X/f; X=b; done; }; f`, true, []string{"a/f"}},
-		{"a local array", `f() { local -a X=(a); local Y=a; for i in 1 2; do echo > $Y/f; Y=b; done; }; f`, true, []string{"a/f"}},
-		{"a local, set by a function it calls", `g() { local X=a; for i in 1 2; do echo > $X/f; h; done; }; h() { X=b; }; g`, true, []string{"a/f"}},
-		{"a local, in a loop around the call", `f() { local X=b; for i in 1 2; do echo > $X/g; X=c; done; }; for j in 1 2; do f; done`, true, []string{"b/g"}},
+		{"a declare, in a function", `f() { declare X=a; for i in 1 2; do echo > $X/f; X=b; done; }; f`, true, []string{"a/f", "b/f"}},
+		{"a local array", `f() { local -a X=(a); local Y=a; for i in 1 2; do echo > $Y/f; Y=b; done; }; f`, true, []string{"a/f", "b/f"}},
+		{"a local, set by a function it calls", `g() { local X=a; for i in 1 2; do echo > $X/f; h; done; }; h() { X=b; }; g`, true, []string{"a/f", "b/f"}},
+		{"a local, in a loop around the call", `f() { local X=b; for i in 1 2; do echo > $X/g; X=c; done; }; for j in 1 2; do f; done`, true, []string{"b/g", "c/g"}},
 		{"a command named by a variable", `X=echo; for i in 1 2; do $X a; X=touch; done`, true, nil},
 		{"an option named by a variable", `F=-n; for i in 1 2; do sed $F s/a/b/ f; F=-i; done`, true, nil},
 		{"the home", `for i in 1 2; do echo > ~/f; HOME=/tmp; done`, true, nil},
@@ -97,18 +97,18 @@ func TestBashLoopLaterAssign(t *testing.T) {
 
 		// Nested loops.
 		{"in the loop around", `X=a; for i in 1; do for j in 1 2; do echo > $X/f; done; X=b; done`, true, []string{"a/f"}},
-		{"in the loop itself", `X=a; for i in 1; do for j in 1 2; do echo > $X/f; X=b; done; done`, true, []string{"a/f"}},
+		{"in the loop itself", `X=a; for i in 1; do for j in 1 2; do echo > $X/f; X=b; done; done`, true, []string{"a/f", "b/f"}},
 		{"two deep", `X=a; for i in 1; do for j in 1; do for k in 1; do echo > $X/f; done; done; X=b; done`, true, []string{"a/f"}},
 		{"a while in a for", `X=a; for i in 1; do while c; do echo > $X/f; done; X=b; done`, true, []string{"a/f"}},
 
 		// A function called in the body is read there.
-		{"a function that writes", `X=a; f() { echo > $X/f; }; for i in 1 2; do f; X=b; done`, true, []string{"a/f"}},
-		{"a function that sets", `X=a; f() { X=b; }; for i in 1 2; do echo > $X/f; f; done`, true, []string{"a/f"}},
-		{"a function that reads and sets", `f() { echo > $X/f; X=b; }; X=a; for i in 1 2; do f; done`, true, []string{"a/f"}},
-		{"a function that shifts the folder", `f() { cd sub; }; for i in 1 2; do echo > f; f; done`, true, []string{"f"}},
+		{"a function that writes", `X=a; f() { echo > $X/f; }; for i in 1 2; do f; X=b; done`, true, []string{"a/f", "b/f"}},
+		{"a function that sets", `X=a; f() { X=b; }; for i in 1 2; do echo > $X/f; f; done`, true, []string{"a/f", "b/f"}},
+		{"a function that reads and sets", `f() { echo > $X/f; X=b; }; X=a; for i in 1 2; do f; done`, true, []string{"a/f", "b/f"}},
+		{"a function that shifts the folder", `f() { cd sub; }; for i in 1 2; do echo > f; f; done`, true, []string{"f", "sub/f"}},
 
 		// A cd later in the body was already asked about (D111).
-		{"a later cd", `for i in 1 2; do echo > f; cd sub; done`, true, []string{"f"}},
+		{"a later cd", `for i in 1 2; do echo > f; cd sub; done`, true, []string{"f", "sub/f"}},
 		{"a later cd, while", `while c; do echo > f; cd sub; done`, true, []string{"f"}},
 		{"a later cd, for ((…))", `for ((i=0; i<2; i++)); do echo > f; cd sub; done`, true, []string{"f"}},
 		{"a later cd, nested", `for i in 1; do for j in 1 2; do echo > f; done; cd sub; done`, true, []string{"f"}},

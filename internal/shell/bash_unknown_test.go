@@ -291,7 +291,7 @@ func TestPositionalParametersRound2(t *testing.T) {
 		{"a function that only reads", `f() { echo > $X/g; }; X=a; X=b f; echo > $X/f`, false, []string{"b/g", "a/f"}, false},
 		{"IFS read in a loop", `OUT=log.txt; while IFS= read -r l; do echo "$l" >> $OUT; done < in.txt`, false, []string{"log.txt"}, false},
 		{"IFS set in the loop after the read", `OUT=a/b; while c; do echo > $OUT; IFS=/; done`, true, nil, false},
-		{"a loop variable passed to a function defined in the loop", `for j in 1 2; do r() { echo > "$1"; }; r "$j"; done`, true, nil, false},
+		{"a loop variable passed to a function defined in the loop", `for j in 1 2; do r() { echo > "$1"; }; r "$j"; done`, false, []string{"1", "2"}, false},
 	})
 }
 
