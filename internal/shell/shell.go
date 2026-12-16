@@ -161,7 +161,7 @@ func readCommandEnv(command, cwd string, ifs, env, gd bool) *results {
 	r.readIFS(command)
 	from, fromEnv := r.ifs, r.ifsEnv
 	p := &parser{src: command, res: r, vars: map[string]string{}, dyn: map[string]bool{}, dir: clean(cwd), dirOK: cwd != "", args: []word{}, top: true}
-	p.loopArgs = loopShifts(command)
+	p.loopArgs, p.relaxed = loopShifts(command)
 	if p.loopArgs {
 		p.args = nil // a loop that shifts reads another argument at each lap (D120)
 	}

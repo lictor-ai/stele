@@ -55,8 +55,14 @@ type forBind struct {
 func (p *parser) forStart(isFor bool, args []word) {
 	p.forPend = nil
 	if len(args) == 0 {
+		p.unrolledOnly() // for ((…)): read once
 		return
 	}
+	defer func() {
+		if isFor && p.forPend == nil {
+			p.unrolledOnly()
+		}
+	}()
 	v := args[0]
 	p.forgetWord(v)
 	if !isFor || v.dynamic || !v.plain() || nameLen(v.text) != len(v.text) {
@@ -105,6 +111,15 @@ func (p *parser) forStart(isFor bool, args []word) {
 		}
 	case len(vals) > 0:
 		p.forPend = &forBind{name: name, vals: vals}
+	}
+}
+
+// unrolledOnly is called where a for loop is not read once for each of its words:
+// a command whose arguments were let off for its one for loop (loopShifts) has
+// them unknown from here, as the body is read once and a shift in it is not seen.
+func (p *parser) unrolledOnly() {
+	if p.relaxed {
+		p.args = nil
 	}
 }
 
@@ -205,6 +220,7 @@ func (p *parser) forEach(at, base int) {
 		}
 	}
 	if skipped {
+		p.unrolledOnly()
 		p.askHere() // the passes not read may write elsewhere
 		r.unknown++
 	}

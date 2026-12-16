@@ -766,19 +766,25 @@ var (
 // other loop, or a script that reads them in or after it, keeps the textual
 // rule, which also catches a shift spelled in a way stele does not read
 // (`builtin "sh"ift`, `$S`, `trap shift DEBUG`).
-func loopShifts(script string) bool {
+//
+// relaxed is set when that case was let off. It holds only while the loop is
+// unrolled: the parser makes the arguments unknown where a for loop is not read
+// once for each of its words (forStart, forEach), as the body is then read once
+// and a shift in it is not followed.
+func loopShifts(script string) (shifts, relaxed bool) {
 	l := loopWord.FindAllStringIndex(script, 2)
 	if len(l) == 0 || !shiftWord.MatchString(script) {
-		return false
+		return false, false
 	}
+	j := joinLines(script) // $\<newline>1 is $1
 	if len(l) == 1 && strings.HasPrefix(script[l[0][0]:], "for") &&
-		!positionalRead.MatchString(script[l[0][0]:]) && !runsText.MatchString(script) {
-		return false
+		!positionalRead.MatchString(j) && !runsText.MatchString(j) {
+		return false, true
 	}
-	return true
+	return true, false
 }
 
 var (
 	positionalRead = regexp.MustCompile(`\$\{?[@*#0-9!]`)
-	runsText       = regexp.MustCompile(`\b(eval|trap|alias|declare|typeset|source|builtin|command)\b|\$\(\(`)
+	runsText       = regexp.MustCompile(`\b(eval|trap|alias|declare|typeset|source|builtin|command)\b|\$\(\(|/dev/stdin|/dev/fd|(^|[\s;&|(])\.\s`)
 )

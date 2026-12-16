@@ -141,6 +141,11 @@ func TestForLoopVariable(t *testing.T) {
 		{"shift as an array", `c=(shift); set -- n1 n2 n3; while [ $# -gt 0 ]; do touch "$1"; "${c[@]}"; done`, true, 0, nil},
 		{"command $X", `set -- n1 n2 n3; while [ $# -gt 0 ]; do touch "$1"; command $X; done`, true, 0, nil},
 		{"shift in a DEBUG trap", `set -- n1 n2 n3; trap shift DEBUG; while [ $# -gt 0 ]; do touch "$1"; :; done`, true, 0, nil},
+		{"a continuation inside $1", "set -- n1 n2; for i in $(seq 2); do touch \"$\\\n1\"; shift; done", true, 0, nil},
+		{"a continuation inside ${1}", "set -- n1 n2; for i in $(seq 2); do touch \"${\\\n1}\"; shift; done", true, 0, nil},
+		{"$1 hidden in a heredoc fed to a shell", "D='$'; for i in $(seq 2); do . /dev/stdin <<E\ntouch \"${D}1\"\nE\nshift; done", true, 0, nil},
+		{"for ((…)) is read once", "set -- n1 n2; for ((i=0;i<2;i++)); do touch \"$1\"; shift; done", true, 0, nil},
+		{"a brace body is read once", "set -- n1 n2; for i in a b; { touch \"$1\"; shift; }", true, 0, nil},
 		{"a for loop that cannot read them again", `S=shift; set -- a b; for x; do touch "$x"; $S; done`, false, 0, []string{"a", "b"}},
 
 		// The variable after the loop is the last word or not known: a write through it asks.
@@ -149,6 +154,8 @@ func TestForLoopVariable(t *testing.T) {
 		{"an EXIT trap in the loop", `for f in n1 n2; do trap 'touch $f' EXIT; done`, true, 0, nil},
 		{"a nested loop that reuses it", `for f in a b; do for f in c d; do :; done; done; touch o$f`, true, 0, nil},
 		{"a list made of it", `for f in a b; do :; done; for g in $f; do touch $g; done`, true, 0, nil},
+		{"copied to another variable", `for f in n1 n2; do :; done; X=$f; touch "$X"`, true, 0, nil},
+		{"copied inside a string", `for f in n1 n2; do :; done; X="$f.bak"; touch "$X"`, true, 0, nil},
 		{"read after the loop", `for f in a b; do :; done; echo $f`, false, 0, nil},
 
 		// A loop that reads a name before it changes it is read again (D116).

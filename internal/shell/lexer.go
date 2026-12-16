@@ -74,6 +74,7 @@ type parser struct {
 	zero      *word  // $0: the name word of bash -c SCRIPT NAME, nil when not known (D120)
 	prefixing bool   // a prefix assignment is being made, for the command that follows it (D120)
 	loopArgs  bool   // the command has a loop and a shift or set: its own arguments are not the same at each lap
+	relaxed   bool   // loopArgs was let off for its one for loop, which holds if the loop is read once for each word (D125)
 	bak       string // the backup suffix of the sed -i or perl -i being read: the files it edits leave one (D125)
 	bakPerl   bool   // bak is perl's
 	defEnd    bool // a function's definition was just read: a redirection after it is run by each call (D115)
@@ -556,6 +557,7 @@ func (p *parser) list(term string) {
 					case p.forNext:
 						p.forNext = false
 						p.forPend = nil // for X in …; { …; }: read once, as before
+						p.unrolledOnly()
 						p.push(kBody)
 						p.openLoop()
 					default:
@@ -2162,7 +2164,7 @@ func readBash(res *results, script, dir string, dirOK bool, depth int, dyn, fold
 	// the scripts read.
 	res.readIFS(script)
 	q := &parser{src: script, res: res, vars: map[string]string{}, dyn: dyn, fold: fold, dir: dir, dirOK: dirOK, depth: depth, args: args, zero: zero}
-	q.loopArgs = loopShifts(script)
+	q.loopArgs, q.relaxed = loopShifts(script)
 	q.top = true
 	if q.loopArgs {
 		q.args = nil // a loop that shifts reads another argument at each lap (D120)
@@ -2264,7 +2266,7 @@ func (p *parser) evalBuilt(s string, inPipe bool) *parser {
 		return nil
 	}
 	p.res.readIFS(s)
-	q := &parser{src: s, res: p.res, vars: p.vars, dyn: p.dyn, fold: p.fold, dir: p.dir, dirOK: p.dirOK, alts: p.alts, depth: p.depth, since: p.since, args: p.args, zero: p.zero, loopArgs: p.loopArgs, inEval: true, retAbove: p.sawReturn || p.retAbove}
+	q := &parser{src: s, res: p.res, vars: p.vars, dyn: p.dyn, fold: p.fold, dir: p.dir, dirOK: p.dirOK, alts: p.alts, depth: p.depth, since: p.since, args: p.args, zero: p.zero, loopArgs: p.loopArgs, relaxed: p.relaxed, inEval: true, retAbove: p.sawReturn || p.retAbove}
 	if !inPipe {
 		// What it assigns in a body here is unknown at the body's end. Its
 		// list closes every frame it opens, so q.last ends as p.last began
@@ -2604,6 +2606,9 @@ func (p *parser) assign(w word) {
 	}
 	if w.dynamic || w.partial || p.piped || p.dyn[sticky+w.assign] || p.dyn[nameref+w.assign] {
 		p.forget(w.assign)
+		if w.dynamic && w.param {
+			p.setDyn(askVar+w.assign, true) // made of a word that asks: so does a write through it (D125)
+		}
 		if !w.partial && !p.piped && !p.dyn[sticky+w.assign] && !p.dyn[nameref+w.assign] && !p.maybeSkipped() && !p.sawReturn && !p.retAbove && p.res.muted == 0 && numberValue(w) {
 			p.setDyn(numeric+w.assign, true) // PID=$!: unknown, but a number
 		}
