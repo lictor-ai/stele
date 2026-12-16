@@ -88,7 +88,7 @@ func TestForLoopVariable(t *testing.T) {
 
 		// The arguments.
 		{"set, then for with no list", `set -- a b; for x; do touch "$x"; done`, false, 0, []string{"a", "b"}},
-		{"set, then $@", `set -- a b; for x in "$@"; do touch "$x"; done`, false, 0, []string{"a", "b"}},
+		{"set, then $@", `set -- a b; for x in "$@"; do touch "$x"; done`, true, 0, nil},
 		{"a function's arguments", `f() { for x; do touch "$x"; done; }; f a b`, false, 0, []string{"a", "b"}},
 		{"a function's $@", `f() { for x in "$@"; do touch "$x"; done; }; f a b`, false, 0, []string{"a", "b"}},
 		{"a function's $@, with more", `f() { for x in "$@" c; do touch "$x"; done; }; f a b`, false, 0, []string{"a", "b", "c"}},
@@ -128,11 +128,28 @@ func TestForLoopVariable(t *testing.T) {
 		{"arithmetic", `for ((i=0; i<2; i++)); do touch f$i; done`, false, 1, nil},
 
 		// What follows the loop does not know the variable.
-		{"after the loop", `for f in a b; do :; done; touch $f`, false, 1, nil},
-		{"after a break", `for f in a b; do break; done; touch $f`, false, 1, nil},
-		{"after a pipeline", `for f in a b; do touch $f; done | cat; touch $f`, false, 1, []string{"a", "b"}},
-		{"the redirection of the loop is not made with it", `for f in a b; do :; done > $f.log`, false, 1, nil},
-		{"a variable a loop reassigns", `X=1; for X in a b; do :; done; touch $X`, false, 1, nil},
+		{"after the loop", `for f in a b; do :; done; touch $f`, true, 0, nil},
+		{"after a break", `for f in a b; do break; done; touch $f`, true, 0, nil},
+		{"after a pipeline", `for f in a b; do touch $f; done | cat; touch $f`, true, 0, []string{"a", "b"}},
+		{"the redirection of the loop is not made with it", `for f in a b; do :; done > $f.log`, true, 0, nil},
+		{"a variable a loop reassigns", `X=1; for X in a b; do :; done; touch $X`, true, 0, nil},
+
+		// A shift stele cannot read as one, in a loop that reads the arguments, asks.
+		{"shift as builtin \"sh\"ift", `set -- n1 n2 n3; while [ $# -gt 0 ]; do touch "$1"; builtin "sh"ift; done`, true, 0, nil},
+		{"shift as $S", `S=shift; set -- n1 n2 n3; while [ $# -gt 0 ]; do touch "$1"; $S; done`, true, 0, nil},
+		{"shift by eval of pieces", `set -- n1 n2 n3; until [ $# -eq 0 ]; do touch "$1"; eval "shi""ft"; done`, true, 0, nil},
+		{"shift as an array", `c=(shift); set -- n1 n2 n3; while [ $# -gt 0 ]; do touch "$1"; "${c[@]}"; done`, true, 0, nil},
+		{"command $X", `set -- n1 n2 n3; while [ $# -gt 0 ]; do touch "$1"; command $X; done`, true, 0, nil},
+		{"shift in a DEBUG trap", `set -- n1 n2 n3; trap shift DEBUG; while [ $# -gt 0 ]; do touch "$1"; :; done`, true, 0, nil},
+		{"a for loop that cannot read them again", `S=shift; set -- a b; for x; do touch "$x"; $S; done`, false, 0, []string{"a", "b"}},
+
+		// The variable after the loop is the last word or not known: a write through it asks.
+		{"used after the loop", `for f in n1 n2; do :; done; touch "$f.after"`, true, 0, nil},
+		{"an EXIT trap before", `trap 'touch $f' EXIT; for f in n1 n2; do :; done`, true, 0, nil},
+		{"an EXIT trap in the loop", `for f in n1 n2; do trap 'touch $f' EXIT; done`, true, 0, nil},
+		{"a nested loop that reuses it", `for f in a b; do for f in c d; do :; done; done; touch o$f`, true, 0, nil},
+		{"a list made of it", `for f in a b; do :; done; for g in $f; do touch $g; done`, true, 0, nil},
+		{"read after the loop", `for f in a b; do :; done; echo $f`, false, 0, nil},
 
 		// A loop that reads a name before it changes it is read again (D116).
 		{"a counter", `n=0; for f in a b; do echo > f$n; n=$((n+1)); done`, true, 1, []string{"f0"}},

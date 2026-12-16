@@ -2,6 +2,7 @@ package shell
 
 import (
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -36,7 +37,9 @@ func TestSedInPlaceBackup(t *testing.T) {
 		{"a later -i has no backup", `sed -i.bak -i s/a/b/ f`, false, map[string]Kind{"f": SedInPlace}},
 		{"--in-place after -i.bak", `sed -i.bak --in-place s/a/b/ f`, false, map[string]Kind{"f": SedInPlace}},
 		{"a glob", `sed -i.bak s/a/b/ *.go`, false, map[string]Kind{"x.go": SedInPlace, "x.go.bak": Create, "y.go": SedInPlace, "y.go.bak": Create}},
-		{"a glob that matches nothing", `sed -i.bak s/a/b/ *.zip`, false, nil},
+		{"a glob that matches nothing makes no backup", `sed -i.bak s/a/b/ *.zip`, false, map[string]Kind{}},
+		{"-i'*' is no backup", `sed -i'*' s/a/b/ f`, false, map[string]Kind{"f": SedInPlace}},
+		{"--in-place=* is no backup", `sed --in-place='*' s/a/b/ f`, false, map[string]Kind{"f": SedInPlace}},
 		{"not in place", `sed -n s/a/b/p f`, false, nil},
 		{"a loop", `for f in x.go y.go; do sed -i.bak s/a/b/ "$f"; done`, false, map[string]Kind{"x.go": SedInPlace, "x.go.bak": Create, "y.go": SedInPlace, "y.go.bak": Create}},
 		// A suffix with a * or a /.
@@ -63,6 +66,14 @@ func TestSedInPlaceBackup(t *testing.T) {
 				t.Errorf("Over = %v, want %v (targets %v)", r.Over, tt.over, got)
 			}
 			if len(got) == 0 && len(tt.want) == 0 {
+				return
+			}
+			if tt.want != nil && len(tt.want) == 0 {
+				for p := range got { // an unmatched pattern is kept as written on Linux: no backup of it
+					if strings.HasSuffix(p, ".bak") {
+						t.Errorf("a backup of nothing: %v", got)
+					}
+				}
 				return
 			}
 			for p, k := range tt.want {

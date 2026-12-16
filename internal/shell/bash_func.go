@@ -756,11 +756,29 @@ var (
 	shiftWord = regexp.MustCompile(`\b(shift|set)\b`)
 )
 
-// loopShifts reports whether a shift or a set follows the first loop of the
-// script: only then may a loop read another argument at each lap. A set before
-// every loop (`set -- a b; for x; do …`) leaves the arguments the loop reads
-// as they are (D125).
+// loopShifts reports whether the script has a loop and a shift or a set, which
+// may make a loop read another argument at each lap (D120).
+//
+// Only one case is let off: the one loop of the script is a for, whose body
+// reads no positional parameter (no $@, $*, $#, $1…, no ${!n}) and runs no code
+// stele reads as text (eval, trap, alias, declare). Its list is read once, at
+// its head, so nothing that shifts or sets in it can change what it reads. Any
+// other loop, or a script that reads them in or after it, keeps the textual
+// rule, which also catches a shift spelled in a way stele does not read
+// (`builtin "sh"ift`, `$S`, `trap shift DEBUG`).
 func loopShifts(script string) bool {
-	l := loopWord.FindStringIndex(script)
-	return l != nil && shiftWord.FindStringIndex(script[l[0]:]) != nil
+	l := loopWord.FindAllStringIndex(script, 2)
+	if len(l) == 0 || !shiftWord.MatchString(script) {
+		return false
+	}
+	if len(l) == 1 && strings.HasPrefix(script[l[0][0]:], "for") &&
+		!positionalRead.MatchString(script[l[0][0]:]) && !runsText.MatchString(script) {
+		return false
+	}
+	return true
 }
+
+var (
+	positionalRead = regexp.MustCompile(`\$\{?[@*#0-9!]`)
+	runsText       = regexp.MustCompile(`\b(eval|trap|alias|declare|typeset|source|builtin|command)\b|\$\(\(`)
+)

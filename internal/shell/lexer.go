@@ -2674,6 +2674,11 @@ func (p *parser) pop() {
 	for _, n := range f.names {
 		p.forget(n)
 	}
+	if f.forVar != "" {
+		// The loop's variable is its last word after it, unless a break, a pipeline or
+		// the background changed that: a write through it asks (D125).
+		p.setDyn(askVar+f.forVar, true)
+	}
 	p.res.quiet--
 	if f.cd && f.kind == kAndOr {
 		p.maybeMoved(&f)
@@ -3250,6 +3255,9 @@ func (p *parser) sed(args []word) {
 				inPlace, suffix = true, ""
 				if hasValue {
 					suffix = a[len(opt)+1:]
+					if suffix == "*" {
+						suffix = ""
+					}
 				}
 			case "--expression", "--file":
 				script = true
@@ -3268,6 +3276,9 @@ func (p *parser) sed(args []word) {
 				switch c[j] {
 				case 'i': // the rest is the backup suffix
 					inPlace, suffix = true, c[j+1:]
+					if suffix == "*" {
+						suffix = "" // GNU sed: the file's own name, no backup
+					}
 					// BSD sed takes the suffix as its own word: sed -i '' …
 					if c == "i" && i+1 < len(args) && args[i+1].text == "" {
 						i++
@@ -3641,7 +3652,7 @@ func (p *parser) add(w word, k Kind) {
 		}
 		if len(matches) > 0 {
 			for _, m := range matches {
-				p.put(m, k, w)
+				p.put(m, k, w, true)
 			}
 			return
 		}
@@ -3661,14 +3672,14 @@ func (p *parser) add(w word, k Kind) {
 		}
 		return
 	}
-	p.put(path, k, w)
+	p.put(path, k, w, !w.glob) // a pattern that matched nothing opens no file: no backup
 }
 
 // put adds the target path of the word w, and the backup an in-place edit
 // leaves beside it when -i, or --in-place, gave a suffix (D125).
-func (p *parser) put(path string, k Kind, w word) {
+func (p *parser) put(path string, k Kind, w word, exists bool) {
 	p.res.add(path, k)
-	if p.bak == "" || k != SedInPlace && k != PerlInPlace {
+	if !exists || p.bak == "" || k != SedInPlace && k != PerlInPlace {
 		return
 	}
 	if !strings.ContainsAny(p.bak, `*/\`) {
