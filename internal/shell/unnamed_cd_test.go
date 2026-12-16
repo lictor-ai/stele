@@ -13,6 +13,7 @@ func withEnv(t *testing.T, env map[string]string) {
 	t.Helper()
 	old := getenv
 	getenv = func(k string) string { return env[k] }
+	fakeEnviron(t, env)
 	t.Cleanup(func() { getenv = old })
 }
 

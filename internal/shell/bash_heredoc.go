@@ -1,6 +1,9 @@
 package shell
 
-import "strings"
+import (
+	"regexp"
+	"strings"
+)
 
 // A heredoc given to a shell, and the assignments a body's expansions make
 // (D122, #275).
@@ -40,7 +43,7 @@ func (p *parser) mayFeed() bool {
 		return true
 	}
 	for _, w := range c.words[c.assigns:] {
-		if shellNames[name(w)] || isWrapper(w) {
+		if shellNames[name(w)] || isWrapper(w) || name(w) == "source" || name(w) == "." {
 			return true
 		}
 	}
@@ -344,3 +347,84 @@ func (p *parser) expandSlash(b *strings.Builder, w *word, name string) {
 	p.expand(&t, w, name, true)
 	b.WriteString(strings.ReplaceAll(t.String(), `\`, "/"))
 }
+
+// stdinFiles are the names a sourced file has when it is the shell's input.
+var stdinFiles = map[string]bool{"/dev/stdin": true, "/dev/fd/0": true, "/proc/self/fd/0": true}
+
+// sourceUnknown notes a script sourced that stele does not read: it may set any
+// variable. HOME is taken to stay as it was: a script such as venv/bin/activate
+// doesn't move it.
+func (p *parser) sourceUnknown(cmd word) {
+	p.clearVars("HOME")
+	p.setDyn(sourced, true)
+	p.res.ifs = p.res.ifs || p.res.muted == 0 // the script may set IFS (#224); a body being defined is read again at a call
+	p.args = nil                              // and shift or set the arguments (D120)
+	if !cmd.dynamic {
+		p.res.setFnsAny() // and define or remove functions (D115)
+	}
+}
+
+// sourceStdin reads . /dev/stdin <<E and source /dev/stdin <<<TEXT, the file
+// being the shell's input: its commands run in this shell, as eval's string
+// does, so its variables, folder and functions carry on (D123). It reports
+// whether it read the script; if not, the caller treats the file as one it
+// cannot read. The body is read when the newline ending the command's line was
+// reached before the command was: after a ; or && it is read later, and not
+// here.
+func (p *parser) sourceStdin(c *command, args []word) bool {
+	if len(args) != 1 || args[0].dynamic || !stdinFiles[args[0].text] || p.post.on {
+		return false
+	}
+	var in *token
+	for i := len(c.redirs) - 1; i >= 0; i-- {
+		if r := c.redirs[i]; (r.fd == "" || r.fd == "0") && strings.HasPrefix(r.op, "<") {
+			in = &c.redirs[i]
+			break
+		}
+	}
+	if in == nil {
+		return false
+	}
+	var script string
+	switch in.op {
+	case "<<<":
+		if !in.hasWord || in.w.dynamic {
+			return false
+		}
+		script = in.w.text + "\n"
+	case "<<", "<<-":
+		h := in.hd
+		if h == nil || !h.cand || !h.got || !h.scriptOK {
+			return false
+		}
+		script = h.script
+	default:
+		return false
+	}
+	if returnWord.MatchString(script) {
+		return false // a return ends the sourced file only, and what follows it does not run: not read
+	}
+	if script == "" {
+		return true
+	}
+	// A return, in whatever spelling (r\eturn, $R, an eval or an alias), ends
+	// the sourced file only: what stele read after it did not run. It is read
+	// to find that out, then forgotten, with the variables, folder and
+	// functions it changed.
+	var ret bool
+	old := p.srcRet
+	p.srcRet = &ret
+	q := p.evalText(script, false)
+	p.srcRet = old
+	if q == nil {
+		p.sourceUnknown(args[0])
+	} else if ret {
+		p.forgetAll()
+		p.dirOK = false
+		p.sourceUnknown(args[0])
+	}
+	return true
+}
+
+// returnWord finds a return in a sourced script.
+var returnWord = regexp.MustCompile(`\breturn\b`)

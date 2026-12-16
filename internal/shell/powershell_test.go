@@ -436,6 +436,7 @@ func TestPowerShellTargetsExpandBudget(t *testing.T) {
 		reads[k]++
 		return map[string]string{"HOME": "/h", "USERPROFILE": "/h", "BIG": strings.Repeat("b", 32<<10)}[k]
 	}
+	fakeEnviron(t, map[string]string{"HOME": "/h", "USERPROFILE": "/h", "BIG": strings.Repeat("b", 32<<10)})
 	spend := "$x = '" + big + "'; echo 1 > \"" + strings.Repeat("$x", 21) + "\"; "
 	for _, win := range []bool{false, true} {
 		windows = win

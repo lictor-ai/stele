@@ -67,6 +67,7 @@ type parser struct {
 	fnDepth   int
 	fnScopes  []fnScope
 	sawReturn bool
+	srcRet    *bool // set while a sourced body is read: a return in it is noted here, not as the function's (D123)
 	retAbove  bool // a return was read before the call of the function being read, in a caller
 	args      []word // the arguments of the function being read again, or of the command, nil when not known (D120)
 	inEval    bool   // the script is an eval's (D120)
@@ -1589,7 +1590,7 @@ func (p *parser) expand(b *strings.Builder, w *word, name string, quoted bool) {
 			w.dynamic = true
 			return
 		}
-		v = p.res.env(name)
+		v = p.res.bashEnvVar(name)
 		ok = v != ""
 		// Git Bash writes the home it gets with slashes.
 		stand = windows && name == "HOME"
@@ -1948,15 +1949,10 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 			p.arith(a.raw)
 		}
 	case "source", ".":
-		// The script may set any variable. HOME is taken to stay as it
-		// was: a script such as venv/bin/activate doesn't move it.
-		p.clearVars("HOME")
-		p.setDyn(sourced, true)
-		p.res.ifs = p.res.ifs || p.res.muted == 0 // the script may set IFS (#224); a body being defined is read again at a call
-		p.args = nil                              // and shift or set the arguments (D120)
-		if !words[0].dynamic {
-			p.res.setFnsAny() // and define or remove functions (D115)
+		if !inPipe && p.sourceStdin(c, args) {
+			break // . /dev/stdin <<E: the body is read here (D123)
 		}
+		p.sourceUnknown(words[0])
 	case "shift":
 		p.shiftArgs(args, inPipe)
 	case "set":
@@ -2256,7 +2252,11 @@ func (p *parser) evalBuilt(s string, inPipe bool) *parser {
 		p.args = q.args // eval shift, eval 'set -- x': the arguments of this shell (D120)
 	}
 	if q.sawReturn {
-		p.noteReturn() // eval return ends the function (D115)
+		if p.srcRet != nil {
+			*p.srcRet = true // a sourced script's return ends the source only (D123)
+		} else {
+			p.noteReturn() // eval return ends the function (D115)
+		}
 	}
 	if q.err {
 		p.res.unknown++
@@ -4067,12 +4067,12 @@ func (p *parser) home() string {
 	if p.setHere("HOME") {
 		return ""
 	}
-	h := p.res.env("HOME")
+	h := p.res.bashEnvVar("HOME")
 	if h == "" && windows {
 		if p.setHere("USERPROFILE") {
 			return ""
 		}
-		h = p.res.env("USERPROFILE")
+		h = p.res.bashEnvVar("USERPROFILE")
 	}
 	return h
 }
