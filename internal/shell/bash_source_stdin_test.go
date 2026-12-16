@@ -39,6 +39,11 @@ func TestSourceStdin(t *testing.T) {
 		{"a conditional return", ". /dev/stdin <<'E'\nX=1\ntrue && return\nX=2\nE\necho x > $X", nil, 1},
 		{"a return keeps the variable", "X=keep\n. /dev/stdin <<'E'\nreturn; X=2\nE\necho x > $X", nil, 1},
 		{"a return in a function ends the source only", "f() { . /dev/stdin <<'E'\nX=a\nreturn\nX=b\nE\necho x > $X; }; f", nil, 1},
+		{"r\\eturn", ". /dev/stdin <<'E'\nX=1\nr\\eturn\nX=2\nE\necho x > $X", nil, 1},
+		{"a return in a variable", ". /dev/stdin <<'E'\nX=1\nR=return\n$R\nX=2\nE\necho x > $X", nil, 1},
+		{"ret''urn", ". /dev/stdin <<'E'\nX=1\nret''urn\nX=2\nE\necho x > $X", nil, 1},
+		{"eval ret\"\"urn", ". /dev/stdin <<'E'\nX=1\neval ret\"\"urn\nX=2\nE\necho x > $X", nil, 1},
+		{"an alias for return", "shopt -s expand_aliases\n. /dev/stdin <<'E'\nX=1\nalias q='ret'\"'\"''\"'\"'urn'\nq\nX=2\nE\necho x > $X", nil, 1},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			r := Read(tt.cmd, cwd)

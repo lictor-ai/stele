@@ -67,6 +67,7 @@ type parser struct {
 	fnDepth   int
 	fnScopes  []fnScope
 	sawReturn bool
+	srcRet    *bool // set while a sourced body is read: a return in it is noted here, not as the function's (D123)
 	retAbove  bool // a return was read before the call of the function being read, in a caller
 	args      []word // the arguments of the function being read again, or of the command, nil when not known (D120)
 	inEval    bool   // the script is an eval's (D120)
@@ -2251,7 +2252,11 @@ func (p *parser) evalBuilt(s string, inPipe bool) *parser {
 		p.args = q.args // eval shift, eval 'set -- x': the arguments of this shell (D120)
 	}
 	if q.sawReturn {
-		p.noteReturn() // eval return ends the function (D115)
+		if p.srcRet != nil {
+			*p.srcRet = true // a sourced script's return ends the source only (D123)
+		} else {
+			p.noteReturn() // eval return ends the function (D115)
+		}
 	}
 	if q.err {
 		p.res.unknown++

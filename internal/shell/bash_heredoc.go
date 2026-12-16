@@ -407,7 +407,20 @@ func (p *parser) sourceStdin(c *command, args []word) bool {
 	if script == "" {
 		return true
 	}
-	if p.evalText(script, false) == nil {
+	// A return, in whatever spelling (r\eturn, $R, an eval or an alias), ends
+	// the sourced file only: what stele read after it did not run. It is read
+	// to find that out, then forgotten, with the variables, folder and
+	// functions it changed.
+	var ret bool
+	old := p.srcRet
+	p.srcRet = &ret
+	q := p.evalText(script, false)
+	p.srcRet = old
+	if q == nil {
+		p.sourceUnknown(args[0])
+	} else if ret {
+		p.forgetAll()
+		p.dirOK = false
 		p.sourceUnknown(args[0])
 	}
 	return true
