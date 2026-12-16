@@ -78,11 +78,9 @@ var (
 // Every other name keeps the case Windows gives it, and bash compares names
 // exactly, so $tmp is not $TMP and $ProgramData is not $PROGRAMDATA (D123).
 var msysUpper = map[string]bool{
-	"ALLUSERSPROFILE": true, "COMMONPROGRAMFILES": true, "COMPUTERNAME": true,
-	"COMSPEC": true, "HOMEDRIVE": true, "HOMEPATH": true, "LOGONSERVER": true,
-	"OS": true, "PATH": true, "PATHEXT": true, "PROGRAMFILES": true,
+	"COMMONPROGRAMFILES": true, "COMSPEC": true, "PATH": true, "PROGRAMFILES": true,
 	"SYSTEMDRIVE": true, "SYSTEMROOT": true, "TEMP": true, "TMP": true,
-	"USERDOMAIN": true, "USERNAME": true, "USERPROFILE": true, "WINDIR": true,
+	"WINDIR": true, "MSYSTEM": true,
 }
 
 // bashEnvVar reads an environment variable the way bash does. On Windows the

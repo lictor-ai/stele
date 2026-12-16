@@ -34,6 +34,11 @@ func TestSourceStdin(t *testing.T) {
 		{"a process substitution", ". <(echo X=3)\necho x > $X", nil, 1},
 		{"the terminal", ". /dev/stdin\necho x > $X", nil, 1},
 		{"a loop", "for i in a b; do\n. /dev/stdin <<E\nX=$i\nE\necho x > $X\ndone", nil, 1},
+		{"return in the body", ". /dev/stdin <<'E'\nX=1\nreturn\nX=2\nE\necho x > $X", nil, 1},
+		{"return in a here-string", ". /dev/stdin <<<'X=1; return; X=2'\necho x > $X", nil, 1},
+		{"a conditional return", ". /dev/stdin <<'E'\nX=1\ntrue && return\nX=2\nE\necho x > $X", nil, 1},
+		{"a return keeps the variable", "X=keep\n. /dev/stdin <<'E'\nreturn; X=2\nE\necho x > $X", nil, 1},
+		{"a return in a function ends the source only", "f() { . /dev/stdin <<'E'\nX=a\nreturn\nX=b\nE\necho x > $X; }; f", nil, 1},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			r := Read(tt.cmd, cwd)

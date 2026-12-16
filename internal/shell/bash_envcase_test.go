@@ -23,7 +23,7 @@ func TestBashEnvCaseOnWindows(t *testing.T) {
 		"TMP": `C:\Users\u\AppData\Local\Temp`, "Path": `C:\bin`,
 		"ProgramFiles": `C:\Program Files`, "ProgramData": `C:\PD`,
 		"SystemRoot": `C:\Windows`, "windir": `C:\Windows`,
-		"myVar": `C:\mine`, "USERPROFILE": `C:\Users\u`,
+		"myVar": `C:\mine`, "UserProfile": `C:\Users\u`,
 	}
 	fakeEnviron(t, vars)
 	getenv = func(k string) string { // Windows' own lookup ignores case
@@ -56,7 +56,8 @@ func TestBashEnvCaseOnWindows(t *testing.T) {
 		{"a name of any other case", `echo x > $myVar/f`, false, []string{"C:/mine/f"}, 0},
 		{"$MYVAR is not $myVar", `echo x > $MYVAR/f`, false, nil, 1},
 		{"$userprofile", `echo x > $userprofile/f`, false, nil, 1},
-		{"$USERPROFILE", `echo x > $USERPROFILE/f`, false, []string{"C:/Users/u/f"}, 0},
+		{"$USERPROFILE is not upper-cased", `echo x > $USERPROFILE/f`, false, nil, 1},
+		{"~ is not UserProfile", `echo x > ~/f`, false, nil, 1},
 		{"a variable the command sets", `tmp=C:/z; echo x > $tmp/f`, false, []string{"C:/z/f"}, 0},
 		{"PowerShell $env:tmp ignores case", `"x" > $env:tmp\f`, true, []string{tmp + "/f"}, 0},
 		{"PowerShell $env:programfiles", `"x" > $env:programfiles\f`, true, []string{"C:/Program Files/f"}, 0},

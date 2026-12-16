@@ -1,6 +1,9 @@
 package shell
 
-import "strings"
+import (
+	"regexp"
+	"strings"
+)
 
 // A heredoc given to a shell, and the assignments a body's expansions make
 // (D122, #275).
@@ -398,6 +401,9 @@ func (p *parser) sourceStdin(c *command, args []word) bool {
 	default:
 		return false
 	}
+	if returnWord.MatchString(script) {
+		return false // a return ends the sourced file only, and what follows it does not run: not read
+	}
 	if script == "" {
 		return true
 	}
@@ -406,3 +412,6 @@ func (p *parser) sourceStdin(c *command, args []word) bool {
 	}
 	return true
 }
+
+// returnWord finds a return in a sourced script.
+var returnWord = regexp.MustCompile(`\breturn\b`)
