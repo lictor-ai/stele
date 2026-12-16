@@ -1590,7 +1590,11 @@ func (p *parser) expand(b *strings.Builder, w *word, name string, quoted bool) {
 			w.dynamic = true
 			return
 		}
-		v = p.res.bashEnvVar(name)
+		if name == "HOME" {
+			v = p.homeEnv() // on Windows, where it is not there, what Git Bash makes of it (D124)
+		} else {
+			v = p.res.bashEnvVar(name)
+		}
 		ok = v != ""
 		// Git Bash writes the home it gets with slashes.
 		stand = windows && name == "HOME"
@@ -4058,8 +4062,9 @@ func relative(pattern string) bool {
 	return !windows || pattern[0] != '\\' && (len(pattern) < 2 || pattern[1] != ':')
 }
 
-// home is the home directory ~ stands for, or "" when the command set it:
-// HOME, or USERPROFILE on Windows where HOME is unset (#181).
+// home is the home directory ~ stands for, or "" when the command set it or it
+// is not known: HOME, or on Windows where HOME is unset what Git Bash makes of
+// the profile variables (#181, D124).
 func (p *parser) home() string {
 	if p.res.fixedHome != "" {
 		return p.res.fixedHome
@@ -4067,14 +4072,7 @@ func (p *parser) home() string {
 	if p.setHere("HOME") {
 		return ""
 	}
-	h := p.res.bashEnvVar("HOME")
-	if h == "" && windows {
-		if p.setHere("USERPROFILE") {
-			return ""
-		}
-		h = p.res.bashEnvVar("USERPROFILE")
-	}
-	return h
+	return p.homeEnv()
 }
 
 // setHere reports whether the command, or a PowerShell command around it,
