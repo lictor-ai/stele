@@ -67,12 +67,27 @@ the rule is included again the guidelines' lock gives it the same id.
 **Unmatched ids are a warning.** An item that matches no rule of that source
 at the pinned commit (the rule may have been removed upstream) is never an
 error, so it cannot break CI. `stele compile`, `stele check` and `stele init`
-print it; `stele status` lists it among its notes (not with `--offline`,
-which reads no commit).
+print it; `stele status` lists it among its notes. To do so `stele status`
+without `--offline` reads the pinned commit of a git source that has
+`exclude`, and fetches it when this machine's cache lacks it; if it cannot,
+it says so in a note. `--offline` reads no commit.
 
-**The pin does not move.** The pin still matches on `repo`, `ref` and `path`
-only (D72): changing `exclude` neither resolves the ref again nor changes
-`stele.lock`'s pin.
+**What is minted.** An id is refused as minted here only when this project's
+`stele.lock` holds it for that source and a rule with no supplied id and the
+same body is still in the shared file. An id whose rule was removed upstream
+(even if it was supplied once and still has a lock entry) is a warning.
+
+**The pin's commit does not move.** The pin still matches on `repo`, `ref`
+and `path` only (D72): changing `exclude` does not resolve the ref again, and
+the commit stays. But the pin also records a short digest of the sorted
+`exclude` (`"exclude"` in the pin, absent when the list is empty), and the
+source's fingerprint is the commit and that digest. So after `exclude`
+changes, this machine's index is stale (`stele status` says so, `stele check`
+says `stele.lock` is out of date until `stele compile` is run and committed),
+and a pull that changes `exclude` is handled as a pull that moved a pin: the
+hook, which never reads the git source, leaves `stele.lock` and the generated
+files as they are, and the new `exclude` applies at the next `stele compile`
+or `stele init`. The same ids in another order are the same digest.
 
 **Status.** `stele status --format json` gives each git source an `excluded`
 count: the items in its `exclude`. Other sources have none.

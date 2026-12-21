@@ -158,6 +158,54 @@ func TestExcludeUnknownIDWarns(t *testing.T) {
 	}
 }
 
+// Changing "exclude" makes the index stale until stele compile, though the
+// pin's commit stays; and stele check says the lock is out of date.
+func TestExcludeChangeMakesTheIndexStale(t *testing.T) {
+	root, first, second := suppliedGuidelines(t)
+	withGitSource(t, root, "main")
+	if code, _, errOut := runCmd("compile"); code != exitOK {
+		t.Fatalf("compile: %s", errOut)
+	}
+	before, _ := lock.Load(root)
+	fresh := func() (bool, bool) {
+		for _, s := range statusJSON(t).Sources {
+			if strings.HasPrefix(s.Name, "git:") && s.Fresh != nil {
+				return *s.Fresh, true
+			}
+		}
+		return false, false
+	}
+	if f, ok := fresh(); !ok || !f {
+		t.Fatalf("fresh before the change = %v, %v", f, ok)
+	}
+
+	withExclude(t, root, first)
+	if f, ok := fresh(); !ok || f {
+		t.Errorf("fresh after adding an exclude = %v, %v; want stale", f, ok)
+	}
+	if code, out, errOut := runCmd("check", "--all"); code != exitFailed || !strings.Contains(out+errOut, "stele.lock is out of date") {
+		t.Errorf("check = %d, %q %q; want it to fail: stele.lock is out of date", code, out, errOut)
+	}
+	if code, _, errOut := runCmd("compile"); code != exitOK {
+		t.Fatalf("compile: %s", errOut)
+	}
+	if f, ok := fresh(); !ok || !f {
+		t.Errorf("fresh after compile = %v, %v", f, ok)
+	}
+	after, _ := lock.Load(root)
+	if after.Sources[0].Commit != before.Sources[0].Commit || after.Sources[0].Exclude == "" {
+		t.Errorf("pin %+v, was %+v; want the same commit and an exclude digest", after.Sources[0], before.Sources[0])
+	}
+
+	// The same set in another order is the same index.
+	withExclude(t, root, second, first)
+	runCmd("compile")
+	withExclude(t, root, first, second)
+	if f, _ := fresh(); !f {
+		t.Error("the same ids in another order made the index stale")
+	}
+}
+
 func TestStatusCountsNoExclusionAsZero(t *testing.T) {
 	_, _, first := sharedRemote(t)
 	_ = first

@@ -518,11 +518,11 @@ func lacks(idx index.Index, entries []lock.Entry) bool {
 
 // unreadPins are the pinned sources whose rules fps, a plan's or an index's
 // fingerprints, did not come from at the pinned commit. A pinned source's
-// fingerprint is its commit.
+// fingerprint is its commit, and its exclude digest when it has one (D126).
 func unreadPins(fps map[string]string, pins []source.Pin) map[string]bool {
 	out := map[string]bool{}
 	for _, p := range pins {
-		if fp, ok := fps[p.Source]; !ok || fp != p.Commit {
+		if fp, ok := fps[p.Source]; !ok || fp != p.Fingerprint() {
 			out[p.Source] = true
 		}
 	}

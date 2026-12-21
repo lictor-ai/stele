@@ -46,7 +46,9 @@ func sources(root string, mode gitrepo.Mode, stderr io.Writer) ([]source.Source,
 }
 
 // excludeNotes are the warnings of the git sources' "exclude" lists after a
-// read: each excluded id that matched no shared rule (D126).
+// read: each excluded id that matched no shared rule (D126). The notes are
+// the ones the same Source values kept from the read srcs just did: a Source
+// never read has none.
 func excludeNotes(srcs []source.Source) []string {
 	var out []string
 	for _, s := range srcs {

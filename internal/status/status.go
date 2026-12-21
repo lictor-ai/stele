@@ -179,10 +179,14 @@ func Collect(ctx context.Context, root string, in Input) (Status, error) {
 			if g, ok := it.Source.(*gitrepo.Source); ok {
 				n := len(g.Config().Exclude)
 				s.Excluded = &n
-				// The pinned commit is read from the cache (no network
-				// when it is there), so --offline skips it.
+				// The pinned commit is read, and fetched when this
+				// machine's cache lacks it, so --offline skips it.
 				if in.Run != nil {
-					for _, w := range g.Warnings(ctx, root) {
+					ws, err := g.Warnings(ctx, root)
+					if err != nil {
+						note(s.Name + ": exclude not checked: " + err.Error())
+					}
+					for _, w := range ws {
 						note(w)
 					}
 				}

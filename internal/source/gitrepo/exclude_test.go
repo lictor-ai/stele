@@ -89,13 +89,17 @@ func TestExcludeDropsASuppliedRule(t *testing.T) {
 func TestExcludeRefusesAMintedID(t *testing.T) {
 	g := newGit() // the guidelines have no stele.lock: both ids are minted here
 	root := t.TempDir()
+	first, _, _, err := mustNew(t, cfg(), g, Pinned).ReadPinned(context.Background(), t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	f := lock.File{Version: 1, Project: "p", Rules: []lock.Entry{
-		{ID: idOther, Source: "git:github.com/acme/guidelines/stele.md", Hash: "h", Position: 0},
+		{ID: idOther, Source: "git:github.com/acme/guidelines/stele.md", Hash: source.Hash(first[0].Body), Position: 0},
 	}}
 	if err := lock.Save(root, f); err != nil {
 		t.Fatal(err)
 	}
-	_, _, _, err := mustNew(t, excluding(idOther), g, Pinned).ReadPinned(context.Background(), root, nil)
+	_, _, _, err = mustNew(t, excluding(idOther), g, Pinned).ReadPinned(context.Background(), root, nil)
 	if err == nil {
 		t.Fatal("excluding a minted id is accepted")
 	}
@@ -103,6 +107,60 @@ func TestExcludeRefusesAMintedID(t *testing.T) {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("err = %v, want it to say %q", err, want)
 		}
+	}
+}
+
+// A supplied id whose rule was removed upstream still has an entry in this
+// project's lock until the next compile --update: excluding it is a warning,
+// not the minted-id error.
+func TestExcludeRemovedSuppliedIDIsAWarning(t *testing.T) {
+	g := newGit()
+	root := t.TempDir()
+	first, _, _, err := mustNew(t, cfg(), g, Pinned).ReadPinned(context.Background(), t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The project's lock holds idOther for a rule the shared file no longer has.
+	if err := lock.Save(root, lock.File{Version: 1, Project: "p", Rules: []lock.Entry{
+		{ID: idOther, Source: "git:github.com/acme/guidelines/stele.md", Hash: source.Hash("a removed rule"), Position: 0},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	s := mustNew(t, excluding(idOther), g, Pinned)
+	rules, _, _, err := s.ReadPinned(context.Background(), root, nil)
+	if err != nil {
+		t.Fatalf("err = %v, want a warning", err)
+	}
+	if len(rules) != len(first) {
+		t.Errorf("rules = %d, want all %d", len(rules), len(first))
+	}
+	if notes, _ := s.Notes(context.Background(), root); len(notes) != 1 || !strings.Contains(notes[0], idOther) {
+		t.Errorf("notes = %q", notes)
+	}
+}
+
+// Changing "exclude" changes the fingerprint, in any order of the same set,
+// and not the pin's commit.
+func TestExcludeChangesTheFingerprint(t *testing.T) {
+	g := newGit()
+	root := t.TempDir()
+	if err := lock.Save(root, lock.File{Version: 2, Project: "p", Sources: pinOf(cfg(), commitA)}); err != nil {
+		t.Fatal(err)
+	}
+	fp := func(c Config) string {
+		got, err := mustNew(t, c, g, Frozen).Fingerprint(context.Background(), root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	none, one, two, swapped := fp(cfg()), fp(excluding(idOne)), fp(excluding(idOne, idTwo)), fp(excluding(idTwo, idOne))
+	if none != commitA || one == none || two == one || two != swapped || !strings.HasPrefix(one, commitA+":") {
+		t.Errorf("fingerprints: none %q, one %q, two %q, swapped %q", none, one, two, swapped)
+	}
+	_, read, pin, err := mustNew(t, excluding(idOne), g, Frozen).ReadPinned(context.Background(), root, pinOf(cfg(), commitA))
+	if err != nil || read != one || pin.Commit != commitA || pin.Fingerprint() != one {
+		t.Errorf("read fingerprint %q, pin %+v, %v; want %q at %s", read, pin, err, one, commitA)
 	}
 }
 
@@ -139,8 +197,13 @@ func TestWarningsReadThePin(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := mustNew(t, excluding(idOne, idOther), g, Frozen)
-	if w := s.Warnings(context.Background(), root); len(w) != 1 || !strings.Contains(w[0], idOther) {
-		t.Errorf("Warnings = %q, want one naming %s", w, idOther)
+	if w, err := s.Warnings(context.Background(), root); err != nil || len(w) != 1 || !strings.Contains(w[0], idOther) {
+		t.Errorf("Warnings = %q, %v; want one naming %s", w, err, idOther)
+	}
+	// A pin the source cannot read is an error, not silence.
+	g.files = map[string]map[string]string{}
+	if _, err := s.Warnings(context.Background(), root); err == nil {
+		t.Error("Warnings of an unreadable pin is no error")
 	}
 }
 
@@ -168,7 +231,7 @@ func TestNoExcludeNoNotes(t *testing.T) {
 	if notes, _ := s.Notes(context.Background(), ""); len(notes) != 0 {
 		t.Errorf("notes = %v", notes)
 	}
-	if w := s.Warnings(context.Background(), t.TempDir()); w != nil {
-		t.Errorf("Warnings = %v", w)
+	if w, err := s.Warnings(context.Background(), t.TempDir()); w != nil || err != nil {
+		t.Errorf("Warnings = %v, %v", w, err)
 	}
 }
