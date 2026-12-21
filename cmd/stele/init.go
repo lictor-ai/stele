@@ -239,6 +239,7 @@ func initCompile(root string, stderr io.Writer) (changes, notes []string) {
 		}
 	}
 	notes = generatedNotes(root, r.Files)
+	notes = append(notes, excludeNotes(srcs)...)
 	if ge != nil {
 		notes = append(notes, fmt.Sprintf("%v: %s", ge, later))
 	}

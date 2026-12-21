@@ -482,6 +482,7 @@ stele check: stele.lock is out of date with stele.json: run stele compile and co
 | `repo` | The repository: `https://host/path`, `ssh://host/path` or `user@host:path`, as for `stele publish`. |
 | `ref` | A branch or tag. Default: the repository's default branch. A name that is both a branch and a tag needs `refs/heads/...` or `refs/tags/...`. |
 | `path` | The rules file in it. Default `stele.md`. Letters, digits, `.`, `_`, `-` and `/`, ending in `.md`. |
+| `exclude` | Ids of shared rules this project does not follow, see [below](#switching-off-a-shared-rule-in-one-project). At most 1000. |
 
 - **Several sources add up.** List up to 16; their rules come after the project's, in the order listed. Nothing wins over anything: every rule applies.
 - **Ids come from the guidelines.** When the guidelines repository has its own `stele.lock` next to its `stele.md`, its rules keep those ids in every project ("supplied by their source"). Run `stele compile` there and commit its `stele.lock`.
@@ -499,6 +500,29 @@ Please make sure you have the correct access rights
 and the repository exists.
 stele needs read access to git@github.com:acme/guidelines.git: check that git ls-remote git@github.com:acme/guidelines.git works here
 ```
+
+### Switching off a shared rule in one project
+
+When one shared rule doesn't fit one project, list its id under `exclude` in the git source's `config`. The ids are in the guidelines repository's `stele.lock` (and in `stele rules`):
+
+```json
+{"sources": [{"name": "git", "config": {"repo": "git@github.com:acme/guidelines.git", "ref": "main", "exclude": ["1d671961-4d0d-45df-b5e6-15a27733fd46", "7f5c821c-68f4-405b-a61a-bc2adf417095"]}}]}
+```
+
+```
+$ stele compile
+3 rules: 2 matched by text, 0 by position, 0 new, 1 dropped, 1 supplied by their source
+wrote stele.lock, .stele/index.json and .claude/rules/stele-rules.md
+stele compile: exclude[1] "7f5c821c-68f4-405b-a61a-bc2adf417095" matches no rule of github.com/acme/guidelines/stele.md at 3afc3f9: remove it from stele.json if the rule is gone
+```
+
+The first id was a rule of the shared file: it is no longer in the index, in `.claude/rules/stele-rules.md` or the `AGENTS.md` section, or in `stele.lock`, and the hook, `stele check` and `stele rules` don't see it. The pin didn't move. The other shared rules keep updating. Take the id out of `exclude` and the rule comes back with the same id.
+
+- **Items are checked.** Each is a lower-case UUID, none twice, at most 1000. Otherwise `stele compile`, `stele check` and `stele init` stop, naming the item: `exclude[0] "SEC-001": not a rule id (a lower-case UUID, as stele writes it)`.
+- **Only ids the guidelines supply.** A shared rule the guidelines' `stele.lock` doesn't list gets its id in your `stele.lock`; excluding it would lose that id, and including it again would mint a new one. stele refuses such an id and says so. Ask the guidelines' owner to run `stele compile` there and commit its `stele.lock`, then run `stele compile --update`.
+- **An id that matches no rule is a warning**, not an error, so a rule removed upstream doesn't break CI. `stele compile`, `stele check` and `stele init` print it; `stele status` lists it (not with `--offline`).
+- **`stele status --format json`** gives each git source an `excluded`: the number of ids in its `exclude`. A source that isn't git has none.
+- **A stele from before `exclude` refuses the key** ("unknown key") instead of enforcing a rule you switched off. Use it only when every teammate and your CI run the release that added it, or a later one.
 
 ## Plugins
 
@@ -1068,7 +1092,7 @@ With no one to answer, as in `claude -p`, Claude Code refuses these writes, even
 
 ### Shared rules
 
-**A shared rule can't be switched off or changed in a project.** It applies as written, next to the project's own rules.
+**A shared rule can't be changed in a project, and it can be switched off only by id, with `exclude`.** It applies as written, next to the project's own rules, unless the project [excludes](#switching-off-a-shared-rule-in-one-project) it. `exclude` takes only an id the guidelines' own `stele.lock` supplies, never one this project minted; there is no way to exclude by tag or glob, or to change a shared rule's text or scope. A stele from before `exclude` stops at `compile`, `check` and `init` with "unknown key" when it finds one, so every teammate and CI needs the stele release that added it, or a later one.
 
 **Before the first `stele compile` or `stele init` on a machine, the hook knows only the project's own rules.** A fresh clone has no index yet, and the hook never fetches. `stele check` doesn't build one: it reads the shared rules and reports their violations, but writes nothing, as in CI. The agent still loads the shared rules from the committed `.claude/rules/stele-rules.md`, but no write is denied or checked against them until then. `stele rules` lists only the project's own rules until then too, and says the shared ones are missing. `stele init` says when it builds the index: `built this machine's rules index (3 rules)`, or `updated` when the hook had already built one from the project's own rules.
 

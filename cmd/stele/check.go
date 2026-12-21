@@ -136,6 +136,9 @@ func runCheck(args []string, stdout, stderr io.Writer) int {
 		for _, n := range generatedNotes(root, r.Files) {
 			fmt.Fprintf(stderr, "stele check: %s\n", n)
 		}
+		for _, n := range excludeNotes(srcs) {
+			fmt.Fprintf(stderr, "stele check: %s\n", n)
+		}
 	}
 
 	// 2. The code.
