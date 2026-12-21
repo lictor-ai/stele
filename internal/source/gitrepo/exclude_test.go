@@ -122,7 +122,7 @@ func TestExcludeRemovedSuppliedIDIsAWarning(t *testing.T) {
 	}
 	// The project's lock holds idOther for a rule the shared file no longer has.
 	if err := lock.Save(root, lock.File{Version: 1, Project: "p", Rules: []lock.Entry{
-		{ID: idOther, Source: "git:github.com/acme/guidelines/stele.md", Hash: source.Hash("a removed rule"), Position: 0},
+		{ID: idOther, Source: "git:github.com/acme/guidelines/stele.md", Hash: source.Hash("a removed rule"), Position: 7},
 	}}); err != nil {
 		t.Fatal(err)
 	}
@@ -136,6 +136,22 @@ func TestExcludeRemovedSuppliedIDIsAWarning(t *testing.T) {
 	}
 	if notes, _ := s.Notes(context.Background(), root); len(notes) != 1 || !strings.Contains(notes[0], idOther) {
 		t.Errorf("notes = %q", notes)
+	}
+}
+
+// A minted rule whose text changed upstream is matched by position, as
+// reconcile does, and still refused.
+func TestExcludeRefusesAMintedIDByPosition(t *testing.T) {
+	g := newGit()
+	root := t.TempDir()
+	if err := lock.Save(root, lock.File{Version: 1, Project: "p", Rules: []lock.Entry{
+		{ID: idOther, Source: "git:github.com/acme/guidelines/stele.md", Hash: source.Hash("the old text"), Position: 1},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, err := mustNew(t, excluding(idOther), g, Pinned).ReadPinned(context.Background(), root, nil)
+	if err == nil || !strings.Contains(err.Error(), "mint a new one") {
+		t.Errorf("err = %v, want the minted-id refusal", err)
 	}
 }
 

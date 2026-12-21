@@ -74,7 +74,8 @@ it says so in a note. `--offline` reads no commit.
 
 **What is minted.** An id is refused as minted here only when this project's
 `stele.lock` holds it for that source and a rule with no supplied id and the
-same body is still in the shared file. An id whose rule was removed upstream
+same body, or else the same position, is still in the shared file (as
+`stele compile` matches an entry to a reworded rule). An id whose rule was removed upstream
 (even if it was supplied once and still has a lock entry) is a warning.
 
 **The pin's commit does not move.** The pin still matches on `repo`, `ref`

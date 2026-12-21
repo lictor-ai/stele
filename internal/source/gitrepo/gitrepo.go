@@ -356,11 +356,14 @@ func (s *Source) exclude(root string, rules []source.Rule, commit string) ([]sou
 		kept = append(kept, r)
 	}
 	// An id is minted here when this project's lock holds it for this source
-	// and a rule with no supplied id, with that entry's body, is still in
-	// the shared file. An entry whose rule is gone (a supplied id of a rule
+	// and a rule with no supplied id, with that entry's body or position, is
+	// still in the shared file. An entry whose rule is gone (a supplied id of a rule
 	// removed upstream) is no such rule: the item is a warning.
-	var minted map[string]string // id → body hash
-	var unsupplied map[string]bool
+	// As reconcile does, the entry matches a rule by body, or else by
+	// position, so a minted rule reworded upstream is still refused.
+	var minted map[string]lock.Entry
+	var unsuppliedHash map[string]bool
+	var unsuppliedPos map[int]bool
 	for i, id := range s.cfg.Exclude {
 		if drop[id] {
 			continue
@@ -370,20 +373,21 @@ func (s *Source) exclude(root string, rules []source.Rule, commit string) ([]sou
 			if err != nil {
 				return nil, err
 			}
-			minted = map[string]string{}
+			minted = map[string]lock.Entry{}
 			for _, e := range f.Rules {
 				if e.Source == s.Name() {
-					minted[e.ID] = e.Hash
+					minted[e.ID] = e
 				}
 			}
-			unsupplied = map[string]bool{}
+			unsuppliedHash, unsuppliedPos = map[string]bool{}, map[int]bool{}
 			for _, r := range kept {
 				if r.ID == "" {
-					unsupplied[source.Hash(r.Body)] = true
+					unsuppliedHash[source.Hash(r.Body)] = true
+					unsuppliedPos[r.Position] = true
 				}
 			}
 		}
-		if h, ok := minted[id]; ok && unsupplied[h] {
+		if e, ok := minted[id]; ok && (unsuppliedHash[e.Hash] || unsuppliedPos[e.Position]) {
 			return nil, fmt.Errorf("exclude[%d] %q: this rule has no id from %s's own stele.lock, so its id is only in this project's stele.lock: dropping it would drop that id, and including it again would mint a new one. Ask the guidelines' owner to add the rule to their stele.lock (run stele compile there), then run stele compile --update here", i, id, s.label)
 		}
 		s.notes = append(s.notes, fmt.Sprintf("exclude[%d] %q matches no rule of %s at %s: remove it from %s if the rule is gone", i, id, s.Label(), short(commit), "stele.json"))

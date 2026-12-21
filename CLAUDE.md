@@ -103,8 +103,8 @@ Guideline enforcement for coding agents. Go, single binary.
 23. `docs/adr/0023-switching-off-a-shared-rule-in-one-project.md` — a git
     source's `exclude` lists the ids of shared rules the project does not
     follow: only ids the guidelines' own `stele.lock` supplies, dropped before
-    ids are assigned and the index built, an unmatched id a warning, the pin
-    unmoved; an older stele refuses the key. It amends ADR-0011 ("cannot be
+    ids are assigned and the index built, an unmatched id a warning, the pin's
+    commit unmoved but its `exclude` digest recorded in `stele.lock`; an older stele refuses the key. It amends ADR-0011 ("cannot be
     switched off") and D71. The spec carries it as D126.
 24. `docs/architecture.md` — how the spec is built: packages, types, contracts.
 

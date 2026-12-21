@@ -516,7 +516,7 @@ wrote stele.lock, .stele/index.json and .claude/rules/stele-rules.md
 stele compile: exclude[1] "7f5c821c-68f4-405b-a61a-bc2adf417095" matches no rule of github.com/acme/guidelines/stele.md at 3afc3f9: remove it from stele.json if the rule is gone
 ```
 
-The first id was a rule of the shared file: it is no longer in the index, in `.claude/rules/stele-rules.md` or the `AGENTS.md` section, or in `stele.lock`, and the hook, `stele check` and `stele rules` don't see it. The pin didn't move. The other shared rules keep updating. Take the id out of `exclude` and the rule comes back with the same id.
+The first id was a rule of the shared file: it is no longer in the index, in `.claude/rules/stele-rules.md` or the `AGENTS.md` section, or in `stele.lock`, and the hook, `stele check` and `stele rules` don't see it. The pin's commit didn't move, but `stele.lock` now records a digest of `exclude` in the pin, so commit it. The other shared rules keep updating. Take the id out of `exclude` and the rule comes back with the same id.
 
 - **Items are checked.** Each is a lower-case UUID, none twice, at most 1000. Otherwise `stele compile`, `stele check` and `stele init` stop, naming the item: `exclude[0] "SEC-001": not a rule id (a lower-case UUID, as stele writes it)`.
 - **Only ids the guidelines supply.** A shared rule the guidelines' `stele.lock` doesn't list gets its id in your `stele.lock`; excluding it would lose that id, and including it again would mint a new one. stele refuses such an id and says so (an id whose rule was removed upstream is only a warning). Ask the guidelines' owner to run `stele compile` there and commit its `stele.lock`, then run `stele compile --update`.
