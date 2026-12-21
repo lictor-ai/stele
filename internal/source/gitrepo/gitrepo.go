@@ -11,11 +11,14 @@ package gitrepo
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
 	"path"
 	"regexp"
+	"sort"
 	"strings"
 	"unicode"
 
@@ -44,6 +47,8 @@ type Config struct {
 	Repo string `json:"repo"`
 	Ref  string `json:"ref"`  // a branch or tag; "" is the remote's default branch
 	Path string `json:"path"` // the rules file in the repository; "" is DefaultPath
+	// Exclude is the ids of shared rules this project does not follow (D126).
+	Exclude []string `json:"exclude"`
 }
 
 // Mode is how a read treats the pin in stele.lock.
@@ -80,6 +85,9 @@ type Source struct {
 	label string // host/path of the repository
 	git   Git
 	mode  Mode
+	// notes are the warnings of the last read: excluded ids that match no
+	// rule at the pinned commit (D126).
+	notes []string
 }
 
 // New checks cfg and returns its source. Nothing is fetched yet.
@@ -95,6 +103,9 @@ func New(cfg Config, git Git, mode Mode) (*Source, error) {
 		return nil, err
 	}
 	if err := ValidatePath(cfg.Path); err != nil {
+		return nil, err
+	}
+	if err := ValidateExclude(cfg.Exclude); err != nil {
 		return nil, err
 	}
 	return &Source{cfg: cfg, label: label, git: git, mode: mode}, nil
@@ -122,7 +133,9 @@ func (s *Source) Read(ctx context.Context, root string) ([]source.Rule, string, 
 	return rules, fp, err
 }
 
-// Fingerprint is the commit stele.lock pins, or "": it starts nothing. No
+// Fingerprint is the commit stele.lock pins, with the digest of the
+// "exclude" stele.json has now (source.Pin.Fingerprint), or "": it starts
+// nothing. Changing "exclude" so makes an index built before it stale. No
 // one on the hot path calls it, as the source is never a builtin.
 func (s *Source) Fingerprint(_ context.Context, root string) (string, error) {
 	f, err := lock.Load(root)
@@ -130,14 +143,27 @@ func (s *Source) Fingerprint(_ context.Context, root string) (string, error) {
 		return "", err
 	}
 	if p, ok := s.pin(f.Sources); ok {
-		return p.Commit, nil
+		p.Exclude = s.excludeDigest()
+		return p.Fingerprint(), nil
 	}
 	return "", nil
 }
 
+// excludeDigest is a short digest of the sorted "exclude", or "" when it
+// lists nothing: the same set in any order has the same digest.
+func (s *Source) excludeDigest() string {
+	if len(s.cfg.Exclude) == 0 {
+		return ""
+	}
+	ids := append([]string(nil), s.cfg.Exclude...)
+	sort.Strings(ids)
+	sum := sha256.Sum256([]byte(strings.Join(ids, "\n")))
+	return hex.EncodeToString(sum[:8])
+}
+
 // ReadPinned reads the shared rules at the commit the mode chooses, and
 // returns the pin it read them at.
-func (s *Source) ReadPinned(ctx context.Context, _ string, pins []source.Pin) ([]source.Rule, string, source.Pin, error) {
+func (s *Source) ReadPinned(ctx context.Context, root string, pins []source.Pin) ([]source.Rule, string, source.Pin, error) {
 	p, matches := s.pin(pins)
 	var commit string
 	switch {
@@ -159,8 +185,38 @@ func (s *Source) ReadPinned(ctx context.Context, _ string, pins []source.Pin) ([
 	if err != nil {
 		return nil, "", source.Pin{}, err
 	}
-	pin := source.Pin{Source: s.Name(), Repo: s.cfg.Repo, Ref: s.cfg.Ref, Path: s.cfg.Path, Commit: commit}
-	return rules, commit, pin, nil
+	rules, err = s.exclude(root, rules, commit)
+	if err != nil {
+		return nil, "", source.Pin{}, err
+	}
+	pin := source.Pin{Source: s.Name(), Repo: s.cfg.Repo, Ref: s.cfg.Ref, Path: s.cfg.Path, Commit: commit, Exclude: s.excludeDigest()}
+	return rules, pin.Fingerprint(), pin, nil
+}
+
+// Notes are the warnings of the last read: each excluded id that matched no
+// rule of the shared file at the pinned commit. It reads nothing itself, so
+// it is empty unless this same Source value did a read (ReadPinned, Read or
+// Warnings) first: stele compile, check and init call it on the sources they
+// just read.
+func (s *Source) Notes(context.Context, string) ([]string, error) {
+	return append([]string(nil), s.notes...), nil
+}
+
+// Warnings reads the rules at the commit stele.lock pins, as stele check
+// does, and returns Notes. That may fetch the commit when this machine's
+// cache lacks it. A source that cannot be read returns the error.
+func (s *Source) Warnings(ctx context.Context, root string) ([]string, error) {
+	if len(s.cfg.Exclude) == 0 {
+		return nil, nil
+	}
+	f, err := lock.Load(root)
+	if err != nil {
+		return nil, err
+	}
+	if _, _, _, err := s.ReadPinned(ctx, root, f.Sources); err != nil {
+		return nil, err
+	}
+	return append([]string(nil), s.notes...), nil
 }
 
 // pin returns stele.lock's pin for this source, and whether it was made
@@ -252,6 +308,91 @@ func (s *Source) supplyIDs(ctx context.Context, commit string, rules []source.Ru
 		}
 	}
 	return nil
+}
+
+// MaxExclude caps "exclude".
+const MaxExclude = 1000
+
+// ValidateExclude accepts at most MaxExclude ids, each a lower-case canonical
+// UUID, none twice. The error names the item.
+func ValidateExclude(ids []string) error {
+	if len(ids) > MaxExclude {
+		return fmt.Errorf("exclude: %d items, at most %d", len(ids), MaxExclude)
+	}
+	seen := make(map[string]bool, len(ids))
+	for i, id := range ids {
+		switch {
+		case !canonicalID.MatchString(id):
+			return fmt.Errorf("exclude[%d] %q: not a rule id (a lower-case UUID, as stele writes it)", i, id)
+		case seen[id]:
+			return fmt.Errorf("exclude[%d] %q: listed twice", i, id)
+		}
+		seen[id] = true
+	}
+	return nil
+}
+
+// exclude drops the rules of "exclude" from rules, which carry the ids the
+// guidelines' own stele.lock supplied (D72), and records a note for each id
+// that names no rule. An id minted in this project's stele.lock cannot be
+// excluded: dropping the rule would drop its lock entry, and including it
+// again would mint a new id (D126). The filter reads nothing: it works on
+// the rules already read (D45, D71).
+func (s *Source) exclude(root string, rules []source.Rule, commit string) ([]source.Rule, error) {
+	s.notes = nil
+	if len(s.cfg.Exclude) == 0 {
+		return rules, nil
+	}
+	drop := make(map[string]bool, len(s.cfg.Exclude))
+	for _, id := range s.cfg.Exclude {
+		drop[id] = false
+	}
+	kept := make([]source.Rule, 0, len(rules))
+	for _, r := range rules {
+		if _, ok := drop[r.ID]; ok && r.ID != "" {
+			drop[r.ID] = true
+			continue
+		}
+		kept = append(kept, r)
+	}
+	// An id is minted here when this project's lock holds it for this source
+	// and a rule with no supplied id, with that entry's body or position, is
+	// still in the shared file. An entry whose rule is gone (a supplied id of a rule
+	// removed upstream) is no such rule: the item is a warning.
+	// As reconcile does, the entry matches a rule by body, or else by
+	// position, so a minted rule reworded upstream is still refused.
+	var minted map[string]lock.Entry
+	var unsuppliedHash map[string]bool
+	var unsuppliedPos map[int]bool
+	for i, id := range s.cfg.Exclude {
+		if drop[id] {
+			continue
+		}
+		if minted == nil {
+			f, err := lock.Load(root)
+			if err != nil {
+				return nil, err
+			}
+			minted = map[string]lock.Entry{}
+			for _, e := range f.Rules {
+				if e.Source == s.Name() {
+					minted[e.ID] = e
+				}
+			}
+			unsuppliedHash, unsuppliedPos = map[string]bool{}, map[int]bool{}
+			for _, r := range kept {
+				if r.ID == "" {
+					unsuppliedHash[source.Hash(r.Body)] = true
+					unsuppliedPos[r.Position] = true
+				}
+			}
+		}
+		if e, ok := minted[id]; ok && (unsuppliedHash[e.Hash] || unsuppliedPos[e.Position]) {
+			return nil, fmt.Errorf("exclude[%d] %q: this rule has no id from %s's own stele.lock, so its id is only in this project's stele.lock: dropping it would drop that id, and including it again would mint a new one. Ask the guidelines' owner to add the rule to their stele.lock (run stele compile there), then run stele compile --update here", i, id, s.label)
+		}
+		s.notes = append(s.notes, fmt.Sprintf("exclude[%d] %q matches no rule of %s at %s: remove it from %s if the rule is gone", i, id, s.Label(), short(commit), "stele.json"))
+	}
+	return kept, nil
 }
 
 // refPart is what one part of a ref may hold: git's rules for a ref name,

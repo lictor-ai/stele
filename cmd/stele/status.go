@@ -124,7 +124,11 @@ func printStatus(w io.Writer, root string, st status.Status) {
 		fmt.Fprintln(w, "  none")
 	}
 	for _, s := range st.Sources {
-		fmt.Fprintf(w, "  %-38s %s, %s\n", s.Name, plural(s.Rules, "rule"), freshText(s.Fresh))
+		line := plural(s.Rules, "rule") + ", " + freshText(s.Fresh)
+		if s.Excluded != nil && *s.Excluded > 0 {
+			line += fmt.Sprintf(", %d excluded", *s.Excluded)
+		}
+		fmt.Fprintf(w, "  %-38s %s\n", s.Name, line)
 	}
 	idx := "none"
 	switch {

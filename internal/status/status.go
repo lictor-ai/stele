@@ -87,6 +87,9 @@ type Source struct {
 	Rules   int    `json:"rules"`   // in the index
 	Indexed string `json:"indexed"` // the fingerprint the index holds
 	Fresh   *bool  `json:"fresh"`   // nil: not known (--offline, or it failed)
+	// Excluded is the number of ids in a git source's "exclude" (D126). It
+	// is set for a git source only, and 0 when it excludes none.
+	Excluded *int `json:"excluded,omitempty"`
 }
 
 // Index is the compiled index.
@@ -173,6 +176,21 @@ func Collect(ctx context.Context, root string, in Input) (Status, error) {
 		} else if it.Source != nil {
 			s.Name = it.Source.Name()
 			s.Rules, s.Indexed = counts[s.Name], idx.Sources[s.Name]
+			if g, ok := it.Source.(*gitrepo.Source); ok {
+				n := len(g.Config().Exclude)
+				s.Excluded = &n
+				// The pinned commit is read, and fetched when this
+				// machine's cache lacks it, so --offline skips it.
+				if in.Run != nil {
+					ws, err := g.Warnings(ctx, root)
+					if err != nil {
+						note(s.Name + ": exclude not checked: " + err.Error())
+					}
+					for _, w := range ws {
+						note(w)
+					}
+				}
+			}
 			if fp, err := it.Source.Fingerprint(ctx, root); err != nil {
 				note(s.Name + ": " + err.Error())
 			} else if valid {

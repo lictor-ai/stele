@@ -113,6 +113,16 @@
           "description": "The rules file in that repository. Default stele.md.",
           "default": "stele.md",
           "allOf": [{ "$ref": "#/definitions/mdPath" }]
+        },
+        "exclude": {
+          "description": "Ids of shared rules this project does not follow, as stele writes them. Only an id the guidelines repository's own stele.lock supplies can be excluded. A stele without this key refuses the file. https://github.com/lictor-ai/stele#shared-rules-from-another-repository",
+          "type": ["array", "null"],
+          "maxItems": 1000,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          }
         }
       }
     },

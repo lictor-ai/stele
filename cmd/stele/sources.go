@@ -45,6 +45,21 @@ func sources(root string, mode gitrepo.Mode, stderr io.Writer) ([]source.Source,
 	return plugin.Sources(root, f, mode, pluginexec.New(root, stderr))
 }
 
+// excludeNotes are the warnings of the git sources' "exclude" lists after a
+// read: each excluded id that matched no shared rule (D126). The notes are
+// the ones the same Source values kept from the read srcs just did: a Source
+// never read has none.
+func excludeNotes(srcs []source.Source) []string {
+	var out []string
+	for _, s := range srcs {
+		if g, ok := s.(*gitrepo.Source); ok {
+			notes, _ := g.Notes(context.Background(), "")
+			out = append(out, notes...)
+		}
+	}
+	return out
+}
+
 // checkers is every checker stele check runs under root: the built-ins, then
 // the external ones stele.json lists, whose stderr goes to stderr. Only
 // runCheck calls it (D79).

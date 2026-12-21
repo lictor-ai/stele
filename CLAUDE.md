@@ -100,7 +100,13 @@ Guideline enforcement for coding agents. Go, single binary.
     hook's start; only a `-tags steletest` build can change the window. It
     amends ADR-0004's "Parallel writes", and D58 and D61. The spec carries
     it as D97.
-23. `docs/architecture.md` — how the spec is built: packages, types, contracts.
+23. `docs/adr/0023-switching-off-a-shared-rule-in-one-project.md` — a git
+    source's `exclude` lists the ids of shared rules the project does not
+    follow: only ids the guidelines' own `stele.lock` supplies, dropped before
+    ids are assigned and the index built, an unmatched id a warning, the pin's
+    commit unmoved but its `exclude` digest recorded in `stele.lock`; an older stele refuses the key. It amends ADR-0011 ("cannot be
+    switched off") and D71. The spec carries it as D126.
+24. `docs/architecture.md` — how the spec is built: packages, types, contracts.
 
 `stele-design-doc.md` is the discussion document: reasoning and vocabulary, not
 decisions for v1.

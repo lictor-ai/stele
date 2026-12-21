@@ -53,6 +53,21 @@ type Pin struct {
 	Ref    string `json:"ref,omitempty"` // "" is the remote's default branch
 	Path   string `json:"path"`
 	Commit string `json:"commit"`
+	// Exclude is a digest of the git source's "exclude" the rules were read
+	// with (D126), or "" for none. It is not part of the match with
+	// stele.json (the commit does not move when it changes), but it is part
+	// of the fingerprint: an index built with another exclude is stale.
+	Exclude string `json:"exclude,omitempty"`
+}
+
+// Fingerprint is what a pinned source's index entry holds when its rules
+// were read at this pin: the commit, and the exclude digest after a colon
+// when there is one.
+func (p Pin) Fingerprint() string {
+	if p.Exclude == "" {
+		return p.Commit
+	}
+	return p.Commit + ":" + p.Exclude
 }
 
 // Pinned is a source whose rules come from a commit stele.lock pins (D72),

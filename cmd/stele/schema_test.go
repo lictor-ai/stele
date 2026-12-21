@@ -77,6 +77,15 @@ func schemaAccepts(t *testing.T, schema any, content string) error {
 	return schematest.Validate(schema, v)
 }
 
+// uuidList is a JSON array of n distinct lower-case UUIDs.
+func uuidList(n int) string {
+	ids := make([]string, n)
+	for i := range ids {
+		ids[i] = fmt.Sprintf(`"%08x-0000-4000-8000-000000000000"`, i)
+	}
+	return "[" + strings.Join(ids, ",") + "]"
+}
+
 // entries is a list of n distinct plugin entries.
 func entries(n int) string {
 	var names []string
@@ -111,6 +120,11 @@ func TestSchemaAcceptsWhatSteleAccepts(t *testing.T) {
 		`{"sources": [{"name": "docs", "timeout": null}], "checkers": [{"name": "lint", "timeout": null}], "sinks": [{"name": "warehouse", "timeout": null, "share_briefs": null}]}`,
 		`{"sources": [{"name": "git", "config": {"repo": "git@github.com:acme/g.git", "ref": null, "path": null}}]}`,
 		`{"publish": {"repo": "git@github.com:acme/guidelines.git", "path": null}}`,
+		// exclude (D126)
+		`{"sources": [{"name": "git", "config": {"repo": "git@github.com:acme/g.git", "exclude": ["7f5c821c-68f4-405b-a61a-bc2adf417095"]}}]}`,
+		`{"sources": [{"name": "git", "config": {"repo": "git@github.com:acme/g.git", "exclude": []}}]}`,
+		`{"sources": [{"name": "git", "config": {"repo": "git@github.com:acme/g.git", "exclude": null}}]}`,
+		`{"sources": [{"name": "git", "config": {"repo": "git@github.com:acme/g.git", "exclude": ` + uuidList(1000) + `}}]}`,
 		// url.Parse reads a scheme in any case.
 		`{"sources": [{"name": "git", "config": {"repo": "HTTPS://github.com/acme/g"}}]}`,
 		`{"publish": {"repo": "Ssh://git@github.com/acme/g.git"}}`,
@@ -150,6 +164,11 @@ func TestSchemaRejectsWhatSteleRejects(t *testing.T) {
 		`{"sources": [{"name": "git", "config": {"repo": "git@github.com:a/b.git", "ref": "a..b"}}]}`,
 		`{"sources": [{"name": "git", "config": {"repo": "git@github.com:a/b.git", "ref": "x.lock"}}]}`,
 		`{"sources": [{"name": "git", "config": {"repo": "git@github.com:a/b.git", "ref": "` + strings.Repeat("a", 201) + `"}}]}`,
+		`{"sources": [{"name": "git", "config": {"repo": "git@github.com:a/b.git", "exclude": "7f5c821c-68f4-405b-a61a-bc2adf417095"}}]}`,
+		`{"sources": [{"name": "git", "config": {"repo": "git@github.com:a/b.git", "exclude": ["not-a-uuid"]}}]}`,
+		`{"sources": [{"name": "git", "config": {"repo": "git@github.com:a/b.git", "exclude": ["7F5C821C-68F4-405B-A61A-BC2ADF417095"]}}]}`,
+		`{"sources": [{"name": "git", "config": {"repo": "git@github.com:a/b.git", "exclude": ["7f5c821c-68f4-405b-a61a-bc2adf417095", "7f5c821c-68f4-405b-a61a-bc2adf417095"]}}]}`,
+		`{"sources": [{"name": "git", "config": {"repo": "git@github.com:a/b.git", "exclude": ` + uuidList(1001) + `}}]}`,
 		`{"sources": [{"name": "Bad"}]}`,
 		`{"sources": [{"name": "x/y"}]}`,
 		`{"sources": [{"name": "stelemd"}]}`,

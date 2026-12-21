@@ -29,7 +29,7 @@ const File = "schema/stele.v1.json"
 // known are the keywords Validate checks.
 var known = map[string]bool{
 	"type": true, "properties": true, "required": true, "additionalProperties": true,
-	"items": true, "maxItems": true, "minLength": true, "maxLength": true,
+	"items": true, "maxItems": true, "uniqueItems": true, "minLength": true, "maxLength": true,
 	"enum": true, "const": true, "pattern": true, "not": true, "allOf": true,
 	"if": true, "then": true, "else": true, "$ref": true, "definitions": true,
 }
@@ -203,6 +203,15 @@ func check(root, s, v any, at string) error {
 	if arr, ok := v.([]any); ok {
 		if x, ok := m["maxItems"].(float64); ok && float64(len(arr)) > x {
 			return fail("more than %v items", x)
+		}
+		if u, _ := m["uniqueItems"].(bool); u {
+			for i := range arr {
+				for j := 0; j < i; j++ {
+					if reflect.DeepEqual(arr[i], arr[j]) {
+						return fail("items %d and %d are equal", j, i)
+					}
+				}
+			}
 		}
 		if items, ok := m["items"]; ok {
 			for i, x := range arr {

@@ -150,8 +150,13 @@ func absent(idx index.Index, committed lock.File) []string {
 		seen[p.Source] = true
 		if fp, ok := idx.Sources[p.Source]; !ok {
 			out = append(out, fmt.Sprintf("%s: its rules are not in this machine's index: run stele compile", noteLabel(p.Source)))
-		} else if fp != p.Commit {
-			out = append(out, fmt.Sprintf("%s: this machine's index holds it at %s, stele.lock pins %s: run stele compile", noteLabel(p.Source), showPath(short(fp)), showPath(short(p.Commit))))
+		} else if fp != p.Fingerprint() {
+			held, _, _ := strings.Cut(fp, ":")
+			if held == p.Commit {
+				out = append(out, fmt.Sprintf("%s: this machine's index was built with another exclude than stele.lock records: run stele compile", noteLabel(p.Source)))
+				continue
+			}
+			out = append(out, fmt.Sprintf("%s: this machine's index holds it at %s, stele.lock pins %s: run stele compile", noteLabel(p.Source), showPath(short(held)), showPath(short(p.Commit))))
 		}
 	}
 	ids := make(map[string]bool, len(idx.Rules))
