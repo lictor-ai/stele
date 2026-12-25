@@ -109,3 +109,19 @@ stdout and stderr, and each checker plugin's main (cmd/stele-checker-*)
 decides its own, writing its one answer through the writer it hands
 internal/extcheck. In the hook, an exit or a stray line on stdout would break
 the JSON answer to Claude Code.
+
+<!-- stele rule d05bb439-3b4d-40b2-9ca7-9a628b0c1361 -->
+A session works on one repository only: lictor-ai/stele, stele-cloud and
+stele-website each have their own session. Never edit, commit to or open
+issues and pull requests in another repository; when a change here needs
+work in another one, hand it to that repository's session (SendMessage)
+instead of doing it yourself.
+
+<!-- stele rule 3b78e43b-a132-4240-bee4-d1dcf7239f0e -->
+The session orchestrates and validates; subagents write the code. For each
+change, brief an implementer subagent (goal, files, the rules in CLAUDE.md
+and stele.md); it codes, commits and opens the pull request. A separate
+review subagent reviews the pull request; send its findings to a fix
+subagent and review again. Only after a clean review and green CI does the
+session merge and check the result. The session never writes the code
+itself.
