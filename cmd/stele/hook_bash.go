@@ -93,6 +93,16 @@ func beforeBash(ev adapter.Event, sw adapter.Switches) adapter.Answer {
 		case res.SessionSet:
 			over = install.AskSessionMessage(wordsFor(ev))
 		}
+		if res.Input {
+			// The file is named by a command's output or by input (D127): its
+			// own reason, with the other when the command is also too much.
+			named := install.AskInputNameMessage(wordsFor(ev))
+			if res.InputOnly {
+				over = named
+			} else {
+				over = joinNotes(named, over)
+			}
+		}
 		a.Ask = joinNotes(a.Ask, over)
 	}
 	return a
@@ -116,8 +126,40 @@ type bashOutcome struct {
 	root, rel string
 }
 
+// formatFolder is the project and the folder (relative to its root) of a target
+// that is a folder a formatter rewrites, gofmt -w . or black src (D127): every
+// file in it may change. ok is false for any other target.
+func formatFolder(t shell.Target) (root, rel string, ok bool) {
+	if t.Kind != shell.ToolInPlace {
+		return "", "", false
+	}
+	info, err := stat(t.Path)
+	if err != nil || !info.IsDir() {
+		return "", "", false
+	}
+	root, err = findRoot(t.Path)
+	if err != nil || !usesStele(root) {
+		return "", "", false
+	}
+	rel, err = filepath.Rel(root, t.Path)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", "", false
+	}
+	return root, filepath.ToSlash(rel), true
+}
+
 // bashTarget decides one target of a shell command.
 func bashTarget(ev adapter.Event, t shell.Target) bashOutcome {
+	if root, rel, ok := formatFolder(t); ok {
+		if guarded(root, rel, t.Path) {
+			return bashOutcome{ask: rel}
+		}
+		// A folder is shown with a slash: "./" for the root.
+		if rel == "." {
+			return bashOutcome{root: root, rel: "./"}
+		}
+		return bashOutcome{root: root, rel: rel + "/"}
+	}
 	root, rel, ok := target(t.Path)
 	// The agent's settings the session loads, wherever they are (#56).
 	if !(ok && guarded(root, rel, t.Path)) && loadsSettings(ev, t.Path) {
@@ -185,8 +227,9 @@ func bashRoot(ev adapter.Event, sw adapter.Switches, root string, rels []string,
 	for _, rel := range rels {
 		f := backstop.BashFile{File: rel}
 		hit := false
+		dir, isDir := strings.CutSuffix(rel, "/") // a folder a formatter rewrites (D127)
 		for _, e := range idx.Rules {
-			if scope.Applies(e.Scope, rel) {
+			if isDir && scope.AppliesUnder(e.Scope, dir) || !isDir && scope.Applies(e.Scope, rel) {
 				f.Rules = append(f.Rules, backstopRule(e))
 				hit = hit || scoped(e.Scope)
 			}
@@ -259,7 +302,11 @@ func scoped(patterns []string) bool {
 func throughBash(ev adapter.Event, files []backstop.BashFile) string {
 	notes := make([]string, len(files))
 	for i, f := range files {
-		notes[i] = unchecked(showPath(f.File), "it was written through "+wordsFor(ev).Shell+". Run stele check "+showPath(f.File))
+		next := "Run stele check " + showPath(f.File)
+		if strings.HasSuffix(f.File, "/") { // a folder: stele check takes files (D127)
+			next = "Run stele check, which checks the changed files"
+		}
+		notes[i] = unchecked(showPath(f.File), "it was written through "+wordsFor(ev).Shell+". "+next)
 	}
 	return joinNotes(notes...)
 }

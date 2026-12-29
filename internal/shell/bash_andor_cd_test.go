@@ -86,7 +86,7 @@ func TestBashAndOrCd(t *testing.T) {
 		// A folder that is not known asks, never unknown alone.
 		{"cd to a variable", `true && cd "$D"; echo > f`, true, nil},
 		{"cd to a variable, a newline", "true && cd $D\necho > f", true, nil},
-		{"cd to a substitution", `true && cd $(pwd); echo > f`, true, nil},
+		{"cd to a substitution", `true && cd $(cat d); echo > f`, true, nil},
 		{"cd -", `true && cd -; echo > f`, true, nil},
 		{"after a cd to a variable", `cd exists && cd "$D"; echo > f`, true, nil},
 		{"after a glob that is not one folder", `true && cd nomatch*; echo > f`, true, nil},

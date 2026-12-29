@@ -149,6 +149,17 @@ func AskSessionMessage(w adapter.Words) string {
 	return m + sessionFix(w, "write the path out in full, or assign the variable in the same command")
 }
 
+// AskInputNameMessage is the ask for a shell command that writes a file named
+// by a command's output or by input, which stele cannot tell (D127). For an
+// agent that cannot ask, it is the refusal: write the name out.
+func AskInputNameMessage(w adapter.Words) string {
+	m := "stele: this " + w.Shell + " command writes a file whose name comes from a command's output or from input ($(…), read, mapfile or xargs), so stele cannot tell which file it is. A file a scoped rule covers, or one of stele's own files, may be the one. "
+	if w.NoAsk {
+		return m + "stele cannot ask the user from " + w.Agent + ", so it does not let this command run. Write the name out in the command."
+	}
+	return m + "Allow it only if you accept that; the agent can write the name out in the command."
+}
+
 func sessionFix(w adapter.Words, fix string) string {
 	if w.NoAsk {
 		return "stele cannot ask the user from " + w.Agent + ", so it does not let this command run. " + fix + "."

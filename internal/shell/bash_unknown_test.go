@@ -231,7 +231,7 @@ func TestCommonCommandsDoNotAsk(t *testing.T) {
 		{"go test", `go test ./... 2>&1 | tail -20`, false, nil, false},
 		{"a prefix assignment", `GOFLAGS=-count=1 go test ./internal/...`, false, nil, false},
 		{"a tool by a path", `$STELE_TEST_NOSUCH/bin/stele init`, false, nil, false},
-		{"a variable path", `OUT=build/out.txt; mkdir -p $(dirname $OUT); echo hi > $OUT`, false, []string{"build/out.txt"}, true},
+		{"a variable path", `OUT=build/out.txt; mkdir -p $(dirname $OUT); echo hi > $OUT`, false, []string{"build", "build/out.txt"}, true},
 		{"read a file with IFS", `IFS= read -r line < in.txt; echo "$line" >> out.txt`, false, []string{"out.txt"}, false},
 		{"a function with arguments", `log() { echo "$*" >> build.log; }; log started`, false, []string{"build.log"}, false},
 		{"a helper that runs its arguments", `run() { "$@"; }; run go test ./...`, false, nil, false},

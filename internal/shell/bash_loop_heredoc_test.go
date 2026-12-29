@@ -67,7 +67,7 @@ func TestBashLoopLaterAssign(t *testing.T) {
 		{"select X in", `X=a; for i in 1 2; do echo > $X/f; select X in b; do :; done; done`, true, []string{"a/f"}},
 		{"+=", `X=a; for i in 1 2; do echo > $X/f; X+=b; done`, true, []string{"a/f"}},
 		{"an expansion as the value", `X=a; for i in 1 2; do echo > $X/f; X=$((i)); done`, true, []string{"a/f"}},
-		{"a command substitution as the value", `X=a; for i in 1 2; do echo > $X/f; X=$(pwd); done`, true, []string{"a/f"}},
+		{"a command substitution as the value", `X=a; for i in 1 2; do echo > $X/f; X=$(cat d); done`, true, []string{"a/f"}},
 		{"set by a name an expansion builds", `X=a; for i in 1 2; do echo > $X/f; eval "$n=b"; done`, true, nil},
 		{"source", `X=a; for i in 1 2; do echo > $X/f; source env.sh; done`, true, nil},
 		{"eval", `X=a; for i in 1 2; do echo > $X/f; eval X=b; done`, true, []string{"a/f", "b/f"}},
@@ -190,7 +190,7 @@ func TestBashLoopCommon(t *testing.T) {
 		{"a variable read and not set", `D=out; for f in a b; do echo $f > $D/x.txt; done`, []string{"out/x.txt"}},
 		{"a for, a variable set in the body", `for f in a b; do o=$f.o; echo > $o; done`, nil},
 		{"pandoc", `for f in *.md; do out=${f%.md}.html; pandoc "$f" -o "$out"; done`, nil},
-		{"find and read", `find . -name '*.go' | while read -r f; do gofmt -w "$f"; done`, nil},
+		{"find and read, that only reads", `find . -name '*.go' | while read -r f; do wc -l "$f"; done`, nil}, // gofmt -w "$f" asks since D127
 		{"seq", `for i in $(seq 1 3); do echo > "out$i.txt"; done`, nil},
 		{"a path built up and kept", `d=out; for i in 1 2; do echo > $d/f; done; d=$d/sub; echo > $d/g`, []string{"out/f", "out/sub/g"}},
 	} {

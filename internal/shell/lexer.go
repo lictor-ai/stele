@@ -86,9 +86,10 @@ type parser struct {
 	// to its innermost frame, as an index plus one; 0 is none.
 	frames  []frame
 	last    [kinds]int
-	forNext bool // the next { … } is the body of a for or select
+	forNext bool     // the next { … } is the body of a for or select
+	markSub bool     // forget marks the variable as set from input (read), for D127
 	forPend *forBind // the for command just read: the do after it starts its loop (D125)
-	piped   bool // the command finished is in a pipeline or the background
+	piped   bool     // the command finished is in a pipeline or the background
 	// log are the assignments made while a { … } group is open, which a |
 	// or & after it puts in a subshell. ended is the group just closed,
 	// while what follows it is still to be read.
@@ -274,6 +275,11 @@ type word struct {
 	// value stele does not know: used as a write target, a command or a script, it
 	// is a write stele did not see, so the read asks (D120).
 	param bool
+	idx   int // PowerShell: 1 + the index of the token a formatter's word came from (D127)
+	// sub is set when the word holds the output of a command, $(…) or `…`, or a
+	// variable `read` set, whose value stele does not know: used as the target of
+	// a command that writes, it asks (D127).
+	sub bool
 }
 
 // plain reports whether the word is written as its text: no quote, no
@@ -1451,7 +1457,19 @@ func (p *parser) dollar(b *strings.Builder, w *word, quoted bool, drop func()) {
 			p.skipArith(true)
 		} else {
 			p.i++
+			start := p.i
 			p.sub()
+			inner := p.src[start:max(start, p.i-1)]
+			if v, ok := p.dirBase(w, inner); ok {
+				w.expanded(b, v, quoted, false, p.splitsFor(w, v, quoted)) // dirname or basename of a known word (D127)
+				break
+			}
+			if p.pwdSub(b, w, inner, quoted) {
+				break // $(pwd) is $PWD (D127)
+			}
+			w.sub = w.sub || !benignSub(inner)
+			w.dynamic = true
+			break
 		}
 		w.dynamic = true
 	case c == '[': // $[ … ], old arithmetic
@@ -1479,13 +1497,20 @@ func (p *parser) dollar(b *strings.Builder, w *word, quoted bool, drop func()) {
 			p.err = true
 			return
 		}
+		if t := p.src[p.i+1 : p.i+end]; patternOp(t) && strings.ContainsAny(t, "'\"\\$`{") {
+			if e := p.patternEnd(p.src[p.i+1:]); e >= 0 {
+				end = e + 1 // the } of a pattern may be quoted or escaped (D127)
+			}
+		}
 		name := p.src[p.i+1 : p.i+end]
 		p.i += end + 1
 		// bash leaves out the line continuations here, but in single
 		// quotes: with both, which name it assigns is not known.
 		unsure := strings.Contains(name, "\\\n") && strings.IndexByte(name, '\'') >= 0
 		name = joinLines(name)
-		if p.braced(b, w, name, quoted) {
+		if p.paramOp(b, w, name, quoted) {
+			// ${v%pat}, ${v/a/b}, ${v:1:2}, ${v^^}, ${#v}: read on a known value (D127)
+		} else if p.braced(b, w, name, quoted) {
 			// a positional parameter: read as such (D120)
 		} else if n := nameLen(name); n == len(name) && name != "" {
 			p.expand(b, w, name, quoted)
@@ -1497,6 +1522,9 @@ func (p *parser) dollar(b *strings.Builder, w *word, quoted bool, drop func()) {
 			}
 			p.arith(name[n:])
 			w.dynamic = true
+			if n > 0 {
+				p.inputOperator(w, name[:n], name[n:])
+			}
 		}
 	case c == '\'' && !quoted:
 		n := b.Len()
@@ -1606,6 +1634,7 @@ func (p *parser) expand(b *strings.Builder, w *word, name string, quoted bool) {
 		p.dep(w, name)
 		w.dynamic = true
 		w.param = w.param || p.dyn[askVar+name] // a loop variable made of words that ask (D125)
+		w.sub = w.sub || p.dyn[subVar+name]     // set by $(…) or read (D127)
 		return
 	}
 	v, ok := p.vars[name]
@@ -1787,6 +1816,7 @@ func (p *parser) backtick(w *word) {
 		case c == '`':
 			p.i = j + 1
 			w.dynamic = true
+			w.sub = w.sub || !benignSub(inner.String())
 			q := &parser{src: inner.String(), res: p.res, vars: p.vars, dyn: p.dyn, fold: p.fold, dir: p.dir, dirOK: p.dirOK, alts: p.alts, depth: p.depth, since: p.since, args: p.args, zero: p.zero}
 			undoAt := len(p.res.undo)
 			q.push(kSub)
@@ -1960,14 +1990,32 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 		}
 	case "unset":
 		p.unset(args)
+		for _, a := range args {
+			if n := nameLen(a.text); !a.dynamic && n == len(a.text) && n > 0 {
+				p.settled(a.text)
+			}
+		}
 	case "read":
+		p.markSub = true // what it reads is not known: a write to it asks (D127)
 		p.forget("REPLY")
 		p.setVars(args, "adinNptu", "a", true)
+		p.markSub = false
 	case "mapfile", "readarray":
+		p.markSub = true // as read: the lines of its input
 		p.forget("MAPFILE")
 		p.setVars(args, "dnOsuCc", "", true)
+		p.markSub = false
 	case "printf":
+		input := false
+		for _, a := range args {
+			input = input || a.sub
+		}
+		p.markSub = input // printf -v f '%s' "$(cat n)" (D127)
 		p.setVars(args, "v", "v", false)
+		p.markSub = false
+		if !input && len(args) > 1 && args[0].text == "-v" && !args[1].dynamic {
+			p.settled(args[1].text[:nameLen(args[1].text)])
+		}
 	case "wait":
 		p.setVars(args, "p", "p", false)
 	case "getopts":
@@ -2060,6 +2108,8 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 		p.dd(args)
 	case "eval":
 		p.eval(args, inPipe)
+	default:
+		p.formatter(fmtName(words[0]), args) // gofmt -w, prettier --write, black, cargo fmt (D127)
 	}
 }
 
@@ -2609,6 +2659,11 @@ func (p *parser) assign(w word) {
 		if w.dynamic && w.param {
 			p.setDyn(askVar+w.assign, true) // made of a word that asks: so does a write through it (D125)
 		}
+		if w.sub {
+			p.setDyn(subVar+w.assign, true) // made of a command's output: so does a write through it (D127)
+		} else if !w.partial { // X+=y keeps what X held
+			p.settled(w.assign)
+		}
 		if !w.partial && !p.piped && !p.dyn[sticky+w.assign] && !p.dyn[nameref+w.assign] && !p.maybeSkipped() && !p.sawReturn && !p.retAbove && p.res.muted == 0 && numberValue(w) {
 			p.setDyn(numeric+w.assign, true) // PID=$!: unknown, but a number
 		}
@@ -2616,6 +2671,7 @@ func (p *parser) assign(w word) {
 	}
 	p.setVar(w.assign, w.value)
 	p.setDyn(w.assign, false)
+	p.settled(w.assign)
 	p.res.seq++
 	if p.res.setAt == nil {
 		p.res.setAt = map[string]int{}
@@ -2790,6 +2846,7 @@ const (
 	nameref = "\x02" // + NAME: declare -n: setting NAME sets another variable
 	sourced = "\x03" // every variable not in vars but HOME is unknown
 	numeric = "\x04" // + NAME: NAME is unknown, but only ever a number ($!, $$, $?, $#)
+	subVar  = "\x06" // + NAME: NAME is unknown, from a command's output or read: a write through it asks (D127)
 )
 
 // forget makes variable name unknown from here on: a command such as unset,
@@ -2801,6 +2858,11 @@ func (p *parser) forget(name string) {
 	}
 	if p.dyn[askVar+name] {
 		p.setDyn(askVar+name, false)
+	}
+	if p.markSub && !p.dyn[subVar+name] {
+		// read sets it from input stele cannot see (D127). Forgetting never drops
+		// the mark: only an assignment that surely replaces the value does.
+		p.setDyn(subVar+name, true)
 	}
 	p.delVar(name)
 	p.setDyn(name, true)
@@ -3666,6 +3728,9 @@ func (p *parser) add(w word, k Kind) {
 	if !ok {
 		p.res.unknown++
 		p.unread(w)
+		if w.sub {
+			p.askInput() // a command's output, or what read gave, names a file: not knowable, and written to (D127)
+		}
 		// A glob that matched nothing is written as it is, which Git Bash names
 		// another way (#207), and a path starting with / that is no drive is in a
 		// mount stele does not know, /tmp or /usr: where it is, is not known (D117).
@@ -3735,6 +3800,99 @@ func (p *parser) askHere() {
 		return
 	}
 	p.res.over = true
+}
+
+// askInput is askHere for a file named by a command's output or by input, which
+// has its own reason (D127).
+func (p *parser) askInput() {
+	if p.res.muted > 0 {
+		p.res.mutedAsk = true
+		return
+	}
+	p.res.input = true
+}
+
+// certain reports whether an assignment made here surely runs, in this shell,
+// so that it replaces what the variable held.
+func (p *parser) certain() bool {
+	return !p.piped && !p.maybeSkipped() && !p.sawReturn && !p.retAbove
+}
+
+// settled drops the mark that name came from input: an assignment that surely
+// runs has replaced it (D127).
+func (p *parser) settled(name string) {
+	if p.certain() && p.dyn[subVar+name] {
+		p.setDyn(subVar+name, false)
+	}
+}
+
+// inputOperator marks w, ${name OP …} stele did not work out, as made of input
+// when the value it may give is (D127).
+func (p *parser) inputOperator(w *word, name, rest string) {
+	op := strings.TrimPrefix(rest, ":")
+	alt := strings.HasPrefix(op, "+") // ${f+x} is x, not f
+	if !alt && p.dyn[subVar+name] {
+		w.sub = true
+	}
+	if op == "" || !strings.ContainsRune("-=+", rune(op[0])) {
+		return
+	}
+	if v, ok := p.vars[name]; ok && v != "" && !p.dyn[name] && !alt {
+		return // X=a; ${X:-$(cmd)} is a
+	}
+	if p.inputText(op[1:]) {
+		w.sub = true
+		if op[0] == '=' {
+			p.setDyn(subVar+name, true) // ${X:=$(cmd)} sets X to it
+		}
+	}
+}
+
+// inputText reports whether s, the word of ${X:-s} and the like, is made of a
+// command's output or of a variable set from input (D127).
+func (p *parser) inputText(s string) bool {
+	if p.res.patWork += len(s); p.res.patWork > maxPatWork {
+		p.res.over = true
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		switch {
+		case s[i] == '`':
+			j := strings.IndexByte(s[i+1:], '`')
+			if j < 0 {
+				return false
+			}
+			if !benignSub(s[i+1 : i+1+j]) {
+				return true
+			}
+			i += j + 1
+		case s[i] != '$' || i+1 >= len(s):
+		case s[i+1] == '(' && !strings.HasPrefix(s[i+2:], "("):
+			depth, j := 0, i+1
+			for ; j < len(s); j++ {
+				if s[j] == '(' {
+					depth++
+				} else if s[j] == ')' {
+					if depth--; depth == 0 {
+						break
+					}
+				}
+			}
+			if !benignSub(s[i+2 : min(j, len(s))]) {
+				return true
+			}
+			i = j
+		default:
+			k := i + 1
+			if s[k] == '{' {
+				k++
+			}
+			if n := nameLen(s[k:]); n > 0 && p.dyn[subVar+s[k:k+n]] {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // unplacedAbs reports whether path is one Git Bash resolves in its mount table, or

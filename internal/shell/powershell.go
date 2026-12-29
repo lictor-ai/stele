@@ -1976,6 +1976,7 @@ func (p *psReader) read(st psStmt) {
 		}
 	}
 	if !ok {
+		p.psFormat(name, words[1:]) // gofmt -w, prettier --write, black: a native command (D127)
 		return
 	}
 	p.cmdlet(kind, words[1:], st)

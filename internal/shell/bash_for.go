@@ -86,12 +86,13 @@ func (p *parser) forStart(isFor bool, args []word) {
 		return
 	}
 	var vals []string
-	known, ask := true, false
+	known, ask, sub := true, false, false
 	for _, w := range list {
 		p.useDeps(w)
 		switch {
 		case w.dynamic || w.split || w.procsub || w.tilde:
 			known = false
+			sub = sub || w.sub
 			ask = ask || w.param || w.split || w.tilde && !w.dynamic
 		case w.glob:
 			ms, ok := p.forGlob(w)
@@ -104,10 +105,18 @@ func (p *parser) forStart(isFor bool, args []word) {
 			vals = append(vals, w.text)
 		}
 	}
+	if !sub && p.dyn[subVar+name] {
+		// The loop replaces what the variable held in its body, and after it a
+		// write through it asks whatever it held (D125).
+		p.setDyn(subVar+name, false)
+	}
 	switch {
 	case !known:
 		if ask {
 			p.setDyn(askVar+name, true)
+		}
+		if sub {
+			p.setDyn(subVar+name, true) // $(git ls-files): a write to each asks (D127)
 		}
 	case len(vals) > 0:
 		p.forPend = &forBind{name: name, vals: vals}

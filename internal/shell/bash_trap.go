@@ -301,6 +301,7 @@ func (p *parser) stateFree(text string, set []touch) bool {
 	s := p.probeStart()
 	vars, dyn := p.vars, p.dyn
 	over, unknown, gen, moves := r.over, r.unknown, r.gen, r.moves
+	input := r.input
 	fixed := p.res.fixedHome
 	p.res.fixedHome = p.home() // the home folder is the same where the folder is not, unless the command set it
 	p.vars, p.dyn = map[string]string{}, map[string]bool{allVars: true}
@@ -312,7 +313,7 @@ func (p *parser) stateFree(text string, set []touch) bool {
 	p.vars, p.dyn, p.res.fixedHome = vars, dyn, fixed
 	p.probeEnd(s)
 	r.gen, r.moves = gen, moves
-	r.over, r.unknown = over, unknown
+	r.over, r.unknown, r.input = over, unknown, input
 	return !full && slices.Equal(now, set)
 }
 
