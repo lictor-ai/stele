@@ -224,7 +224,7 @@ func (p *parser) xargsRuns(words []word) {
 	case n == "gofmt" || n == "goimports":
 		p.res.over = p.res.over || inPlaceArgs(args, 'w', "")
 	case fmtWrites(fmtName(c), args):
-		p.res.over = true // a formatter that writes its operands (D127)
+		p.askInput() // a formatter that writes the files its input names (D127)
 	case n == "git":
 		for i := 0; i < len(args); i++ {
 			t := args[i].text

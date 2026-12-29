@@ -68,13 +68,13 @@ func Applies(patterns []string, file string) bool {
 // file somewhere under the folder dir (relative to the project root, "" or "."
 // for the root itself): a tool that rewrites every file of a folder, gofmt -w .,
 // writes files nobody named. It errs towards true, as a folder is not a file:
-// an exclusion drops the folder only when it matches the folder itself.
+// an exclusion drops the folder only when it excludes everything below it.
 func AppliesUnder(patterns []string, dir string) bool {
 	dir = strings.TrimPrefix(path.Clean("/"+dir), "/")
 	included, includes := false, false
 	for _, p := range patterns {
 		if rest, ok := strings.CutPrefix(p, "!"); ok {
-			if Match(rest, dir) {
+			if excludesUnder(rest, dir) {
 				return false
 			}
 			continue
@@ -85,6 +85,41 @@ func AppliesUnder(patterns []string, dir string) bool {
 		}
 	}
 	return included || !includes
+}
+
+// excludesUnder reports whether pattern matches every file under dir: it is *
+// or **, or it ends in /** (or /) and what is before matches dir or a folder dir
+// is in. !gen* or !**/internal match files by name and leave the folder.
+func excludesUnder(pattern, dir string) bool {
+	if len(pattern) > maxPattern {
+		return false
+	}
+	alts, ok := expand(pattern)
+	if !ok {
+		return false
+	}
+	for _, p := range alts {
+		if p == "*" || p == "**" {
+			return true
+		}
+		p = strings.TrimPrefix(strings.TrimPrefix(p, "./"), "/")
+		if strings.HasSuffix(p, "/") {
+			p += "**"
+		}
+		head, ok := strings.CutSuffix(p, "/**")
+		if !ok {
+			continue
+		}
+		if head == "**" {
+			return true
+		}
+		for d := dir; d != "" && d != "."; d = path.Dir(d) {
+			if Match("/"+head, d) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // MayMatchUnder reports whether some file under the folder dir may match the glob

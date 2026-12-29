@@ -67,7 +67,7 @@ func TestBashLoopLaterAssign(t *testing.T) {
 		{"select X in", `X=a; for i in 1 2; do echo > $X/f; select X in b; do :; done; done`, true, []string{"a/f"}},
 		{"+=", `X=a; for i in 1 2; do echo > $X/f; X+=b; done`, true, []string{"a/f"}},
 		{"an expansion as the value", `X=a; for i in 1 2; do echo > $X/f; X=$((i)); done`, true, []string{"a/f"}},
-		{"a command substitution as the value", `X=a; for i in 1 2; do echo > $X/f; X=$(pwd); done`, true, []string{"a/f"}},
+		{"a command substitution as the value", `X=a; for i in 1 2; do echo > $X/f; X=$(cat d); done`, true, []string{"a/f"}},
 		{"set by a name an expansion builds", `X=a; for i in 1 2; do echo > $X/f; eval "$n=b"; done`, true, nil},
 		{"source", `X=a; for i in 1 2; do echo > $X/f; source env.sh; done`, true, nil},
 		{"eval", `X=a; for i in 1 2; do echo > $X/f; eval X=b; done`, true, []string{"a/f", "b/f"}},

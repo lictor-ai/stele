@@ -105,6 +105,11 @@ func (p *parser) forStart(isFor bool, args []word) {
 			vals = append(vals, w.text)
 		}
 	}
+	if !sub && p.dyn[subVar+name] {
+		// The loop replaces what the variable held in its body, and after it a
+		// write through it asks whatever it held (D125).
+		p.setDyn(subVar+name, false)
+	}
 	switch {
 	case !known:
 		if ask {

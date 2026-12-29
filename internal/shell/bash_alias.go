@@ -542,6 +542,7 @@ func (p *parser) probeRead(text string) probeEffect {
 	r := p.res
 	s := p.probeStart()
 	over, gen, exit, sigs, q := r.over, r.gen, r.exitTrap, len(r.sigTraps), len(r.aliasQ)
+	input := r.input
 	fx := r.probeFx
 	r.probeFx = false
 	pr := p.evalBuilt(text, true)
@@ -550,7 +551,8 @@ func (p *parser) probeRead(text string) probeEffect {
 		r.touchFull != s.touchFull || pr.dir != p.dir || pr.dirOK != p.dirOK || !slices.Equal(pr.alts, p.alts)
 	e.touches = slices.Clone(r.touches[min(s.touches, len(r.touches)):])
 	p.probeEnd(s)
-	r.over, r.gen = over, gen
+	e.changed = e.changed || r.input != input
+	r.over, r.gen, r.input = over, gen, input
 	r.probeFx = fx
 	return e
 }

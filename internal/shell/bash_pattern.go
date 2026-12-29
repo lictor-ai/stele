@@ -236,13 +236,32 @@ func bracketSet(cs []patChar) (set *[256]bool, n int, found, ok bool) {
 	return nil, 0, false, true // not closed
 }
 
-// patMatch reports, for each length k, whether toks match s[start:start+k] whole.
-// work counts the steps; past maxPatWork the answer is not given (ok false).
-func patMatch(toks []patTok, s string, start int, work *int) (ends []bool, ok bool) {
+// matcher holds patMatch's buffers, used again for each start: allocating them
+// per position would cost gigabytes on a long value.
+type matcher struct {
+	ends, cur, next []bool
+	used            int // ends[:used] may hold a true
+}
+
+// patMatch reports, for each length k, whether toks match s[start:start+k]
+// whole; past the end of what it returns, they do not. The result is m's, good
+// until the next call. work counts the steps; past maxPatWork the answer is not
+// given (ok false).
+func patMatch(toks []patTok, s string, start int, work *int, m *matcher) (ends []bool, ok bool) {
 	n := len(toks)
-	ends = make([]bool, len(s)+1)
-	cur := make([]bool, n+1)
-	next := make([]bool, n+1)
+	if *work += n + 1; *work > maxPatWork {
+		return nil, false
+	}
+	if len(m.ends) < len(s)+1 {
+		m.ends, m.used = make([]bool, max(len(s)+1, 64)), 0
+	}
+	if len(m.cur) < n+1 {
+		m.cur, m.next = make([]bool, maxPatToks+2), make([]bool, maxPatToks+2)
+	}
+	clear(m.ends[:m.used])
+	m.used = 0
+	cur, next := m.cur[:n+1], m.next[:n+1]
+	clear(cur)
 	cur[0] = true
 	closeStars := func(set []bool) {
 		for i := 0; i < n; i++ {
@@ -254,22 +273,21 @@ func patMatch(toks []patTok, s string, start int, work *int) (ends []bool, ok bo
 	closeStars(cur)
 	for pos := start; ; pos++ {
 		if cur[n] {
-			ends[pos-start] = true
+			m.ends[pos-start] = true
+			m.used = pos - start + 1
 		}
 		if pos >= len(s) {
 			break
 		}
-		c := s[pos]
-		for i := range next {
-			next[i] = false
+		if *work += n + 1; *work > maxPatWork {
+			return nil, false
 		}
+		c := s[pos]
+		clear(next)
 		live := false
 		for i := 0; i < n; i++ {
 			if !cur[i] {
 				continue
-			}
-			if *work++; *work > maxPatWork {
-				return nil, false
 			}
 			t := toks[i]
 			switch t.kind {
@@ -293,7 +311,7 @@ func patMatch(toks []patTok, s string, start int, work *int) (ends []bool, ok bo
 		closeStars(next)
 		cur, next = next, cur
 	}
-	return ends, true
+	return m.ends[:m.used], true
 }
 
 // reverseToks is toks in the other order, to match a suffix as a prefix.
@@ -314,7 +332,7 @@ func reverseStr(s string) string {
 }
 
 // removePat is ${v#pat}, ${v##pat}, ${v%pat} and ${v%%pat}.
-func removePat(v string, toks []patTok, suffix, longest bool, work *int) (string, bool) {
+func removePat(v string, toks []patTok, suffix, longest bool, work *int, m *matcher) (string, bool) {
 	if len(toks) == 0 {
 		return v, true
 	}
@@ -322,7 +340,7 @@ func removePat(v string, toks []patTok, suffix, longest bool, work *int) (string
 	if suffix {
 		s, t = reverseStr(v), reverseToks(toks)
 	}
-	ends, ok := patMatch(t, s, 0, work)
+	ends, ok := patMatch(t, s, 0, work, m)
 	if !ok {
 		return "", false
 	}
@@ -345,13 +363,13 @@ func removePat(v string, toks []patTok, suffix, longest bool, work *int) (string
 }
 
 // substPat is ${v/pat/rep}, ${v//pat/rep}, ${v/#pat/rep} and ${v/%pat/rep}.
-func substPat(v string, toks []patTok, rep string, mode byte, work *int) (string, bool) {
+func substPat(v string, toks []patTok, rep string, mode byte, work *int, m *matcher) (string, bool) {
 	switch mode {
 	case '#':
 		if len(toks) == 0 {
 			return rep + v, true
 		}
-		ends, ok := patMatch(toks, v, 0, work)
+		ends, ok := patMatch(toks, v, 0, work, m)
 		if !ok {
 			return "", false
 		}
@@ -366,11 +384,11 @@ func substPat(v string, toks []patTok, rep string, mode byte, work *int) (string
 			return v + rep, true
 		}
 		for st := 0; st <= len(v); st++ {
-			ends, ok := patMatch(toks, v, st, work)
+			ends, ok := patMatch(toks, v, st, work, m)
 			if !ok {
 				return "", false
 			}
-			if ends[len(v)-st] {
+			if k := len(v) - st; k < len(ends) && ends[k] {
 				return v[:st] + rep, true
 			}
 		}
@@ -381,7 +399,7 @@ func substPat(v string, toks []patTok, rep string, mode byte, work *int) (string
 	}
 	var out strings.Builder
 	for i := 0; i < len(v); {
-		ends, ok := patMatch(toks, v, i, work)
+		ends, ok := patMatch(toks, v, i, work, m)
 		if !ok {
 			return "", false
 		}
@@ -396,6 +414,9 @@ func substPat(v string, toks []patTok, rep string, mode byte, work *int) (string
 			out.WriteByte(v[i])
 			i++
 			continue
+		}
+		if *work += len(rep); *work > maxPatWork {
+			return "", false // a long replacement, many times
 		}
 		out.WriteString(rep)
 		i += best
@@ -472,15 +493,15 @@ func substring(v, spec string) (string, bool) {
 // caseMod is ${v^}, ${v^^}, ${v,}, ${v,,}, ${v~} and ${v~~}: op is the character,
 // all is set when it is doubled, toks is the pattern a character must match, if
 // one was written.
-func caseMod(v string, op byte, all bool, toks []patTok, hasPat bool, work *int) (string, bool) {
+func caseMod(v string, op byte, all bool, toks []patTok, hasPat bool, work *int, m *matcher) (string, bool) {
 	b := []byte(v)
 	for i := 0; i < len(b); i++ {
 		if hasPat {
-			ends, ok := patMatch(toks, string(b[i:i+1]), 0, work)
+			ends, ok := patMatch(toks, string(b[i:i+1]), 0, work, m)
 			if !ok {
 				return "", false
 			}
-			if !ends[1] {
+			if len(ends) < 2 || !ends[1] {
 				if !all {
 					break
 				}
@@ -511,6 +532,50 @@ func caseMod(v string, op byte, all bool, toks []patTok, hasPat bool, work *int)
 		}
 	}
 	return string(b), true
+}
+
+// patternEnd is braceEnd within what is left of the work a command may cost:
+// a command of nothing but unclosed ${ would else be read once over for each
+// (D127). Past it the command asks.
+func (p *parser) patternEnd(s string) int {
+	left := maxPatWork - p.res.patWork
+	if left <= 0 {
+		p.res.over = true
+		return -1
+	}
+	cut := len(s) > left
+	if cut {
+		s = s[:left]
+	}
+	e := braceEnd(s)
+	if e >= 0 {
+		p.res.patWork += e + 1
+		return e
+	}
+	p.res.patWork += len(s)
+	if cut {
+		p.res.patWork = maxPatWork + 1
+		p.res.over = true
+	}
+	return -1
+}
+
+// pwdShadow matches a command text that may define something called pwd.
+var pwdShadow = regexp.MustCompile(`\bpwd\s*\(|\bfunction\s+pwd\b|\balias\b|\bexpand_aliases\b|\b(hash|enable)\b[^;&|\n]*\bpwd\b`)
+
+// pwdSub reads $(pwd) and $(pwd -L) as $PWD is read, when the folder is one
+// stele knows and nothing may have changed what pwd or PWD is (D127). When it
+// does not, nothing was written, and the word is a command's output as any.
+func (p *parser) pwdSub(b *strings.Builder, w *word, inner string, quoted bool) bool {
+	f := strings.Fields(inner)
+	if len(f) == 0 || f[0] != "pwd" || len(f) > 2 || len(f) == 2 && f[1] != "-L" {
+		return false
+	}
+	if !p.dirOK || p.missing() || len(p.alts) > 0 || p.flow.failed || p.setHere("PWD") || p.dyn[sourced] || pwdShadow.MatchString(p.res.src) {
+		return false
+	}
+	p.expand(b, w, "PWD", quoted)
+	return true
 }
 
 // braceEnd is the index of the } that closes a ${ whose text starts s, reading
@@ -663,7 +728,7 @@ func (p *parser) paramOp(b *strings.Builder, w *word, text string, quoted bool) 
 			body = rest[2:]
 		}
 		res, ok = p.patOp(v, body, quoted, func(toks []patTok) (string, bool) {
-			return removePat(v, toks, suffix, longest, &p.res.patWork)
+			return removePat(v, toks, suffix, longest, &p.res.patWork, &p.res.pat)
 		})
 	case rest[0] == '/':
 		res, ok = p.substOp(v, rest[1:], quoted)
@@ -686,9 +751,13 @@ func (p *parser) paramOp(b *strings.Builder, w *word, text string, quoted bool) 
 				return false
 			}
 		}
-		res, ok = caseMod(v, rest[0], all, toks, has, &p.res.patWork)
+		res, ok = caseMod(v, rest[0], all, toks, has, &p.res.patWork, &p.res.pat)
 	}
-	if !ok || p.res.patWork > maxPatWork || !p.res.expand(len(res)) {
+	if p.res.patWork > maxPatWork {
+		p.res.over = true // the budget is spent: what is written through this is not known
+		return false
+	}
+	if !ok || !p.res.expand(len(res)) {
 		return false
 	}
 	w.deps = append(w.deps, tw.deps...)
@@ -743,7 +812,7 @@ func (p *parser) substOp(v, body string, quoted bool) (string, bool) {
 	if v == "" && !((mode == '#' || mode == '%') && len(toks) == 0) {
 		return "", false // what bash makes of nothing is not read
 	}
-	return substPat(v, toks, rep, mode, &p.res.patWork)
+	return substPat(v, toks, rep, mode, &p.res.patWork, &p.res.pat)
 }
 
 // benignSub reports whether the command text of a substitution is one whose output
@@ -763,21 +832,19 @@ func benignSub(cmd string) bool {
 	case "date", "nproc", "whoami", "hostname", "uname", "id":
 		return true
 	case "mktemp":
-		for _, a := range f[1:] {
-			switch a {
-			case "-d", "-q", "--directory", "--quiet":
-			default:
-				return false
-			}
-		}
-		return true
+		return tempMktemp(f[1:])
 	case "seq":
+		n := 0
 		for _, a := range f[1:] {
+			if a == "-w" || a == "--equal-width" {
+				continue // zeros in front: -s and -f could make a /
+			}
 			if _, err := strconv.Atoi(a); err != nil {
 				return false
 			}
+			n++
 		}
-		return len(f) > 1
+		return n > 0
 	case "git":
 		if len(f) < 2 {
 			return false
@@ -797,6 +864,57 @@ func benignSub(cmd string) bool {
 		}
 	}
 	return false
+}
+
+// tempMktemp reports whether mktemp with these arguments makes its file in the
+// temporary folder: no template, one under /tmp, or a name with -t or --tmpdir.
+// A template elsewhere, as ./x.XXXX, is a file of that folder, so not this.
+func tempMktemp(args []string) bool {
+	underTmp := func(s string) bool {
+		return (s == "/tmp" || strings.HasPrefix(s, "/tmp/")) && !strings.Contains(s, "..")
+	}
+	inTmp, templates := false, []string(nil)
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if len(a) > 1 && (a[0] == '"' || a[0] == '\'') && a[len(a)-1] == a[0] {
+			a = a[1 : len(a)-1]
+		}
+		if strings.ContainsAny(a, `"'`) {
+			return false // a quoted word with a space in it
+		}
+		switch {
+		case a == "--directory" || a == "--quiet" || a == "--dry-run":
+		case a == "--tmpdir":
+			inTmp = true
+		case strings.HasPrefix(a, "--tmpdir="):
+			if !underTmp(a[len("--tmpdir="):]) {
+				return false
+			}
+			inTmp = true
+		case strings.HasPrefix(a, "--suffix="):
+			if strings.Contains(a[len("--suffix="):], "/") {
+				return false
+			}
+		case a == "-p":
+			if i+1 >= len(args) || !underTmp(strings.Trim(args[i+1], `"'`)) {
+				return false
+			}
+			inTmp = true
+			i++
+		case len(a) > 1 && a[0] == '-' && strings.Trim(a[1:], "dqut") == "":
+			inTmp = inTmp || strings.ContainsRune(a, 't')
+		case strings.HasPrefix(a, "-"):
+			return false
+		default:
+			templates = append(templates, a)
+		}
+	}
+	for _, t := range templates {
+		if !underTmp(t) && !(inTmp && !strings.Contains(t, "/")) {
+			return false
+		}
+	}
+	return true
 }
 
 // dirBaseRe is a substitution of dirname or basename of one word: a variable or

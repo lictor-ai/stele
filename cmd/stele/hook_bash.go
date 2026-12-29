@@ -93,6 +93,16 @@ func beforeBash(ev adapter.Event, sw adapter.Switches) adapter.Answer {
 		case res.SessionSet:
 			over = install.AskSessionMessage(wordsFor(ev))
 		}
+		if res.Input {
+			// The file is named by a command's output or by input (D127): its
+			// own reason, with the other when the command is also too much.
+			named := install.AskInputNameMessage(wordsFor(ev))
+			if res.InputOnly {
+				over = named
+			} else {
+				over = joinNotes(named, over)
+			}
+		}
 		a.Ask = joinNotes(a.Ask, over)
 	}
 	return a
@@ -292,7 +302,11 @@ func scoped(patterns []string) bool {
 func throughBash(ev adapter.Event, files []backstop.BashFile) string {
 	notes := make([]string, len(files))
 	for i, f := range files {
-		notes[i] = unchecked(showPath(f.File), "it was written through "+wordsFor(ev).Shell+". Run stele check "+showPath(f.File))
+		next := "Run stele check " + showPath(f.File)
+		if strings.HasSuffix(f.File, "/") { // a folder: stele check takes files (D127)
+			next = "Run stele check, which checks the changed files"
+		}
+		notes[i] = unchecked(showPath(f.File), "it was written through "+wordsFor(ev).Shell+". "+next)
 	}
 	return joinNotes(notes...)
 }

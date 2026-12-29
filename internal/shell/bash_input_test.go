@@ -55,7 +55,7 @@ func TestFormatterForms(t *testing.T) {
 		over    bool
 	}{
 		{`pnpm prettier --write .`, []string{"."}, false},
-		{`pnpm -w prettier --write x.go`, []string{"x.go"}, false},
+		{`pnpm -w prettier --write x.go`, nil, true}, // in the workspace's root, which stele does not know
 		{`bun prettier --write .`, []string{"."}, false},
 		{`pnpm install`, nil, false},
 		{`stylua -c .`, nil, false},
@@ -69,7 +69,7 @@ func TestFormatterForms(t *testing.T) {
 			want    []string
 			over    bool
 		}{
-			{`rustfmt 'sub\main.rs'`, []string{"sub"}, false},
+			{`rustfmt 'sub\main.rs'`, []string{"sub/main.rs"}, false},
 			{`cargo fmt --manifest-path 'sub\Cargo.toml'`, []string{"sub"}, false},
 			{`prettier --write 'sub\**\*.ts'`, []string{"sub"}, false},
 			{`go fmt '.\sub\...'`, []string{"sub"}, false},

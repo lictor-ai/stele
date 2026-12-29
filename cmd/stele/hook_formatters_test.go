@@ -22,7 +22,7 @@ func TestHookFormatFolder(t *testing.T) {
 		{"gofmt on a file a rule covers", "gofmt -w a.go", root, true},
 		{"cargo fmt checks only", "cargo fmt --check", root, false},
 		{"black on a folder", "black docs", root, true},
-		{"a formatter outside any project", "gofmt -w .", os.TempDir(), false},
+		{"a formatter outside any project", "gofmt -w .", t.TempDir(), false},
 	} {
 		prompt := "p-" + c.name
 		if o, out := hook(t, bash(c.command, c.cwd, prompt, "")); denied(o) != c.deny {

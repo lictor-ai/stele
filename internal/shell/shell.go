@@ -130,6 +130,9 @@ type Result struct {
 	// than 64 (maxTargets) or is too long to be read: something it writes
 	// was never seen, so the hook must not take what was seen as all (#229).
 	Over bool
+	// Input is set when Over is set because a file written is named by a
+	// command's output or by input; InputOnly, when for that alone (D127).
+	Input, InputOnly bool
 	// NetFolder is set when Over is set for no reason but these two, and one
 	// is a .NET path not placed because the process's folder is not known;
 	// SessionSet, when the other is a value an earlier call may have set
@@ -143,7 +146,7 @@ func Read(command, cwd string) Result {
 		return Result{Unknown: 1, Over: true} // not read at all
 	}
 	r := readCommand(command, cwd, false)
-	return Result{Targets: r.out, Unknown: r.unknown, Over: r.over}
+	return Result{Targets: r.out, Unknown: r.unknown, Over: r.over || r.input, Input: r.input, InputOnly: r.input && !r.over}
 }
 
 // readCommand reads command as bash from cwd. A command may set IFS after
@@ -208,6 +211,8 @@ type results struct {
 	grown    int // bytes variables expanded to; maxExpand+1 once spent
 	arith    int // bytes arithmetic was scanned for assignments, a cost tests bound
 	patWork  int // steps the glob matching of parameter operators took, up to maxPatWork (D127)
+	pat      matcher // the buffers of that matching
+	input    bool    // a file written is named by a command's output or by input (D127)
 	frameIDs int // frames opened, to number them (D120)
 	frames   int // bodies opened and closed, and their assignments forgotten: a cost tests bound
 	conts    int // bytes of line continuations looked past, a cost tests bound

@@ -34,7 +34,8 @@ type fmtSpec struct {
 	cwd       bool     // with no operand, the current folder
 	fixed     string   // writes this file whatever the operands are
 	globs     bool     // the tool expands a quoted glob itself: the folder before it
-	tree      bool     // writes more than its operand: rustfmt's modules, in its folder
+	emit      bool     // --emit other than files writes nothing (rustfmt)
+	negate    bool     // an operand starting with ! leaves files out
 	pkgs      bool     // operands are Go packages: ./..., ./x/...
 	stdin     bool     // a "-" operand is the standard input
 	elsewhere []string // flags that put the write where stele cannot say: it asks
@@ -47,7 +48,7 @@ var fmtHelp = []string{"--help", "-h", "-help", "--version", "-version", "-V"}
 
 var (
 	goFmtTakes   = []string{"-r", "-cpuprofile", "-local", "-srcdir", "-memprofile", "-memrate", "-trace", "-lang", "-modpath"}
-	rustfmtSpec  = fmtSpec{dflt: true, stop: []string{"--check", "--print-config"}, takes: []string{"--config-path", "--config", "--emit", "--edition", "--color", "--print-config", "--file-lines", "--style-edition"}, tree: true}
+	rustfmtSpec  = fmtSpec{dflt: true, stop: []string{"--check", "--print-config"}, takes: []string{"--config-path", "--config", "--emit", "--edition", "--color", "--print-config", "--file-lines", "--style-edition"}, emit: true}
 	pyBlackTakes = []string{"-c", "--code", "-l", "--line-length", "-t", "--target-version", "--include", "--exclude", "--extend-exclude", "--force-exclude", "--stdin-filename", "-W", "--workers", "--config", "--required-version", "--enable-unstable-feature", "--python-cell-magics", "--line-ranges", "--color"}
 	isortTakes   = []string{"-a", "--add-import", "--append", "-l", "--line-length", "--line-width", "-w", "--lai", "--lines-after-imports", "--lbt", "--lines-before-imports", "--python-version", "--profile", "-p", "--project", "--src", "--src-path", "-m", "--multi-line", "-t", "--top", "-s", "--skip", "--sg", "--skip-glob", "--sp", "--settings-path", "--settings-file", "--ext", "--extension", "--supported-extension", "-j", "--jobs", "-o", "--thirdparty", "-b", "--builtin", "-f", "--future", "--known-first-party", "--known-third-party", "--known-local-folder", "--force-to-top", "--treat-comment-as-code", "--rr", "--reverse-relative"}
 	ruffTakes    = []string{"--config", "--target-version", "--output-format", "-o", "--output-file", "--extension", "--select", "--ignore", "--extend-select", "--per-file-ignores", "--extend-per-file-ignores", "--fixable", "--unfixable", "--extend-fixable", "--exclude", "--extend-exclude", "--cache-dir", "--stdin-filename", "--color", "--line-length", "--range", "--preview-features"}
@@ -59,7 +60,7 @@ var fmtTable = map[string][]fmtSpec{
 	"goimports": {{goFlag: true, write: []string{"-w"}, takes: goFmtTakes}},
 	"gofumpt":   {{goFlag: true, write: []string{"-w"}, takes: goFmtTakes}},
 	"shfmt":     {{write: []string{"-w", "--write"}, takes: []string{"-i", "-ln", "--language-dialect", "--filename", "--detect"}, stdin: true}},
-	"prettier":  {{write: []string{"--write", "-w"}, globs: true, takes: []string{"--config", "--ignore-path", "--log-level", "--plugin", "--stdin-filepath", "--cache-location", "--cache-strategy", "--config-precedence", "--cursor-offset", "--range-start", "--range-end", "--parser", "--print-width", "--tab-width", "--trailing-comma", "--arrow-parens", "--end-of-line", "--quote-props", "--prose-wrap", "--html-whitespace-sensitivity", "--embedded-language-formatting", "--object-wrap", "--experimental-operator-position", "--file-info", "--find-config-path", "--stdin-filepath"}, stop: []string{"--file-info", "--find-config-path", "--support-info", "--stdin-filepath"}}},
+	"prettier":  {{write: []string{"--write", "-w"}, globs: true, negate: true, takes: []string{"--config", "--ignore-path", "--log-level", "--plugin", "--stdin-filepath", "--cache-location", "--cache-strategy", "--config-precedence", "--cursor-offset", "--range-start", "--range-end", "--parser", "--print-width", "--tab-width", "--trailing-comma", "--arrow-parens", "--end-of-line", "--quote-props", "--prose-wrap", "--html-whitespace-sensitivity", "--embedded-language-formatting", "--object-wrap", "--experimental-operator-position", "--file-info", "--find-config-path", "--stdin-filepath"}, stop: []string{"--file-info", "--find-config-path", "--support-info", "--stdin-filepath"}}},
 	"black":     {{dflt: true, stop: []string{"--check", "--diff", "-c", "--code"}, takes: pyBlackTakes, cluster: true, stdin: true}},
 	"isort":     {{dflt: true, stop: []string{"-c", "--check-only", "--check", "--df", "--diff", "-d", "--stdout", "--show-config", "--show-files", "--vn", "--version-number"}, takes: isortTakes, cluster: true, stdin: true}},
 	"ruff": {
@@ -95,7 +96,7 @@ var terraformFmt = fmtSpec{sub: []string{"fmt"}, dflt: true, goFlag: true, stop:
 // fmtRunners are the programs that run another by its name: npx prettier, python
 // -m black, uvx ruff, poetry run black, pnpm exec prettier.
 var fmtRunners = map[string]bool{"npx": true, "pnpx": true, "bunx": true, "uvx": true, "pipx": true, "pnpm": true, "yarn": true, "npm": true,
-	"bun": true, "python": true, "python3": true, "py": true, "uv": true, "poetry": true, "pdm": true, "hatch": true, "rye": true}
+	"bun": true, "python": true, "python3": true, "py": true, "uv": true, "poetry": true, "pdm": true, "hatch": true, "rye": true, "pipenv": true}
 
 func init() {
 	for n := range fmtTable {
@@ -118,109 +119,6 @@ func fmtName(w word) string {
 		return "python"
 	}
 	return n
-}
-
-// unrun looks through a runner: it returns the tool it runs and the words after
-// it. ok is false when the command is no runner of a tool, or the tool's name is
-// not written.
-func unrun(n string, args []word) (string, []word, bool) {
-	skip := func(args []word, takes ...string) []word { // the runner's options
-		for len(args) > 0 {
-			t := args[0].text
-			if args[0].dynamic || !strings.HasPrefix(t, "-") || t == "-" {
-				break
-			}
-			if t == "--" {
-				args = args[1:]
-				break
-			}
-			k := 1
-			for _, tk := range takes {
-				if t == tk {
-					k = 2
-				}
-			}
-			if k > len(args) {
-				return nil
-			}
-			args = args[k:]
-		}
-		return args
-	}
-	first := func(args []word) (string, []word, bool) {
-		if len(args) == 0 || args[0].dynamic || args[0].glob {
-			return "", nil, false
-		}
-		return fmtName(args[0]), args[1:], true
-	}
-	switch n {
-	case "npx", "pnpx", "bunx", "uvx":
-		return first(skip(args, "-p", "--package", "--from", "-c", "--call", "-w", "--with"))
-	case "pipx":
-		if len(args) > 0 && args[0].text == "run" && !args[0].dynamic {
-			return first(skip(args[1:], "--spec", "--python"))
-		}
-	case "pnpm", "bun":
-		if len(args) > 0 && !args[0].dynamic && (args[0].text == "exec" || args[0].text == "dlx" || args[0].text == "x") {
-			return first(skip(args[1:], "-c", "--filter", "-p", "--package"))
-		}
-		// pnpm prettier, bun prettier: a tool of the project by its name.
-		if rest := skip(args, "-C", "--dir", "--filter"); len(rest) > 0 && !rest[0].dynamic {
-			if _, ok := fmtTable[fmtName(rest[0])]; ok && fmtName(rest[0]) != "npm" {
-				return first(rest)
-			}
-		}
-	case "yarn":
-		if len(args) > 0 && !args[0].dynamic {
-			switch args[0].text {
-			case "exec", "dlx", "run":
-				return first(skip(args[1:], "-p", "--package"))
-			}
-			if _, ok := fmtTable[fmtName(args[0])]; ok {
-				return first(args)
-			}
-		}
-	case "npm":
-		if len(args) > 0 && !args[0].dynamic && (args[0].text == "exec" || args[0].text == "x") {
-			return first(skip(args[1:], "-p", "--package", "-c", "--call", "-w", "--workspace"))
-		}
-	case "uv":
-		if len(args) > 1 && !args[0].dynamic && args[0].text == "tool" && args[1].text == "run" {
-			return first(skip(args[2:], "--from", "--with", "-p", "--python"))
-		}
-		if len(args) > 0 && !args[0].dynamic && args[0].text == "run" {
-			return first(skip(args[1:], "--with", "-p", "--python", "--project", "--directory", "--package", "--env-file", "--group"))
-		}
-	case "poetry", "pdm", "hatch", "rye":
-		if len(args) > 0 && !args[0].dynamic && args[0].text == "run" {
-			return first(skip(args[1:]))
-		}
-	case "python", "py":
-		for i := 0; i < len(args); i++ {
-			if args[i].dynamic {
-				return "", nil, false
-			}
-			t := args[i].text
-			switch {
-			case t == "-m" && i+1 < len(args):
-				if args[i+1].dynamic {
-					return "", nil, false
-				}
-				return fmtName(args[i+1]), args[i+2:], true
-			case strings.HasPrefix(t, "-m") && len(t) > 2 && !strings.HasPrefix(t, "--"):
-				return t[2:], args[i+1:], true
-			case t == "-W" || t == "-X" || t == "-c":
-				i++ // -c runs a string, not a module: the loop goes on and finds no -m after it that is its own
-				if t == "-c" {
-					return "", nil, false
-				}
-			case strings.HasPrefix(t, "-"):
-			default:
-				return "", nil, false // a script
-			}
-		}
-	}
-	return "", nil, false
 }
 
 // fmtKey is how an option word is compared to a table entry: the Go and LLVM
@@ -329,7 +227,7 @@ func fmtScan(sp *fmtSpec, args []word) fmtRead {
 			off = true
 		case sp.dflt && sp.goFlag && k == "-write" && hasVal && !fmtBool(val):
 			off = true
-		case sp.tree && (k == "--emit" || k == "-emit"):
+		case sp.emit && (k == "--emit" || k == "-emit"):
 			if v := val; !hasVal && i+1 < len(args) {
 				v = args[i+1].text
 				i++
@@ -470,10 +368,14 @@ type fmtOut struct {
 // fmtPlan reads the command n and returns the words it writes, or none.
 func fmtPlan(n string, args []word, depth int) fmtOut {
 	if depth < 3 && fmtRunners[n] {
-		if tool, rest, found := unrun(n, args); found {
+		var mv runMove
+		if tool, rest, found := unrun(n, args, &mv); found {
+			if mv.call != nil {
+				return mv.moved(callPlan(*mv.call, depth))
+			}
 			if _, known := fmtTable[tool]; known || fmtRunners[tool] {
 				if out := fmtPlan(tool, rest, depth+1); out.ok {
-					return out
+					return mv.moved(out)
 				}
 			}
 		}
@@ -516,6 +418,9 @@ func fmtPlan(n string, args []word, depth int) fmtOut {
 		return out
 	}
 	for _, o := range ops {
+		if sp.negate && !o.dynamic && strings.HasPrefix(o.text, "!") {
+			continue // prettier src "!src/gen/**": left out, not written
+		}
 		switch {
 		case o.dynamic:
 			out.ws = append(out.ws, o)
@@ -536,10 +441,6 @@ func fmtPlan(n string, args []word, depth int) fmtOut {
 			out.ws = append(out.ws, o)
 		case sp.globs && !o.glob && strings.ContainsAny(o.text, "*?[{"):
 			f := globFolder(filepath.ToSlash(o.text))
-			o.text, o.raw = f, f
-			out.ws = append(out.ws, o)
-		case sp.tree && !o.glob:
-			f := path.Dir(filepath.ToSlash(o.text)) // the files its mod items name are written too
 			o.text, o.raw = f, f
 			out.ws = append(out.ws, o)
 		default:
@@ -609,7 +510,8 @@ func (p *psReader) psFormat(cmd string, args []psTok) {
 // given: a formatter that writes with no operand of its own.
 func fmtWrites(n string, args []word) bool {
 	if fmtRunners[n] {
-		if tool, rest, found := unrun(n, args); found {
+		var mv runMove
+		if tool, rest, found := unrun(n, args, &mv); found && tool != "" {
 			return fmtWrites(tool, rest)
 		}
 		return false
