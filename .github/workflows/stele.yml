@@ -1,0 +1,32 @@
+name: stele
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    env:
+      STELE_CLOUD_URL: https://app.stele.lictorlabs.com
+      STELE_CLOUD_TOKEN: ${{ secrets.STELE_CLOUD_TOKEN }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0 # stele needs the history to find what changed
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+      - run: go install github.com/lictor-ai/stele/cmd/stele@latest
+      - name: Install stele-sink-cloud
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/sink" && cd "$RUNNER_TEMP/sink"
+          gh release download -R lictor-ai/stele-sink-cloud -p '*_linux_amd64.tar.gz' -p checksums.txt
+          sha256sum --check --ignore-missing checksums.txt
+          tar -xzf stele-sink-cloud_*_linux_amd64.tar.gz stele-sink-cloud
+          echo "$RUNNER_TEMP/sink" >> "$GITHUB_PATH"
+      - run: stele-sink-cloud on
+      - name: Check the pull request
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: stele check --base "origin/$BASE_REF" --push
