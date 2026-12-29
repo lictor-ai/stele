@@ -23,7 +23,8 @@ type dstate struct {
 
 // closeCompound closes the frame at, an if, a loop or a case, and puts a
 // redirection written after it at where the frame began, as for a group:
-// bash opens it before the body runs.
+// bash opens it before the body runs. One that began after a | ran in a
+// subshell, unless lastpipe may run it here (D128).
 func (p *parser) closeCompound(at, base int) {
 	if at <= base {
 		return
@@ -31,9 +32,13 @@ func (p *parser) closeCompound(at, base int) {
 	f := p.frames[at-1]
 	p.closeTo(at, base)
 	p.cgen, p.cgenOn = f.gen, true // its heredoc is expanded where it began (D122)
-	if f.cd && f.kind != kSub {
-		p.post = postState{true, p.dir, p.dirOK, p.alts, p.since, f.gen}
-		p.dir, p.dirOK, p.alts = f.begin.dir, f.begin.ok, f.begin.alts
+	if f.pipedIn && !p.res.lastpipe {
+		p.asSubshell(&f)
+		return
+	}
+	p.ended = &f // a | after it runs it in a subshell
+	if f.cd || p.redirFollows() {
+		p.readAtStart(&f)
 	}
 }
 

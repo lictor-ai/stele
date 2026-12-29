@@ -127,13 +127,15 @@ func TestForLoopVariable(t *testing.T) {
 		{"a list the environment splits", `for f in $ENVL; do touch "$f"; done`, true, 1, nil},
 		{"unknown arguments", `f() { for x in "$@"; do touch "$x"; done; }; f $(ls)`, true, 1, nil},
 		{"a brace body is read once", `for f in a b; { touch $f; }`, false, 1, nil},
-		{"arithmetic", `for ((i=0; i<2; i++)); do touch f$i; done`, false, 1, nil},
+		{"arithmetic", `for ((i=0; i<2; i++)); do touch f$i; done`, false, 0, []string{"f0", "f1"}},
 
 		// What follows the loop does not know the variable.
 		{"after the loop", `for f in a b; do :; done; touch $f`, true, 0, nil},
 		{"after a break", `for f in a b; do break; done; touch $f`, true, 0, nil},
-		{"after a pipeline", `for f in a b; do touch $f; done | cat; touch $f`, true, 0, []string{"a", "b"}},
-		{"the redirection of the loop is not made with it", `for f in a b; do :; done > $f.log`, true, 0, nil},
+		// A piped loop ran in a subshell, and a redirection is opened before the
+		// loop: f is not set there, as before the loop (D128).
+		{"after a pipeline", `for f in a b; do touch $f; done | cat; touch $f`, false, 1, []string{"a", "b"}},
+		{"the redirection of the loop is not made with it", `for f in a b; do :; done > $f.log`, false, 1, nil},
 		{"a variable a loop reassigns", `X=1; for X in a b; do :; done; touch $X`, true, 0, nil},
 
 		// A shift stele cannot read as one, in a loop that reads the arguments, asks.

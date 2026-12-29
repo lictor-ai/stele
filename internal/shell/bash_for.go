@@ -49,13 +49,24 @@ const askVar = "\x05"
 type forBind struct {
 	name string
 	vals []string
+	// A C-style loop's (D128): the variable its bound was read from, and it.
+	cstyle   bool
+	bound    string
+	boundVal string
 }
 
 // forStart reads a for command's head: the variable and its list.
 func (p *parser) forStart(isFor bool, args []word) {
 	p.forPend = nil
+	p.forHead = &forHeadState{len(p.res.undo), p.piped}
+	cfor := p.cfor
+	p.cfor = nil
 	if len(args) == 0 {
-		p.unrolledOnly() // for ((…)): read once
+		if cfor == nil {
+			p.unrolledOnly()
+			return
+		}
+		p.cStyle(*cfor) // for ((…)) (D128)
 		return
 	}
 	defer func() {
@@ -184,6 +195,7 @@ func (p *parser) forDo() {
 	f := &p.frames[len(p.frames)-1]
 	f.forVar, f.forVals, f.forAt = pe.name, pe.vals, p.i
 	f.names = append(f.names, pe.name) // unknown from the loop's end
+	f.cstyle, f.forBound, f.forBoundVal = pe.cstyle, pe.bound, pe.boundVal
 	p.forSet(pe.name, pe.vals[0])
 }
 
@@ -194,6 +206,7 @@ func (p *parser) forSet(name, v string) {
 	p.setVar(name, v)
 	p.setDyn(name, false)
 	p.setDyn(askVar+name, false)
+	p.setDyn(lostVar+name, false)
 	p.res.quiet--
 }
 
@@ -203,32 +216,43 @@ func (p *parser) forEach(at, base int) {
 	if at <= base {
 		return
 	}
-	f := &p.frames[at-1]
-	if len(f.forVals) < 2 || f.forVar == "" {
+	f := p.frames[at-1] // a copy: the passes read may move the frames
+	if f.forVar == "" || len(f.forVals) < 2 && !f.cstyle {
 		return
 	}
 	r := p.res
-	end := p.i - len("done")
-	if at != len(p.frames) || end < f.forAt || end > len(p.src) || p.src[end:p.i] != "done" {
-		p.askHere() // the loop is not closed where it began, or the text is not found
-		return
-	}
-	body := p.src[f.forAt:end]
-	skipped := false
-	for _, v := range f.forVals[1:] {
-		cost := len(body) + forCost
-		if r.unrolled+cost > maxReplay {
-			skipped = true
-			break
+	skipped, changed := false, false
+	if len(f.forVals) > 1 {
+		end := p.i - len("done")
+		if at != len(p.frames) || end < f.forAt || end > len(p.src) || p.src[end:p.i] != "done" {
+			p.askHere() // the loop is not closed where it began, or the text is not found
+			return
 		}
-		r.unrolled += cost
-		p.forSet(f.forVar, v)
-		if !p.readAgain(body) {
-			skipped = true
-			break
+		body := p.src[f.forAt:end]
+		for i, v := range f.forVals[1:] {
+			// A C-style loop's body that sets its variable or bound runs
+			// another number of times (D128).
+			if f.cstyle && !p.intact(&f, f.forVals[i]) {
+				changed = true
+				break
+			}
+			cost := len(body) + forCost
+			if r.unrolled+cost > maxReplay {
+				skipped = true
+				break
+			}
+			r.unrolled += cost
+			p.forSet(f.forVar, v)
+			if !p.readAgain(body) {
+				skipped = true
+				break
+			}
 		}
 	}
-	if skipped {
+	if f.cstyle && !skipped && !changed {
+		changed = !p.intact(&f, f.forVals[len(f.forVals)-1])
+	}
+	if skipped || changed && (r.wrote > f.wrote0 || r.unknown > f.unknown0) {
 		p.unrolledOnly()
 		p.askHere() // the passes not read may write elsewhere
 		r.unknown++
@@ -243,11 +267,14 @@ func (p *parser) readAgain(text string) bool {
 	src, i, hd, funcNext, forNext, ended := p.src, p.i, p.heredocs, p.funcNext, p.forNext, p.ended
 	nBodies, forPend := len(p.bodies), p.forPend
 	p.src, p.i, p.heredocs, p.funcNext, p.forNext, p.ended, p.forPend = text, 0, nil, false, false, nil, nil
+	head := p.forHead
+	p.forHead = nil
 	p.res.quiet++
 	p.list("")
 	p.res.quiet--
 	failed := p.err
 	p.src, p.i, p.heredocs, p.funcNext, p.forNext, p.ended, p.forPend = src, i, hd, funcNext, forNext, ended, forPend
+	p.forHead = head
 	p.err = false
 	p.bodies = p.bodies[:nBodies]
 	return !failed

@@ -85,7 +85,11 @@ type localVar struct {
 	cond        bool // declared where it may not run: unknown afterwards
 	read        int  // results.readAt of the name before the declaration, put back with it (D116)
 	readHad     bool
-	sub         bool // the caller's variable came from input (D127)
+	sub         bool   // the caller's variable came from input (D127)
+	arr         string // the caller's array and marks (D128)
+	isArr       bool
+	lost, assoc bool
+	gone        bool
 }
 
 // muteSnap is the state where a function body began, put back when it ends.
@@ -277,6 +281,19 @@ func (p *parser) dropDef() {
 	r.rollback(n)
 }
 
+// dropDefs is called where a compound piped into a subshell is undone, with
+// the number of definitions it began with: a later call is none of the ones it
+// made, so one not called inside it asks, and its targets are not taken as
+// those of a function that may still be called (D128).
+func (p *parser) dropDefs(from int) {
+	for _, fd := range p.res.defs[min(from, len(p.res.defs)):] {
+		if !fd.called && !fd.gone {
+			fd.called = true
+			p.askHere()
+		}
+	}
+}
+
 // fnLost is the state after a call that was not read: the folder, the stack and
 // cd - are not known, and neither is any variable.
 func (p *parser) fnLost() {
@@ -375,7 +392,13 @@ func (p *parser) callFn(fd *fnDef, inPipe bool, call []word) {
 		for _, u := range r.undo[min(undoAt, end):end] {
 			switch u.kind {
 			case uVar, uDyn:
-				if !sc.seen[strings.TrimPrefix(u.name, subVar)] { // its mark is put back too
+				// A local's marks and array are put back too.
+				bare := strings.TrimLeft(u.name, subVar+lostVar+arrKey+assocVar+goneArr)
+				switch {
+				case sc.seen[bare]:
+				case u.kind == uVar:
+					p.forget(bare) // an array's elements with it (D128)
+				default:
 					p.forget(u.name)
 				}
 			case uClear:
@@ -405,8 +428,15 @@ func (p *parser) noteLocal(n string) {
 	d, dh := p.dyn[n]
 	p.noteChange(n) // a local in a loop body hides what the loop read of the name: the next lap reads the global again (D116)
 	rd, rdh := p.res.readAt[n]
-	sc.locals = append(sc.locals, localVar{name: n, val: v, had: had, dyn: d, dynHad: dh, cond: len(p.frames) > sc.base, read: rd, readHad: rdh, sub: p.dyn[subVar+n]})
+	arr, isArr := p.vars[arrKey+n]
+	sc.locals = append(sc.locals, localVar{name: n, val: v, had: had, dyn: d, dynHad: dh, cond: len(p.frames) > sc.base, read: rd, readHad: rdh, sub: p.dyn[subVar+n],
+		arr: arr, isArr: isArr, lost: p.dyn[lostVar+n], assoc: p.dyn[assocVar+n], gone: p.dyn[goneArr+n]})
 	delete(p.res.readAt, n)
+	// The local is a new variable: not the caller's array, nor its marks.
+	p.delVar(arrKey + n)
+	p.setDyn(lostVar+n, false)
+	p.setDyn(goneArr+n, false)
+	p.setDyn(assocVar+n, false)
 }
 
 // putLocals puts back the variables a body declared local.
@@ -425,6 +455,16 @@ func (p *parser) putLocals(sc fnScope) {
 		// declared where it may not run leaves either of the two (D127).
 		if sub := v.sub || v.cond && p.dyn[subVar+v.name]; sub != p.dyn[subVar+v.name] {
 			p.setDyn(subVar+v.name, sub)
+		}
+		// The caller's array and marks, likewise (D128).
+		_, inner := p.vars[arrKey+v.name]
+		p.setDyn(lostVar+v.name, v.lost || v.cond && (inner || p.dyn[lostVar+v.name]))
+		p.setDyn(assocVar+v.name, v.assoc)
+		p.setDyn(goneArr+v.name, v.gone || v.cond && (inner || p.dyn[goneArr+v.name]))
+		if v.isArr {
+			p.setVar(arrKey+v.name, v.arr)
+		} else {
+			p.delVar(arrKey + v.name)
 		}
 		switch {
 		case v.cond:
