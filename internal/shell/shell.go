@@ -329,6 +329,15 @@ type results struct {
 	loopWork        int
 	unrolled        int // bytes of for-loop bodies read again, a word each pass (D125)
 	dropWork        int
+	// redirWork counts the changes read to put variables back for compounds'
+	// redirections, and lastpipe is set when a script names it: the last
+	// command of a pipeline may then run in this shell (D128).
+	redirWork int
+	lastpipe  bool
+	// paramOpen is set when a ${…} holding a command never closed: its text is
+	// read twice, so no later one is walked, or nested ones double the work at
+	// each level (D128).
+	paramOpen bool
 
 	// Brace expansion (D117): the words and bytes brace expansion wrote, in all, and
 	// the work it did, a cost tests bound.
@@ -379,6 +388,9 @@ func (p *parser) globOpts() bool {
 // sources first, which may set IFS. bash takes no IFS from the environment.
 // A name an expansion builds is noted where the parser assigns or forgets it.
 func (r *results) readIFS(script string) {
+	if !r.lastpipe && (strings.Contains(joinLines(script), "lastpipe") || strings.Contains(r.env("BASHOPTS"), "lastpipe")) {
+		r.lastpipe = true
+	}
 	if !r.errexit && errexitWord.MatchString(script) {
 		r.errexit = true
 	}

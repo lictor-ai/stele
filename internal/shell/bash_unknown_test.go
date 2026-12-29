@@ -174,7 +174,7 @@ func TestIFSFollowed(t *testing.T) {
 		{"a source in a subshell", `X=exists; (source z); echo > $X/a`, false, []string{"exists/a"}, false},
 		{"read in a subshell", `X=exists; (read IFS); echo > $X/a`, false, []string{"exists/a"}, false},
 		{"a substitution", `X=exists; echo $(IFS=/); echo > $X/a`, false, []string{"exists/a"}, false},
-		{"a group in a pipeline is not followed", `X=exists; { IFS=/; } | cat; echo > $X/a`, true, nil, false},
+		{"a group in a pipeline is put back", `X=exists; { IFS=/; } | cat; echo > $X/a`, false, []string{"exists/a"}, false},
 		{"a value without it", `X=docs; IFS=x; echo > $X/a`, false, []string{"docs/a"}, false},
 		{"a value with it", `X=a/b; IFS=/; echo > $X/f`, true, nil, false},
 		{"set after the use", `X=a/b; echo > $X/f; IFS=/`, false, []string{"a/b/f"}, false},

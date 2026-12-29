@@ -38,7 +38,7 @@ func TestBashLoopLaterAssign(t *testing.T) {
 		{"while", `X=a; while c; do echo > $X/f; X=b; done`, true, []string{"a/f"}},
 		{"until", `X=a; until c; do echo > $X/f; X=b; done`, true, []string{"a/f"}},
 		{"select", `X=a; select i in 1 2; do echo > $X/f; X=b; done`, true, []string{"a/f"}},
-		{"for ((…))", `X=a; for ((i=0; i<2; i++)); do echo > $X/f; X=b; done`, true, []string{"a/f"}},
+		{"for ((…))", `X=a; for ((i=0; i<2; i++)); do echo > $X/f; X=b; done`, true, []string{"a/f", "b/f"}},
 		{"for, braces", `X=a; for i in 1 2; { echo > $X/f; X=b; }`, true, []string{"a/f"}},
 		{"newlines", "X=a\nfor i in 1 2\ndo\n  echo > $X/f\n  X=b\ndone", true, []string{"a/f", "b/f"}},
 		{"braced and quoted", `X=a; for i in 1 2; do echo > "${X}/f"; X=b; done`, true, []string{"a/f", "b/f"}},
@@ -110,7 +110,7 @@ func TestBashLoopLaterAssign(t *testing.T) {
 		// A cd later in the body was already asked about (D111).
 		{"a later cd", `for i in 1 2; do echo > f; cd sub; done`, true, []string{"f", "sub/f"}},
 		{"a later cd, while", `while c; do echo > f; cd sub; done`, true, []string{"f"}},
-		{"a later cd, for ((…))", `for ((i=0; i<2; i++)); do echo > f; cd sub; done`, true, []string{"f"}},
+		{"a later cd, for ((…))", `for ((i=0; i<2; i++)); do echo > f; cd sub; done`, true, []string{"f", "sub/f"}},
 		{"a later cd, nested", `for i in 1; do for j in 1 2; do echo > f; done; cd sub; done`, true, []string{"f"}},
 
 		// Not a change the next pass sees, or nothing written.

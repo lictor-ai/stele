@@ -95,6 +95,12 @@ type parser struct {
 	// while what follows it is still to be read.
 	log   []string
 	ended *frame
+	// prevPipe is set as a compound's frame is opened after a |: it runs in a
+	// subshell. forHead is what a for command just read began with, which its
+	// frame takes at do; cfor, the header of for ((…)) just read (D128).
+	prevPipe bool
+	forHead  *forHeadState
+	cfor     *string
 	// since is set while the redirections after a { … } group are read,
 	// which bash opens before the group runs (#198): a variable assigned
 	// since then, its number in results.setAt since or more, is unknown in
@@ -115,6 +121,17 @@ type postState struct {
 	alts  []string
 	since int
 	gen   int // results.gen when the group began: its heredoc is expanded then (D122)
+	// swaps are the variables after it, and args the arguments, put back
+	// with the folders (D128).
+	swaps  []varSwap
+	args   []word
+	argsOn bool
+}
+
+// forHeadState is the state before a for command read its variable and list.
+type forHeadState struct {
+	undoAt int
+	piped  bool
 }
 
 // unpost ends the reading of a group's redirections: the state is the one
@@ -122,7 +139,11 @@ type postState struct {
 func (p *parser) unpost() {
 	if p.post.on {
 		p.dir, p.dirOK, p.alts, p.since = p.post.dir, p.post.dirOK, p.post.alts, p.post.since
-		p.post.on = false
+		p.unswap(p.post.swaps)
+		if p.post.argsOn {
+			p.args = p.post.args
+		}
+		p.post = postState{}
 	}
 }
 
@@ -160,6 +181,18 @@ type frame struct {
 	forVar  string   // a for loop whose words are all known: the variable, its words and where its body starts (D125)
 	forVals []string
 	forAt   int
+	// A C-style loop's (D128): the variable its bound is read from, and its
+	// value; wrote0 and unknown0 are what was written when the loop began.
+	cstyle           bool
+	forBound         string
+	forBoundVal      string
+	wrote0, unknown0 int
+	// A compound's (D128): whether it runs in a subshell, after a |, and the
+	// arguments, stack and cd - it began with.
+	pipedIn bool
+	args    []word
+	stk     []stkEnt
+	old     oldDir
 	begin   dstate // where it began, as it was read: a redirection of the whole is placed there
 	cond    int
 	prev    int // the frame of this kind it hides, as in last
@@ -250,6 +283,13 @@ type word struct {
 	// split, the word is kept; as a path it is unknown.
 	split   bool
 	procsub bool   // <(…) or >(…): a file descriptor, not a file
+	inner   string // what is between the parentheses of a procsub
+	// isArray is set for NAME=(…), elems its words. listed is set when the
+	// word holds "${A[@]}" of several elements, list them (D128).
+	isArray bool
+	elems   []word
+	listed  bool
+	list    []string
 	assign  string // NAME, when the word is NAME=value, NAME+=value or NAME[i]=value
 	value   string // the value, when assign is set and partial is not
 	partial bool   // NAME+= or NAME[i]=: NAME keeps part of what it held
@@ -491,6 +531,7 @@ func (p *parser) list(term string) {
 		if t.kind != tRedir {
 			p.unpost()
 			p.cgenOn = false
+			p.prevPipe = prevPipe
 			p.groupEnd(t)
 			afterDef = p.defEnd
 			p.defEnd = false
@@ -498,6 +539,7 @@ func (p *parser) list(term string) {
 		// A list starts at its first word, redirection or (: a & after it puts
 		// the state back to here (D114).
 		if !prevCont && len(c.words) == 0 && len(c.redirs) == 0 && !p.post.on && !p.funcNext && !p.forNext &&
+			p.ended == nil && p.forHead == nil && // the log they are put back from is kept (D128)
 			(t.kind == tWord || t.kind == tRedir || t.kind == tOp && (t.op == "(" || t.op == "((")) {
 			p.markList()
 		}
@@ -562,7 +604,11 @@ func (p *parser) list(term string) {
 						p.frames[len(p.frames)-1].fn = true
 					case p.forNext:
 						p.forNext = false
-						p.forPend = nil // for X in …; { …; }: read once, as before
+						if pe := p.forPend; pe != nil && pe.cstyle {
+							p.forget(pe.name) // read once: a write through the variable asks (D128)
+							p.setDyn(lostVar+pe.name, true)
+						}
+						p.forPend, p.forHead = nil, nil // for X in …; { …; }: read once, as before
 						p.unrolledOnly()
 						p.push(kBody)
 						p.openLoop()
@@ -590,11 +636,7 @@ func (p *parser) list(term string) {
 						if !g.piped { // else undone as it closed
 							p.ended = &g
 						}
-						p.post = postState{true, p.dir, p.dirOK, p.alts, p.since, g.gen}
-						p.dir, p.dirOK, p.alts = g.dir, g.dirOK, g.alts
-						if p.since == 0 || g.seq < p.since {
-							p.since = g.seq
-						}
+						p.readAtStart(&g)
 					} else {
 						p.closeTo(at, base)
 					}
@@ -620,7 +662,13 @@ func (p *parser) list(term string) {
 						if l := len(p.frames); l > base && p.frames[l-1].kind == kLoop && p.frames[l-1].head {
 							p.frames[l-1].head = false
 						} else {
+							h := p.forHead
+							p.forHead = nil
 							p.push(kLoop) // for, select
+							if h != nil {
+								f := &p.frames[len(p.frames)-1]
+								f.undoAt, f.pipedIn = h.undoAt, h.piped
+							}
 							p.forDo()
 						}
 					case "done":
@@ -690,8 +738,9 @@ func (p *parser) list(term string) {
 				var fnStart int
 				switch {
 				case p.arrayStart(&c):
-					p.array()
-					c.words[len(c.words)-1].dynamic = true
+					elems := p.array()
+					w := &c.words[len(c.words)-1]
+					w.dynamic, w.isArray, w.elems = true, true, elems
 					continue
 				case len(c.words) > 0:
 					// NAME(): a function definition.
@@ -737,9 +786,14 @@ func (p *parser) list(term string) {
 				}
 			case "((":
 				p.funcNext = false
+				start := p.i
 				p.skipArith(false)
 				if c.assigns == 0 && len(c.words) == 1 && forHead(c.words) {
 					// for ((…)): what follows is its body.
+					if !p.err && p.i-2 >= start {
+						h := joinLines(p.src[start : p.i-2])
+						p.cfor = &h
+					}
 					p.finish(&c, prevPipe)
 					prevPipe = false
 				}
@@ -820,16 +874,19 @@ func (p *parser) arrayStart(c *command) bool {
 // array reads the elements of NAME=(…), after the opening paren, up to its
 // closing one. Reading a word runs its substitutions; only words may stand
 // there.
-func (p *parser) array() {
+func (p *parser) array() (elems []word) {
 	for !p.err {
 		switch t := p.next(); {
-		case t.kind == tWord, t.kind == tOp && t.op == "\n":
+		case t.kind == tWord:
+			elems = append(elems, t.w)
+		case t.kind == tOp && t.op == "\n":
 		case t.kind == tOp && t.op == ")":
-			return
+			return elems
 		default:
 			p.err = true
 		}
 	}
+	return elems
 }
 
 // skipTimeOptions skips what the time keyword takes: one -p, then one --.
@@ -929,8 +986,9 @@ func (p *parser) next() token {
 		case '<', '>':
 			if a := p.ahead(2); a.has("<(") || a.has(">(") {
 				p.i = a.end[1]
+				start := p.i
 				p.sub()
-				return token{kind: tWord, w: word{dynamic: true, procsub: true}}
+				return token{kind: tWord, w: word{dynamic: true, procsub: true, inner: p.src[start:max(start, p.i-1)]}}
 			}
 			return p.redirect("")
 		}
@@ -1502,13 +1560,23 @@ func (p *parser) dollar(b *strings.Builder, w *word, quoted bool, drop func()) {
 				end = e + 1 // the } of a pattern may be quoted or escaped (D127)
 			}
 		}
+		keep := ""
+		if paramCommands(p.src[p.i+1 : p.i+end]) {
+			if e, k := p.paramRun(quoted); e >= 0 { // the commands in it run (D128)
+				end, keep = e, k
+			}
+		}
 		name := p.src[p.i+1 : p.i+end]
 		p.i += end + 1
 		// bash leaves out the line continuations here, but in single
 		// quotes: with both, which name it assigns is not known.
 		unsure := strings.Contains(name, "\\\n") && strings.IndexByte(name, '\'') >= 0
 		name = joinLines(name)
-		if p.paramOp(b, w, name, quoted) {
+		if keep != "" {
+			p.expand(b, w, keep, quoted) // ${X:-$(cmd)} with X set is X
+		} else if p.arrayRef(b, w, name, quoted) {
+			// ${A[@]}, ${A[i]}, ${#A[@]}: read on an array (D128)
+		} else if p.paramOp(b, w, name, quoted) {
 			// ${v%pat}, ${v/a/b}, ${v:1:2}, ${v^^}, ${#v}: read on a known value (D127)
 		} else if p.braced(b, w, name, quoted) {
 			// a positional parameter: read as such (D120)
@@ -1524,6 +1592,9 @@ func (p *parser) dollar(b *strings.Builder, w *word, quoted bool, drop func()) {
 			w.dynamic = true
 			if n > 0 {
 				p.inputOperator(w, name[:n], name[n:])
+			}
+			if base := strings.TrimLeft(name, "#!"); p.dyn[base[:nameLen(base)]] && p.asks(base[:nameLen(base)]) {
+				w.param = true // an array or a variable stele lost (D128)
 			}
 		}
 	case c == '\'' && !quoted:
@@ -1633,8 +1704,8 @@ func (p *parser) expand(b *strings.Builder, w *word, name string, quoted bool) {
 	if p.dyn[name] {
 		p.dep(w, name)
 		w.dynamic = true
-		w.param = w.param || p.dyn[askVar+name] // a loop variable made of words that ask (D125)
-		w.sub = w.sub || p.dyn[subVar+name]     // set by $(…) or read (D127)
+		w.param = w.param || p.asks(name)   // a loop variable made of words that ask (D125), or one lost (D128)
+		w.sub = w.sub || p.dyn[subVar+name] // set by $(…) or read (D127)
 		return
 	}
 	v, ok := p.vars[name]
@@ -1861,7 +1932,7 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 	if !inPipe {
 		p.execTrap(c.words)
 	}
-	words, wr := p.unwrap(c.words)
+	words, wr := p.unwrap(p.expandArrays(c.words)) // "${A[@]}" is the array's words, a wrapper among them (D128)
 	defer func() {
 		p.putPrefix(wr.saved)
 		for _, n := range p.res.pending[pbase:] {
@@ -2014,12 +2085,18 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 		p.setVars(args, "v", "v", false)
 		p.markSub = false
 		if !input && len(args) > 1 && args[0].text == "-v" && !args[1].dynamic {
-			p.settled(args[1].text[:nameLen(args[1].text)])
+			// The value is in what it held before, so only the mark of input goes:
+			// an array stele lost stays lost (D128).
+			if n := args[1].text[:nameLen(args[1].text)]; p.certain() && p.dyn[subVar+n] {
+				p.setDyn(subVar+n, false)
+			}
 		}
 	case "wait":
 		p.setVars(args, "p", "p", false)
 	case "getopts":
+		p.markSub = true // OPTARG is the input's: a write to it asks (D128)
 		p.forget("OPTARG")
+		p.markSub = false
 		p.forget("OPTIND")
 		if len(args) > 1 {
 			p.forgetWord(args[1])
@@ -2035,6 +2112,10 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 	case "source", ".":
 		if !inPipe && p.sourceStdin(c, args) {
 			break // . /dev/stdin <<E: the body is read here (D123)
+		}
+		if len(args) > 0 && args[0].procsub {
+			p.sourceProc(args, inPipe) // source <(echo …) (D128)
+			break
 		}
 		p.sourceUnknown(words[0])
 	case "shift":
@@ -2117,6 +2198,9 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 func (p *parser) redirTarget(r token) {
 	if !r.hasWord {
 		return
+	}
+	if ws, ok := p.listWords(r.w); ok && len(ws) == 1 {
+		r.w = ws[0] // > "${A[@]}" of one element (D128)
 	}
 	switch r.op {
 	case ">", ">>", ">|", "<>", "&>", "&>>":
@@ -2635,6 +2719,15 @@ func name(w word) string {
 // assign records NAME=value for the expansions after it. In a pipeline or
 // the background it is made in a subshell: unknown here.
 func (p *parser) assign(w word) {
+	switch {
+	case p.prefixing:
+	case w.isArray:
+		p.assignArray(w)
+		return
+	case w.partial && len(w.raw) > len(w.assign) && w.raw[len(w.assign)] == '[':
+		p.assignElem(w)
+		return
+	}
 	p.useDeps(w)
 	if w.assign == "IFS" {
 		p.res.ifs = true
@@ -2672,17 +2765,31 @@ func (p *parser) assign(w word) {
 	p.setVar(w.assign, w.value)
 	p.setDyn(w.assign, false)
 	p.settled(w.assign)
+	if enc, isArr := p.vars[arrKey+w.assign]; isArr {
+		// NAME=v on an array sets its first element (D128).
+		if es, ok := p.elems(enc); ok {
+			p.setVar(arrKey+w.assign, encodeElems(append([]string{w.value}, es[min(1, len(es)):]...)))
+		} else {
+			p.loseArray(w.assign, false, false)
+		}
+	}
+	p.assigned(w.assign)
+}
+
+// assigned records that name was given a value here: numbered, and noted in
+// the group and the frame that may undo it.
+func (p *parser) assigned(name string) {
 	p.res.seq++
 	if p.res.setAt == nil {
 		p.res.setAt = map[string]int{}
 	}
-	p.res.setAt[w.assign] = p.res.seq
+	p.res.setAt[name] = p.res.seq
 	if p.last[kGroup] > 0 {
-		p.log = append(p.log, w.assign)
+		p.log = append(p.log, name)
 	}
 	if l := len(p.frames); l > 0 && p.frames[l-1].cond > 0 {
 		f := &p.frames[p.frames[l-1].cond-1]
-		f.names = append(f.names, w.assign)
+		f.names = append(f.names, name)
 	}
 }
 
@@ -2703,7 +2810,8 @@ func (p *parser) push(k int) {
 	l := len(p.frames)
 	p.res.frameIDs++
 	f := frame{id: p.res.frameIDs, gen: p.res.gen, undoAt: len(p.res.undo), aq: len(p.res.aliasQ), kind: k, cond: l + 1, prev: p.last[k], dir: p.dir, dirOK: p.dirOK, alts: p.alts, begin: dstate{p.dir, p.dirOK, p.alts},
-		outer: p.mk, hasOuter: k != kAndOr}
+		outer: p.mk, hasOuter: k != kAndOr, pipedIn: p.prevPipe, args: p.args, stk: p.stk, old: p.old,
+		wrote0: p.res.wrote, unknown0: p.res.unknown}
 	if k == kGroup {
 		f.cond = 0
 		if l > 0 {
@@ -2738,7 +2846,7 @@ func (p *parser) pop() {
 	if f.forVar != "" {
 		// The loop's variable is its last word after it, unless a break, a pipeline or
 		// the background changed that: a write through it asks (D125).
-		p.setDyn(askVar+f.forVar, true)
+		p.setDyn(lostVar+f.forVar, true) // and stays so when set again where that may not happen (D128)
 	}
 	p.res.quiet--
 	if f.cd && f.kind == kAndOr {
@@ -2761,9 +2869,13 @@ func (p *parser) groupEnd(t token) {
 		return
 	}
 	p.ended = nil
-	if t.kind == tOp && (t.op == "|" || t.op == "|&" || t.op == "&") {
+	piped := t.kind == tOp && (t.op == "|" || t.op == "|&")
+	switch {
+	case g.kind != kGroup && piped:
+		p.asSubshell(g) // a compound before a pipe (D128); a & puts its whole list back
+	case g.kind == kGroup && (piped || t.kind == tOp && t.op == "&"):
 		p.subshell(g)
-	} else if p.last[kGroup] == 0 {
+	case p.last[kGroup] == 0:
 		p.log = p.log[:0] // no group left to undo
 	}
 }
@@ -2773,20 +2885,13 @@ func (p *parser) groupEnd(t token) {
 // the log is cut back to where g started.
 func (p *parser) subshell(g *frame) {
 	p.subTraps(g.undoAt)
-	for _, u := range p.res.undo[min(g.undoAt, len(p.res.undo)):] {
-		if u.kind == uTrap {
-			p.res.over = true // a function trap set in a subshell runs where stele does not follow (D115)
-		}
-	}
 	p.res.aliasQ = p.res.aliasQ[:min(g.aq, len(p.res.aliasQ))] // the aliases it defined are its own
 	start := min(g.start, len(p.log))
 	p.res.frames += len(p.log) - start
-	p.res.quiet++
-	for _, n := range p.log[start:] {
-		p.forget(n)
-	}
-	p.res.quiet--
 	p.log = p.log[:start]
+	// The variables are what they were: the changes are undone, and a function
+	// trap set in a subshell asks (D115, D128).
+	p.res.rollback(g.undoAt)
 	p.dir, p.dirOK, p.alts = g.dir, g.dirOK, g.alts
 }
 
@@ -2863,6 +2968,12 @@ func (p *parser) forget(name string) {
 		// read sets it from input stele cannot see (D127). Forgetting never drops
 		// the mark: only an assignment that surely replaces the value does.
 		p.setDyn(subVar+name, true)
+	}
+	if _, isArr := p.vars[arrKey+name]; isArr {
+		if !p.markSub {
+			p.setDyn(lostVar+name, true) // an array stele loses: a write through it asks (D128)
+		}
+		p.delVar(arrKey + name)
 	}
 	p.delVar(name)
 	p.setDyn(name, true)
@@ -2977,6 +3088,7 @@ func (p *parser) unset(args []word) {
 // expansion in NAME=$X: wrapped makes such a value unknown.
 func (p *parser) declare(cmd string, args []word, wrapped bool) {
 	attr, ref, opts := false, false, true
+	indexed, assoc := false, false // -a, -A (D128)
 	// In a function local and declare make a variable of its own, unless -g.
 	local := cmd == "local" || cmd == "declare" || cmd == "typeset"
 	for _, a := range args {
@@ -2992,6 +3104,8 @@ func (p *parser) declare(cmd string, args []word, wrapped bool) {
 				}
 				attr = attr || strings.ContainsAny(t[1:], "ilu")
 				ref = ref || cmd != "export" && t[0] == '-' && strings.Contains(t, "n")
+				indexed = indexed || t[0] == '-' && strings.Contains(t, "a")
+				assoc = assoc || t[0] == '-' && strings.Contains(t, "A")
 				continue
 			}
 		}
@@ -3026,10 +3140,26 @@ func (p *parser) declare(cmd string, args []word, wrapped bool) {
 			if ref {
 				p.setDyn(nameref+n, true)
 			}
+		case assoc:
+			// An associative array: its keys are not followed (D128).
+			p.loseArray(n, a.sub || slices.ContainsFunc(a.elems, func(e word) bool { return e.sub }), false)
+			p.setDyn(assocVar+n, true)
 		case a.assign != "" && wrapped && a.split:
 			p.forget(a.assign)
 		case a.assign != "":
 			p.assign(a)
+		case indexed && cmd != "export" && cmd != "readonly":
+			// declare -a A: an array, empty where A is a function's own or new.
+			es, ok := p.arrayBase(n)
+			if local && len(p.fnScopes) > 0 {
+				es, ok = nil, true
+			}
+			if ok {
+				p.setArray(n, es)
+			} else {
+				p.forget(n)
+				p.setDyn(lostVar+n, true)
+			}
 		case cmd == "local" || cmd == "declare" || cmd == "typeset":
 			if _, known := p.vars[n]; known && cmd != "local" && len(p.fnScopes) == 0 {
 				continue // declare -x X on a variable the shell has: its value stays (D120)
@@ -3304,7 +3434,7 @@ func operands(args []word, takes []string) []word {
 // sed adds the files of sed -i, and the backup each one leaves when the last -i
 // or --in-place gives a suffix (D125).
 func (p *parser) sed(args []word) {
-	inPlace, script := false, false
+	inPlace, script, unsure := false, false, false // unsure: the suffix is not known (D128)
 	suffix := ""
 	var ops []word
 	for i := 0; i < len(args); i++ {
@@ -3313,13 +3443,30 @@ func (p *parser) sed(args []word) {
 		case a == "--":
 			ops = append(ops, args[i+1:]...)
 			i = len(args)
+		case args[i].dynamic && optionWord(args[i]):
+			// -i$S, -i.$(date +%s): still -i, whatever it expands to. The value
+			// of -e or -f is in the word, not the next one.
+			switch {
+			case strings.HasPrefix(a, "--in-place"):
+				inPlace, unsure = true, true
+			case strings.HasPrefix(a, "--expression"), strings.HasPrefix(a, "--file"):
+				script = true
+			case !strings.HasPrefix(a, "--"):
+				if j := strings.IndexAny(a[1:], "ief"); j >= 0 {
+					if a[1+j] == 'i' {
+						inPlace, unsure = true, true
+					} else {
+						script = true
+					}
+				}
+			}
 		case !strings.HasPrefix(a, "-") || a == "-" || args[i].dynamic:
 			ops = append(ops, args[i])
 		case strings.HasPrefix(a, "--"):
 			opt, _, hasValue := strings.Cut(a, "=")
 			switch opt {
 			case "--in-place":
-				inPlace, suffix = true, ""
+				inPlace, suffix, unsure = true, "", false
 				if hasValue {
 					suffix = a[len(opt)+1:]
 					if suffix == "*" {
@@ -3342,12 +3489,12 @@ func (p *parser) sed(args []word) {
 			for j := 0; j < len(c); j++ {
 				switch c[j] {
 				case 'i': // the rest is the backup suffix
-					inPlace, suffix = true, c[j+1:]
+					inPlace, suffix, unsure = true, c[j+1:], false
 					if suffix == "*" {
 						suffix = "" // GNU sed: the file's own name, no backup
 					}
 					// BSD sed takes the suffix as its own word: sed -i '' …
-					if c == "i" && i+1 < len(args) && args[i+1].text == "" {
+					if c == "i" && i+1 < len(args) && args[i+1].text == "" && !args[i+1].dynamic {
 						i++
 					}
 					break cluster
@@ -3372,6 +3519,10 @@ func (p *parser) sed(args []word) {
 	if !script && len(ops) > 0 {
 		ops = ops[1:] // the script
 	}
+	if unsure {
+		suffix = ""
+		p.unsureBackup(ops)
+	}
 	p.bak = suffix
 	for _, a := range ops {
 		p.add(a, SedInPlace)
@@ -3379,19 +3530,35 @@ func (p *parser) sed(args []word) {
 	p.bak = ""
 }
 
+// optionWord reports whether w, with an expansion in it, is written as an
+// option: its - is in the text of the command.
+func optionWord(w word) bool {
+	return len(w.text) > 1 && w.text[0] == '-' && strings.HasPrefix(strings.TrimLeft(w.raw, `"'`), "-")
+}
+
+// unsureBackup asks for the backup of an in-place edit whose suffix stele cannot
+// write: a file is written that it cannot name (D128).
+func (p *parser) unsureBackup(ops []word) {
+	if len(ops) > 0 {
+		p.res.unknown++
+		p.askHere()
+	}
+}
+
 // perl adds the files of perl -i.
 func (p *parser) perl(args []word) {
-	inPlace, script := false, false
+	inPlace, script, unsure := false, false, false
 	suffix := ""
 	var ops []word
 loop:
 	for i := 0; i < len(args); i++ {
 		a := args[i].text
+		dynamic := args[i].dynamic
 		switch {
 		case a == "--":
 			ops = args[i+1:]
 			break loop
-		case !strings.HasPrefix(a, "-") || a == "-" || args[i].dynamic:
+		case !strings.HasPrefix(a, "-") || a == "-" || dynamic && !optionWord(args[i]):
 			ops = args[i:]
 			break loop
 		}
@@ -3401,12 +3568,12 @@ loop:
 			switch c[j] {
 			case 'e', 'E': // the script follows
 				script = true
-				if j == len(c)-1 {
+				if j == len(c)-1 && !dynamic {
 					i++
 				}
 				break cluster
 			case 'i': // the rest is the backup extension
-				inPlace, suffix = true, c[j+1:]
+				inPlace, suffix, unsure = true, c[j+1:], dynamic
 				break cluster
 			case 'M', 'm', 'I', 'x', 'C', 'd', 'D', 'F':
 				break cluster // the rest is the option's argument
@@ -3422,6 +3589,10 @@ loop:
 	}
 	if !script && len(ops) > 0 {
 		ops = ops[1:] // the script file
+	}
+	if unsure {
+		suffix = ""
+		p.unsureBackup(ops)
 	}
 	p.bak, p.bakPerl = suffix, true
 	for _, a := range ops {
@@ -3821,9 +3992,21 @@ func (p *parser) certain() bool {
 // settled drops the mark that name came from input: an assignment that surely
 // runs has replaced it (D127).
 func (p *parser) settled(name string) {
-	if p.certain() && p.dyn[subVar+name] {
+	if !p.certain() {
+		return
+	}
+	if p.dyn[subVar+name] {
 		p.setDyn(subVar+name, false)
 	}
+	if p.dyn[lostVar+name] {
+		p.setDyn(lostVar+name, false)
+	}
+}
+
+// asks reports whether a write through the unknown variable name asks: made of
+// words that ask (D125), or lost (D128).
+func (p *parser) asks(name string) bool {
+	return p.dyn[askVar+name] || p.dyn[lostVar+name]
 }
 
 // inputOperator marks w, ${name OP …} stele did not work out, as made of input
