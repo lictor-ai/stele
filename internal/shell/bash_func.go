@@ -85,6 +85,7 @@ type localVar struct {
 	cond        bool // declared where it may not run: unknown afterwards
 	read        int  // results.readAt of the name before the declaration, put back with it (D116)
 	readHad     bool
+	sub         bool // the caller's variable came from input (D127)
 }
 
 // muteSnap is the state where a function body began, put back when it ends.
@@ -374,7 +375,7 @@ func (p *parser) callFn(fd *fnDef, inPipe bool, call []word) {
 		for _, u := range r.undo[min(undoAt, end):end] {
 			switch u.kind {
 			case uVar, uDyn:
-				if !sc.seen[u.name] {
+				if !sc.seen[strings.TrimPrefix(u.name, subVar)] { // its mark is put back too
 					p.forget(u.name)
 				}
 			case uClear:
@@ -404,7 +405,7 @@ func (p *parser) noteLocal(n string) {
 	d, dh := p.dyn[n]
 	p.noteChange(n) // a local in a loop body hides what the loop read of the name: the next lap reads the global again (D116)
 	rd, rdh := p.res.readAt[n]
-	sc.locals = append(sc.locals, localVar{name: n, val: v, had: had, dyn: d, dynHad: dh, cond: len(p.frames) > sc.base, read: rd, readHad: rdh})
+	sc.locals = append(sc.locals, localVar{name: n, val: v, had: had, dyn: d, dynHad: dh, cond: len(p.frames) > sc.base, read: rd, readHad: rdh, sub: p.dyn[subVar+n]})
 	delete(p.res.readAt, n)
 }
 
@@ -419,6 +420,11 @@ func (p *parser) putLocals(sc fnScope) {
 			p.res.readAt[v.name] = v.read
 		} else {
 			delete(p.res.readAt, v.name)
+		}
+		// The mark that it came from input goes with the caller's variable: one
+		// declared where it may not run leaves either of the two (D127).
+		if sub := v.sub || v.cond && p.dyn[subVar+v.name]; sub != p.dyn[subVar+v.name] {
+			p.setDyn(subVar+v.name, sub)
 		}
 		switch {
 		case v.cond:

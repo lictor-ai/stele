@@ -18,6 +18,7 @@ type runMove struct {
 	dirs []string // folders it moves to, each from the one before
 	ask  bool     // to a folder stele cannot say: a workspace, a filter
 	call *word    // npx -c: a command line of its own
+	dash bool     // a -- ended the runner's options
 }
 
 // runOpts is a runner's options: those that take the next word as their value,
@@ -27,7 +28,9 @@ type runOpts struct{ takes, dirs, asks, calls []string }
 func words(s string) []string { return strings.Fields(s) }
 
 var (
-	npxOpts  = runOpts{takes: words("-p --package -c --call -w --workspace --prefix"), asks: words("-w --workspace --workspaces --prefix"), calls: words("-c --call")}
+	npxOpts = runOpts{takes: words("-p --package -c --call -w --workspace --prefix"), asks: words("-w --workspace --workspaces --prefix"), calls: words("-c --call")}
+	// npm's -C is --prefix, which npx does not take.
+	npmOpts  = runOpts{takes: append(words("-C"), npxOpts.takes...), asks: append(words("-C"), npxOpts.asks...), calls: npxOpts.calls}
 	uvOpts   = runOpts{takes: words("--from --with -w --with-editable --with-requirements --extra --no-extra --group --no-group --only-group -p --python --project --directory --package --env-file --index --index-url --default-index --extra-index-url --constraints -c --color --cache-dir --config-file"), dirs: words("--directory")}
 	pipxOpts = runOpts{takes: words("--spec --python --pip-args --index-url")}
 	poeOpts  = runOpts{takes: words("-C --directory --project -p -P --venv -e --env"), dirs: words("-C --directory --project -P")}
@@ -45,6 +48,7 @@ func (o runOpts) skip(args []word, mv *runMove) []word {
 		}
 		args = args[1:]
 		if t == "--" {
+			mv.dash = true
 			break
 		}
 		name, val, hasVal := strings.Cut(t, "=")
@@ -83,6 +87,17 @@ func stripVersion(n string) string {
 }
 
 func runnerTool(w word) string { return stripVersion(fmtName(w)) }
+
+// dropDash takes the first -- out of the words after the tool's name, for a
+// runner that reads it as the end of its own options and drops it: npm exec,
+// and yarn 1. One that stood before the name was that one.
+func (mv *runMove) dropDash(tool string, rest []word, ok bool) (string, []word, bool) {
+	i := slices.IndexFunc(rest, func(w word) bool { return !w.dynamic && w.text == "--" })
+	if i >= 0 && !mv.dash {
+		rest = slices.Delete(slices.Clone(rest), i, i+1)
+	}
+	return tool, rest, ok
+}
 
 // unrun looks through a runner: it returns the tool it runs and the words after
 // it, and notes in mv where it runs. ok is false when the command is no runner
@@ -125,10 +140,10 @@ func unrun(n string, args []word, mv *runMove) (string, []word, bool) {
 			return first(pipxOpts.skip(args[1:], mv))
 		}
 	case "npm":
-		rest := npxOpts.skip(args, mv)
+		rest := npmOpts.skip(args, mv)
 		if is(rest, "exec", "x") {
-			rest = npxOpts.skip(rest[1:], mv)
-			return called(first(rest))
+			rest = npmOpts.skip(rest[1:], mv)
+			return called(mv.dropDash(first(rest)))
 		}
 	case "pnpm":
 		rest := pnpmOpts.skip(args, mv)
@@ -158,10 +173,15 @@ func unrun(n string, args []word, mv *runMove) (string, []word, bool) {
 				rest = yarnOpts.skip(rest[1:], mv)
 			}
 		}
-		if is(rest, "exec", "dlx", "run") {
+		// yarn 1 drops the first --; later ones hand it on, and the command does
+		// not say which runs: read as the one that writes. dlx is only theirs.
+		switch {
+		case is(rest, "dlx"):
 			return first(yarnOpts.skip(rest[1:], mv))
+		case is(rest, "exec", "run"):
+			return mv.dropDash(first(yarnOpts.skip(rest[1:], mv)))
 		}
-		return known(rest)
+		return mv.dropDash(known(rest))
 	case "uv":
 		rest := uvOpts.skip(args, mv)
 		if is(rest, "tool") && is(rest[1:], "run") {
