@@ -304,7 +304,7 @@ func (p *parser) fnLost() {
 // callFn reads the body of fd, called here, as if its commands stood in its
 // place. A call in a pipeline or the background, and a body in parentheses,
 // run in a subshell: nothing they change stays.
-func (p *parser) callFn(fd *fnDef, inPipe bool, call []word) {
+func (p *parser) callFn(fd *fnDef, inPipe bool, call []word, fed bool) {
 	r := p.res
 	if r.muted > 0 {
 		return // a body being defined is not read again: it is thrown away
@@ -331,6 +331,9 @@ func (p *parser) callFn(fd *fnDef, inPipe bool, call []word) {
 	fd.busy = true
 	p.fnDepth++
 	p.push(kBody)
+	p.fed = fed // the body's commands read the call's input (#290); pop puts it back
+	p.barEnd = 0
+	defer func() { p.barEnd = 0 }()
 	f := &p.frames[len(p.frames)-1]
 	f.fn = true
 	f.cond = 0 // what it assigns stands, in the branch the call is in

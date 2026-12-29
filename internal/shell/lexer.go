@@ -101,6 +101,14 @@ type parser struct {
 	prevPipe bool
 	forHead  *forHeadState
 	cfor     *string
+	// in is what the command being finished reads; fed, that what runs the
+	// commands here reads a pipe or a file; closedShell, that a shell in the
+	// compound just closed reads its input (#290). barEnd and barAt are the
+	// line searched for a | and where its last one is.
+	in            input
+	fed           bool
+	closedShell   bool
+	barEnd, barAt int
 	// since is set while the redirections after a { … } group are read,
 	// which bash opens before the group runs (#198): a variable assigned
 	// since then, its number in results.setAt since or more, is unknown in
@@ -216,6 +224,9 @@ type frame struct {
 	// list it is in again when it closes (D114); an && or || frame has none.
 	outer    listMark
 	hasOuter bool
+
+	fed    bool // parser.fed and results.stdinShells when it opened (#290)
+	shells int
 }
 
 // body is a function body being read: where it began, and the directory to
@@ -504,7 +515,12 @@ func (p *parser) list(term string) {
 	// cont: the last token was |, |&, && or ||, which a newline doesn't end.
 	prevPipe, fnName, cont := false, false, false
 	p.prevPipe = false // a pipe before the list is not one before what it holds
-	afterDef := false  // the token is the first after a function's definition
+	var pipeIn input   // what the command before the | wrote (#290)
+	finish := func(inPipe bool) {
+		p.in = p.stdin(&c, prevPipe, pipeIn)
+		p.finish(&c, inPipe)
+	}
+	afterDef := false // the token is the first after a function's definition
 	saved := p.post
 	p.post.on = false
 	defer func() {
@@ -519,6 +535,7 @@ func (p *parser) list(term string) {
 				p.armAliases() // what the line defined is in effect on the next
 			}
 		}
+		p.prevPipe = prevPipe // a $(…) in the next word reads the pipe's input too (#290)
 		t := p.next()
 		if p.err {
 			return // the command being read is dropped
@@ -533,6 +550,7 @@ func (p *parser) list(term string) {
 		if t.kind != tRedir {
 			p.unpost()
 			p.cgenOn = false
+			p.closedShell = false
 			p.prevPipe = prevPipe
 			p.groupEnd(t)
 			afterDef = p.defEnd
@@ -547,7 +565,7 @@ func (p *parser) list(term string) {
 		}
 		switch t.kind {
 		case tEOF:
-			p.finish(&c, prevPipe)
+			finish(prevPipe)
 			return
 		case tWord:
 			if !t.w.plain() || t.w.text != "{" {
@@ -555,7 +573,7 @@ func (p *parser) list(term string) {
 			}
 			// for ((…)) do, for NAME do: the head ends at do or {.
 			if t.w.plain() && (t.w.text == "do" || t.w.text == "{") && c.assigns == 0 && forHead(c.words) {
-				p.finish(&c, prevPipe)
+				finish(prevPipe)
 				prevPipe = false
 			}
 			if n > 0 && cases[n-1] != caseBody {
@@ -674,6 +692,7 @@ func (p *parser) list(term string) {
 							if h != nil {
 								f := &p.frames[len(p.frames)-1]
 								f.undoAt, f.pipedIn = h.undoAt, h.piped
+								p.fed = p.fed || h.piped
 							}
 							p.forDo()
 						}
@@ -707,6 +726,9 @@ func (p *parser) list(term string) {
 			}
 			c.add(t.w)
 		case tRedir:
+			if p.closedShell && feeds(t) {
+				p.unreadScript() // { bash; } <<E: the compound's shell reads it (#290)
+			}
 			if p.post.on {
 				p.redirEach(t) // now, from the directory the group began in
 				continue
@@ -730,7 +752,7 @@ func (p *parser) list(term string) {
 				case st == casePattern && (t.op == "(" || t.op == "|" || t.op == "\n"):
 					continue // (a|b): parts of the pattern
 				case st == caseBody && (t.op == ";;" || t.op == ";&" || t.op == ";;&"):
-					p.finish(&c, prevPipe)
+					finish(prevPipe)
 					prevPipe = false
 					cases[n-1] = casePattern
 					p.afterOp(";")
@@ -803,12 +825,12 @@ func (p *parser) list(term string) {
 						h := joinLines(p.src[start : p.i-2])
 						p.cfor = &h
 					}
-					p.finish(&c, prevPipe)
+					finish(prevPipe)
 					prevPipe = false
 				}
 			case ")":
 				if term == ")" {
-					p.finish(&c, prevPipe)
+					finish(prevPipe)
 					return
 				}
 				c.reset() // a case pattern, such as a)
@@ -824,6 +846,10 @@ func (p *parser) list(term string) {
 				pipe := t.op == "|" || t.op == "|&"
 				if pipe && afterDef {
 					p.dropDef() // f() { …; } | cat: it was defined in a subshell
+				}
+				p.in = p.stdin(&c, prevPipe, pipeIn)
+				if pipe {
+					pipeIn = p.output(&c, p.in)
 				}
 				p.finish(&c, prevPipe || pipe || t.op == "&")
 				prevPipe = pipe
@@ -996,7 +1022,10 @@ func (p *parser) next() token {
 			if a := p.ahead(2); a.has("<(") || a.has(">(") {
 				p.i = a.end[1]
 				start := p.i
+				fed := p.fed
+				p.fed = fed || a.has(">(") // >(sh) reads what is written into it (#290)
 				p.sub()
+				p.fed = fed
 				return token{kind: tWord, w: word{dynamic: true, procsub: true, inner: p.src[start:max(start, p.i-1)]}}
 			}
 			return p.redirect("")
@@ -1106,7 +1135,7 @@ func (p *parser) redirect(fd string) token {
 				p.err = true
 			}
 		}
-		h := &heredoc{delim: delim, strip: t.op == "<<-", expand: !quoted, cand: p.mayFeed(),
+		h := &heredoc{delim: delim, strip: t.op == "<<-", expand: !quoted, cand: p.mayFeed() || p.pipedCat(),
 			pre: p.post.on, gen: p.res.gen, dir: p.dir, dirOK: p.dirOK, alts: p.alts, since: p.since, ext: p.extCmd()}
 		switch {
 		case p.post.on:
@@ -1897,7 +1926,7 @@ func (p *parser) backtick(w *word) {
 			p.i = j + 1
 			w.dynamic = true
 			w.sub = w.sub || !benignSub(inner.String())
-			q := &parser{src: inner.String(), res: p.res, vars: p.vars, dyn: p.dyn, fold: p.fold, dir: p.dir, dirOK: p.dirOK, alts: p.alts, depth: p.depth, since: p.since, args: p.args, zero: p.zero}
+			q := &parser{src: inner.String(), res: p.res, vars: p.vars, dyn: p.dyn, fold: p.fold, dir: p.dir, dirOK: p.dirOK, alts: p.alts, depth: p.depth, since: p.since, args: p.args, zero: p.zero, fed: p.fed || p.prevPipe}
 			undoAt := len(p.res.undo)
 			q.push(kSub)
 			q.list("")
@@ -1932,6 +1961,8 @@ func (p *parser) finish(c *command, inPipe bool) {
 
 // finishIn is finish in the folder p.dir.
 func (p *parser) finishIn(c *command, inPipe bool) {
+	in := p.in // a function or a trap read here sets it for its own commands (#290)
+	defer func() { p.in = in }()
 	p.piped = inPipe
 	defer func() { p.piped = false }()
 	for _, r := range c.redirs {
@@ -2018,7 +2049,7 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 			if fd != nil && fd.loopID != 0 && fd.ask && slices.ContainsFunc(args, func(a word) bool { return a.dynamic }) {
 				fd = &fnDef{lost: true} // a loop's variable passed to a function defined in the loop: what it writes is not read (D120)
 			}
-			p.callFn(fd, inPipe, args)
+			p.callFn(fd, inPipe, args, in.kind != inNone)
 			if fd != nil && !fd.positional {
 				return
 			}
@@ -2030,7 +2061,20 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 	if wr.external && shellBuiltins[name(words[0])] {
 		return // a program of that name, run by a wrapper: nothing of this shell changes (D119)
 	}
-	switch name(words[0]) {
+	cmd := name(words[0])
+	if words[0].dynamic && in.kind != inNone {
+		if sh := p.dynShell(words[0], args, in); sh != "" {
+			cmd = sh
+		}
+	}
+	switch cmd {
+	case "eval", "source", ".":
+		// What it runs here reads this command's input (#290).
+		fed := p.fed
+		p.fed = in.kind != inNone
+		defer func() { p.fed = fed }()
+	}
+	switch cmd {
 	case "cd", "pushd":
 		if !inPipe {
 			p.res.moves++
@@ -2145,6 +2189,14 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 			break
 		}
 		p.sourceUnknown(words[0])
+		if len(args) > 0 && !args[0].dynamic && stdinFiles[args[0].text] {
+			if in.kind == inNone || in.kind == inFed {
+				p.res.stdinShells++ // { . /dev/stdin; } <<E
+			}
+			if in.kind != inNone {
+				p.askHere() // curl … | source /dev/stdin: the script is the input (#290)
+			}
+		}
 	case "shift":
 		p.shiftArgs(args, inPipe)
 	case "set":
@@ -2206,9 +2258,11 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 			if i+1 < len(args) {
 				rest = args[i+1:]
 			}
+			p.res.childFed = in.kind != inNone // bash -c 'sh' (#290)
 			p.nestedShell(args[i], rest)
+			p.res.childFed = false
 		} else {
-			p.shellStdin(c, args)
+			p.shellStdin(args, in)
 		}
 	case "install":
 		p.install(args)
@@ -2280,8 +2334,15 @@ func shellScript(args []word) (i int, found bool) {
 func (p *parser) nestedShell(s word, rest []word) {
 	p.useDeps(s)
 	if s.dynamic || s.glob {
+		if text, ok := catHeredoc(s); ok {
+			p.nestedScript(text, argsAfter(rest), zeroOf(rest)) // bash -c "$(cat <<'E' … E)" (#290)
+			return
+		}
 		p.res.unknown++
 		p.unread(s)
+		if wholeSub(s) {
+			p.askHere() // bash -c "$(curl …)": the script is a command's output
+		}
 		return
 	}
 	p.nestedScript(s.text, argsAfter(rest), zeroOf(rest))
@@ -2324,7 +2385,8 @@ func readBash(res *results, script, dir string, dirOK bool, depth int, dyn, fold
 	// command sets it, not at each read, which costs the variables set times
 	// the scripts read.
 	res.readIFS(script)
-	q := &parser{src: script, res: res, vars: map[string]string{}, dyn: dyn, fold: fold, dir: dir, dirOK: dirOK, depth: depth, args: args, zero: zero}
+	q := &parser{src: script, res: res, vars: map[string]string{}, dyn: dyn, fold: fold, dir: dir, dirOK: dirOK, depth: depth, args: args, zero: zero, fed: res.childFed}
+	res.childFed = false
 	q.loopArgs, q.relaxed = loopShifts(script)
 	q.top = true
 	if q.loopArgs {
@@ -2427,7 +2489,7 @@ func (p *parser) evalBuilt(s string, inPipe bool) *parser {
 		return nil
 	}
 	p.res.readIFS(s)
-	q := &parser{src: s, res: p.res, vars: p.vars, dyn: p.dyn, fold: p.fold, dir: p.dir, dirOK: p.dirOK, alts: p.alts, depth: p.depth, since: p.since, args: p.args, zero: p.zero, loopArgs: p.loopArgs, relaxed: p.relaxed, inEval: true, retAbove: p.sawReturn || p.retAbove}
+	q := &parser{src: s, res: p.res, vars: p.vars, dyn: p.dyn, fold: p.fold, dir: p.dir, dirOK: p.dirOK, alts: p.alts, depth: p.depth, since: p.since, args: p.args, zero: p.zero, loopArgs: p.loopArgs, relaxed: p.relaxed, inEval: true, retAbove: p.sawReturn || p.retAbove, fed: p.fed}
 	if !inPipe {
 		// What it assigns in a body here is unknown at the body's end. Its
 		// list closes every frame it opens, so q.last ends as p.last began
@@ -2838,7 +2900,10 @@ func (p *parser) push(k int) {
 	p.res.frameIDs++
 	f := frame{id: p.res.frameIDs, gen: p.res.gen, undoAt: len(p.res.undo), aq: len(p.res.aliasQ), kind: k, cond: l + 1, prev: p.last[k], dir: p.dir, dirOK: p.dirOK, alts: p.alts, begin: dstate{p.dir, p.dirOK, p.alts},
 		outer: p.mk, hasOuter: k != kAndOr, pipedIn: p.prevPipe, args: p.args, stk: p.stk, old: p.old,
-		wrote0: p.res.wrote, unknown0: p.res.unknown, defs0: len(p.res.defs)}
+		wrote0: p.res.wrote, unknown0: p.res.unknown, defs0: len(p.res.defs), fed: p.fed, shells: p.res.stdinShells}
+	if p.prevPipe && k != kAndOr {
+		p.fed = true // a compound after |: what it holds reads the pipe (#290)
+	}
 	if k == kGroup {
 		f.cond = 0
 		if l > 0 {
@@ -2859,6 +2924,10 @@ func (p *parser) pop() {
 	f := p.frames[l]
 	p.frames = p.frames[:l]
 	p.last[f.kind] = f.prev
+	p.fed = f.fed
+	if f.kind != kAndOr && p.res.stdinShells > f.shells {
+		p.closedShell = true // a redirection after it gives the shell its input (#290)
+	}
 	if f.hasOuter {
 		p.mk = f.outer
 	}

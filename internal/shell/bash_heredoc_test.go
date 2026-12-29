@@ -125,7 +125,7 @@ func TestBashHeredocToShell(t *testing.T) {
 		{"another command", "cat <<E\necho > x\nE", false, nil},
 		{"a command that names bash", "grep bash <<E\necho > x\nE", false, nil},
 		{"echo bash", "echo bash <<E\necho > x\nE", false, nil},
-		{"a file replaces the heredoc", "bash <<E < in\necho > x\nE", false, nil},
+		{"a file replaces the heredoc", "bash <<E < in\necho > x\nE", true, nil}, // the file is the script (#290)
 		{"a heredoc replaces the file", "bash < in <<E\necho > x\nE", false, []string{"x"}},
 		{"a heredoc on another descriptor", "bash 3<<E\necho > x\nE", false, nil},
 		{"a here-string replaces the heredoc", "bash <<E <<< 'echo > y'\necho > x\nE", false, []string{"y"}},

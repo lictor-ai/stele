@@ -42,6 +42,9 @@ func (p *parser) mayFeed() bool {
 	if len(c.words) == c.assigns {
 		return true
 	}
+	if c.words[c.assigns].dynamic {
+		return true // $SHELL <<E
+	}
 	for _, w := range c.words[c.assigns:] {
 		if shellNames[name(w)] || isWrapper(w) || name(w) == "source" || name(w) == "." {
 			return true
@@ -52,62 +55,41 @@ func (p *parser) mayFeed() bool {
 
 var shellNames = map[string]bool{"bash": true, "sh": true, "zsh": true, "dash": true, "ksh": true}
 
-// shellStdin reads what a shell with no -c string runs from its input: the
-// last redirection of the command that gives it a heredoc or a here-string.
-// bash FILE reads FILE, and its input is data; bash -s, bash -e, sh -x and the
-// like read their script from the input, and bash - and bash -- do.
-func (p *parser) shellStdin(c *command, args []word) {
-	var in *token
-	for i := len(c.redirs) - 1; i >= 0; i-- {
-		if r := c.redirs[i]; (r.fd == "" || r.fd == "0") && strings.HasPrefix(r.op, "<") {
-			in = &c.redirs[i]
-			break
+// shellStdin reads what a shell with no -c string runs: from its input in
+// (#290), or from the <(…) named as its script. bash FILE reads FILE, and its
+// input is data; bash -s, bash -e, sh -x and the like read their script from
+// the input, and bash -, bash -- and bash /dev/stdin do.
+func (p *parser) shellStdin(args []word, in input) {
+	rest, script, ok, ask := stdinShell(args)
+	if !ok && !ask {
+		if script >= 0 && args[script].procsub {
+			// bash <(echo …): the script is what the command in it writes.
+			p.res.childFed = in.kind != inNone
+			p.feed(input{kind: inProc, text: args[script].inner}, args[script+1:])
+			p.res.childFed = false
 		}
-	}
-	if in == nil || in.op != "<<" && in.op != "<<-" && in.op != "<<<" {
 		return
 	}
-	rest, ok, ask := stdinShell(args)
-	if ask {
+	if in.kind == inNone || in.kind == inFed {
+		p.res.stdinShells++ // a redirection read after a compound may feed it
+	}
+	switch {
+	case ask:
 		// $F may be a script, or -s: where the shell reads its commands from is
 		// not known.
-		p.res.unknown++
-		p.askHere()
-		return
-	}
-	if !ok {
-		return
-	}
-	if rest == nil {
-		rest = []word{} // no arguments, known
-	}
-	if in.op == "<<<" {
-		if !in.hasWord || in.w.dynamic {
-			p.res.unknown++
-			p.askHere()
-			return
+		if in.kind != inNone {
+			p.unreadScript()
 		}
-		p.nestedScript(in.w.text+"\n", rest, nil)
-		return
-	}
-	h := in.hd
-	if h == nil || !h.cand {
-		p.res.unknown++
-		p.askHere()
-		return
-	}
-	r := shellRun{p.dir, p.dirOK, p.res.chroot, rest}
-	if h.got {
-		p.runBody(h, r)
-	} else {
-		h.runs = append(h.runs, r)
+	default:
+		p.feed(in, rest)
 	}
 }
 
 // stdinShell reads the arguments of a shell that has no -c string: ok when it
-// reads its commands from its input, with rest as its arguments. ask is set
+// reads its commands from its input, with rest as its arguments; script is the
+// index of the script's file when it reads one instead, else -1. ask is set
 // when a word stele cannot read may decide it.
-func stdinShell(args []word) (rest []word, ok, ask bool) {
+func stdinShell(args []word) (rest []word, script int, ok, ask bool) {
 	s := false
 	i := 0
 loop:
@@ -115,9 +97,11 @@ loop:
 		a := args[i]
 		t := a.text
 		switch {
+		case a.procsub:
+			break loop // <(…) is the script's file
 		case a.dynamic:
-			if !s {
-				return nil, false, true
+			if !s && !scriptPath(a) {
+				return nil, -1, false, true
 			}
 			break loop
 		case t == "--" || t == "-":
@@ -129,7 +113,7 @@ loop:
 				case "--rcfile", "--init-file":
 					i++
 				case "--version", "--help":
-					return nil, false, false // prints, runs nothing
+					return nil, -1, false, false // prints, runs nothing
 				}
 				continue
 			}
@@ -137,17 +121,17 @@ loop:
 				switch t[j] {
 				case 'c':
 					if t[0] == '-' {
-						return nil, false, false // bash -c: the string is its script
+						return nil, -1, false, false // bash -c: the string is its script
 					}
 				case 'n':
 					if t[0] == '-' {
-						return nil, false, false // bash -n reads the script and runs nothing
+						return nil, -1, false, false // bash -n reads the script and runs nothing
 					}
 				case 's':
 					s = s || t[0] == '-'
 				case 'o', 'O':
 					if t[j] == 'o' && t[0] == '-' && i+1 < len(args) && args[i+1].text == "noexec" {
-						return nil, false, false
+						return nil, -1, false, false
 					}
 					i++
 				}
@@ -162,9 +146,12 @@ loop:
 		if i < len(args) {
 			rest = args[i:]
 		}
-		return rest, true, false
+		return rest, -1, true, false
 	}
-	return nil, false, false
+	if stdinFiles[args[i].text] && !args[i].dynamic {
+		return args[i+1:], -1, true, false // the script's file is the input
+	}
+	return nil, i, false, false
 }
 
 // runBody reads the script a shell reads from the heredoc h, in the folder and
