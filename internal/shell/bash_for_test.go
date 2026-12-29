@@ -112,18 +112,20 @@ func TestForLoopVariable(t *testing.T) {
 		{"a glob with GLOBIGNORE", `GLOBIGNORE=x.go; for f in *.go; do touch "$f"; done`, true, 0, nil},
 		{"a glob with an IFS in effect", `IFS=:; for f in *.go; do touch "$f"; done`, true, 0, nil},
 
-		// What stele cannot read is unknown, as the same word is as an operand.
-		{"a command substitution", `for f in $(git ls-files); do touch $f; done`, false, 1, nil},
-		{"backticks", "for f in `ls`; do touch $f; done", false, 1, nil},
-		{"an unknown variable", `read L; for f in $L; do touch $f; done`, false, 1, nil},
-		{"an unknown word with a known one", `for f in a $(ls); do touch $f; done`, false, 1, nil},
-		{"while read", `while read -r f; do touch "$f"; done < list`, false, 1, nil},
+		// What stele cannot read is unknown, as the same word is as an operand. One that is
+		// a command's output or what read gave also asks, as a write to a name no one
+		// can know must (D127).
+		{"a command substitution", `for f in $(git ls-files); do touch $f; done`, true, 1, nil},
+		{"backticks", "for f in `ls`; do touch $f; done", true, 1, nil},
+		{"an unknown variable", `read L; for f in $L; do touch $f; done`, true, 1, nil},
+		{"an unknown word with a known one", `for f in a $(ls); do touch $f; done`, true, 1, nil},
+		{"while read", `while read -r f; do touch "$f"; done < list`, true, 1, nil},
 		{"a process substitution", `for f in <(ls); do touch "$f"; done`, false, 1, nil},
 		{"select", `select f in a b; do touch "$f"; done`, false, 1, nil},
 		{"the arguments of the command", `for f in "$@"; do touch "$f"; done`, false, 1, nil},
 		{"a list a variable splits", `L="a b"; for f in $L; do touch "$f"; done`, true, 1, nil},
 		{"a list the environment splits", `for f in $ENVL; do touch "$f"; done`, true, 1, nil},
-		{"unknown arguments", `f() { for x in "$@"; do touch "$x"; done; }; f $(ls)`, false, 1, nil},
+		{"unknown arguments", `f() { for x in "$@"; do touch "$x"; done; }; f $(ls)`, true, 1, nil},
 		{"a brace body is read once", `for f in a b; { touch $f; }`, false, 1, nil},
 		{"arithmetic", `for ((i=0; i<2; i++)); do touch f$i; done`, false, 1, nil},
 
@@ -164,7 +166,7 @@ func TestForLoopVariable(t *testing.T) {
 		{"the variable changed after the use", `for f in a b; do touch $f; f=z; done`, true, 1, []string{"a", "b"}},
 		{"the variable changed before the use", `for f in a b; do f=z; touch $f; done`, false, 0, []string{"z"}},
 		{"the variable unset", `for f in a b; do unset f; touch $f; done`, false, 2, nil},
-		{"the variable read", `for f in a b; do read f; touch $f; done`, false, 2, nil},
+		{"the variable read", `for f in a b; do read f; touch $f; done`, true, 2, nil},
 		{"a name read before the loop sets it", `X=a; for f in 1 2; do echo > $X/$f; X=b; done`, true, 1, []string{"a/1", "b/2"}},
 		{"the while counter", `n=0; while [ $n -lt 3 ]; do echo > f$n; n=$((n+1)); done`, true, 1, []string{"f0"}},
 		{"the until counter", `n=0; until [ $n -ge 3 ]; do echo > f$n; n=$((n+1)); done`, true, 1, []string{"f0"}},

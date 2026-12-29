@@ -46,6 +46,7 @@ func (p *parser) positional(b *strings.Builder, w *word, n int, quoted bool) {
 	case a.dynamic:
 		w.dynamic = true
 		w.param = w.param || a.param
+		w.sub = w.sub || a.sub
 		w.deps = append(w.deps, a.deps...)
 		return
 	case a.glob || a.split || a.tilde || a.blind:

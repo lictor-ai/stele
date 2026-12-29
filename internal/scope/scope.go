@@ -64,6 +64,96 @@ func Applies(patterns []string, file string) bool {
 	return included || !includes
 }
 
+// AppliesUnder reports whether a rule with these scope patterns may apply to a
+// file somewhere under the folder dir (relative to the project root, "" or "."
+// for the root itself): a tool that rewrites every file of a folder, gofmt -w .,
+// writes files nobody named. It errs towards true, as a folder is not a file:
+// an exclusion drops the folder only when it matches the folder itself.
+func AppliesUnder(patterns []string, dir string) bool {
+	dir = strings.TrimPrefix(path.Clean("/"+dir), "/")
+	included, includes := false, false
+	for _, p := range patterns {
+		if rest, ok := strings.CutPrefix(p, "!"); ok {
+			if Match(rest, dir) {
+				return false
+			}
+			continue
+		}
+		includes = true
+		if !included {
+			included = MayMatchUnder(p, dir)
+		}
+	}
+	return included || !includes
+}
+
+// MayMatchUnder reports whether some file under the folder dir may match the glob
+// pattern, as Match would say of it.
+func MayMatchUnder(pattern, dir string) bool {
+	if len(pattern) > maxPattern {
+		return false
+	}
+	if foldCase {
+		pattern, dir = strings.ToLower(pattern), strings.ToLower(dir)
+	}
+	alts, ok := expand(pattern)
+	if !ok {
+		return false
+	}
+	for _, p := range alts {
+		if mayUnder(p, dir) {
+			return true
+		}
+	}
+	return false
+}
+
+func mayUnder(pattern, dir string) bool {
+	anchored := strings.HasPrefix(pattern, "/") || strings.HasPrefix(pattern, "./")
+	pattern = strings.TrimPrefix(strings.TrimPrefix(pattern, "./"), "/")
+	if strings.HasSuffix(pattern, "/") {
+		pattern += "**"
+	}
+	if pattern == "" {
+		return false
+	}
+	if !anchored && !strings.Contains(pattern, "/") {
+		return true // a name at any depth: some file in the folder may have it
+	}
+	pat := strings.Split(pattern, "/")
+	var segs []string
+	if dir != "" {
+		segs = strings.Split(dir, "/")
+	}
+	n, m := len(pat), len(segs)
+	memo := make([]int8, (n+1)*(m+1))
+	var at func(i, j int) bool
+	at = func(i, j int) bool {
+		k := i*(m+1) + j
+		if memo[k] != 0 {
+			return memo[k] > 0
+		}
+		var r bool
+		switch {
+		case j == m:
+			r = i < n // something of the pattern is left for the files in the folder
+		case i == n:
+			r = false
+		case pat[i] == "**":
+			r = at(i+1, j) || at(i, j+1)
+		default:
+			ok, err := path.Match(pat[i], segs[j])
+			r = err == nil && ok && at(i+1, j+1)
+		}
+		memo[k] = -1
+		if r {
+			memo[k] = 1
+		}
+		return r
+	}
+	return at(0, 0)
+}
+
 // Validate reports the first pattern that cannot be used: an exclusion with
 // no pattern after the !, whitespace after the !, or a second !.
 func Validate(patterns []string) error {

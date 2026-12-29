@@ -39,6 +39,7 @@ const (
 	Tee                     // an operand of tee
 	SedInPlace              // a file of sed -i
 	PerlInPlace             // a file of perl -i
+	ToolInPlace             // a file or folder a formatter rewrites: gofmt -w, prettier --write, black (D127)
 	Remove                  // an operand of rm, a source of mv
 	Copy                    // what cp, mv, ln or truncate leave there
 	Create                  // a file or folder touch, mkdir or git makes
@@ -46,7 +47,7 @@ const (
 
 // Writes reports whether the kind writes content, which rules are about.
 // Remove, Copy and Create matter only for stele's own files.
-func (k Kind) Writes() bool { return k <= PerlInPlace }
+func (k Kind) Writes() bool { return k <= ToolInPlace }
 
 // Target is a file a command writes.
 type Target struct {
@@ -206,6 +207,7 @@ type results struct {
 	nested   int // bytes of nested scripts read, each read counted readCost more
 	grown    int // bytes variables expanded to; maxExpand+1 once spent
 	arith    int // bytes arithmetic was scanned for assignments, a cost tests bound
+	patWork  int // steps the glob matching of parameter operators took, up to maxPatWork (D127)
 	frameIDs int // frames opened, to number them (D120)
 	frames   int // bodies opened and closed, and their assignments forgotten: a cost tests bound
 	conts    int // bytes of line continuations looked past, a cost tests bound
