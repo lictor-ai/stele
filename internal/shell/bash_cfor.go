@@ -50,21 +50,25 @@ func (p *parser) cValues(h string) *forBind {
 	if cond[1] != name || step[1]+step[4] != name || p.dyn[sticky+name] || p.dyn[nameref+name] {
 		return nil
 	}
-	i, _ := strconv.Atoi(in[2])
+	i, ok := signed(in[2])
+	if !ok {
+		return nil
+	}
 	by := 1
 	switch op := step[2] + step[3]; {
 	case op == "--":
 		by = -1
 	case op != "++":
-		by, _ = strconv.Atoi(strings.TrimSpace(op[2:]))
+		if by, ok = signed(strings.TrimSpace(op[2:])); !ok {
+			return nil
+		}
 		if op[0] == '-' {
 			by = -by
 		}
 	}
 	b := &forBind{name: name, cstyle: true}
-	limit, err := strconv.Atoi(cond[3])
-	if err != nil {
-		var ok bool
+	limit, ok := signed(cond[3])
+	if !ok {
 		if limit, b.bound, ok = p.cBound(cond[3]); !ok {
 			return nil
 		}
@@ -93,6 +97,16 @@ func (p *parser) cValues(h string) *forBind {
 		return nil // the body does not run, but is read once: its variable is not known
 	}
 	return b
+}
+
+// signed is number with a sign: a leading zero is octal to bash, and not read.
+func signed(s string) (int, bool) {
+	t, neg := strings.CutPrefix(s, "-")
+	n, ok := number(t)
+	if neg {
+		n = -n
+	}
+	return n, ok
 }
 
 // cBound is the value of the bound s, a variable or an array's size, and the

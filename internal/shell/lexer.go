@@ -206,6 +206,7 @@ type frame struct {
 	gen    int // results.gen when it opened (D122)
 	undoAt int // the length of the undo log when it opened
 	aq     int // the length of the aliases waiting for a line's end when it opened (D121)
+	defs0  int // the length of results.defs when it opened (D128)
 	dir   string
 	dirOK bool
 	alts  []string
@@ -502,7 +503,8 @@ func (p *parser) list(term string) {
 	var cases []int // the case … esac open in this list, innermost last
 	// cont: the last token was |, |&, && or ||, which a newline doesn't end.
 	prevPipe, fnName, cont := false, false, false
-	afterDef := false // the token is the first after a function's definition
+	p.prevPipe = false // a pipe before the list is not one before what it holds
+	afterDef := false  // the token is the first after a function's definition
 	saved := p.post
 	p.post.on = false
 	defer func() {
@@ -584,6 +586,7 @@ func (p *parser) list(term string) {
 					p.funcNext = false
 					cases = append(cases, caseHead)
 					p.push(kCase)
+					prevPipe = false // the pipe is the compound's, not of what it holds (D128)
 					continue
 				case "esac":
 					if n > 0 {
@@ -618,6 +621,7 @@ func (p *parser) list(term string) {
 						g.start, g.dir, g.dirOK, g.alts, g.piped = len(p.log), p.dir, p.dirOK, p.alts, prevPipe
 						g.seq = p.res.seq + 1
 					}
+					prevPipe = false
 					p.braces++
 					continue
 				case "}":
@@ -655,9 +659,11 @@ func (p *parser) list(term string) {
 						p.skipTimeOptions()
 					case "if":
 						p.push(kIf)
+						prevPipe = false
 					case "while", "until":
 						p.push(kLoop)
 						p.frames[len(p.frames)-1].head = true
+						prevPipe = false
 					case "do":
 						if l := len(p.frames); l > base && p.frames[l-1].kind == kLoop && p.frames[l-1].head {
 							p.frames[l-1].head = false
@@ -695,6 +701,9 @@ func (p *parser) list(term string) {
 			}
 			if p.aliasWord(t.w, &c) {
 				continue // an alias was written in its place (D121)
+			}
+			if n := nameLen(t.w.raw); n > 0 && len(c.words) == c.assigns && n < len(t.w.raw) && t.w.raw[n] == '[' && !strings.Contains(t.w.raw[n:], "]") {
+				p.loseArray(t.w.raw[:n], false, true) // A[ 1 ]=x: spaces in a subscript, not read (D128)
 			}
 			c.add(t.w)
 		case tRedir:
@@ -2061,9 +2070,13 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 		}
 	case "unset":
 		p.unset(args)
+		funcs := slices.ContainsFunc(args, func(a word) bool { return strings.HasPrefix(a.text, "-") && strings.Contains(a.text, "f") })
 		for _, a := range args {
 			if n := nameLen(a.text); !a.dynamic && n == len(a.text) && n > 0 {
 				p.settled(a.text)
+				if !funcs && p.certain() && p.dyn[goneArr+a.text] {
+					p.setDyn(goneArr+a.text, false) // no array is left of it (D128)
+				}
 			}
 		}
 	case "read":
@@ -2071,11 +2084,25 @@ func (p *parser) finishIn(c *command, inPipe bool) {
 		p.forget("REPLY")
 		p.setVars(args, "adinNptu", "a", true)
 		p.markSub = false
+		for i, a := range args {
+			// -a NAME, -ra NAME or -aNAME fills an array (D128).
+			if j := strings.IndexByte(a.text, 'a'); j > 0 && a.text[0] == '-' {
+				if name := a.text[j+1:]; name != "" {
+					p.goneArray(name)
+				} else if i+1 < len(args) {
+					p.goneArray(args[i+1].text)
+				}
+			}
+		}
 	case "mapfile", "readarray":
 		p.markSub = true // as read: the lines of its input
 		p.forget("MAPFILE")
 		p.setVars(args, "dnOsuCc", "", true)
 		p.markSub = false
+		p.goneArray("MAPFILE")
+		for _, a := range args {
+			p.goneArray(a.text) // the operand: an option's number is no name
+		}
 	case "printf":
 		input := false
 		for _, a := range args {
@@ -2811,7 +2838,7 @@ func (p *parser) push(k int) {
 	p.res.frameIDs++
 	f := frame{id: p.res.frameIDs, gen: p.res.gen, undoAt: len(p.res.undo), aq: len(p.res.aliasQ), kind: k, cond: l + 1, prev: p.last[k], dir: p.dir, dirOK: p.dirOK, alts: p.alts, begin: dstate{p.dir, p.dirOK, p.alts},
 		outer: p.mk, hasOuter: k != kAndOr, pipedIn: p.prevPipe, args: p.args, stk: p.stk, old: p.old,
-		wrote0: p.res.wrote, unknown0: p.res.unknown}
+		wrote0: p.res.wrote, unknown0: p.res.unknown, defs0: len(p.res.defs)}
 	if k == kGroup {
 		f.cond = 0
 		if l > 0 {
@@ -2892,6 +2919,7 @@ func (p *parser) subshell(g *frame) {
 	// The variables are what they were: the changes are undone, and a function
 	// trap set in a subshell asks (D115, D128).
 	p.res.rollback(g.undoAt)
+	p.dropDefs(g.defs0)
 	p.dir, p.dirOK, p.alts = g.dir, g.dirOK, g.alts
 }
 
@@ -2973,6 +3001,7 @@ func (p *parser) forget(name string) {
 		if !p.markSub {
 			p.setDyn(lostVar+name, true) // an array stele loses: a write through it asks (D128)
 		}
+		p.setDyn(goneArr+name, true)
 		p.delVar(arrKey + name)
 	}
 	p.delVar(name)

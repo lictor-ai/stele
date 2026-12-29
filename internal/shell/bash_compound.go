@@ -136,6 +136,7 @@ func (p *parser) asSubshell(f *frame) {
 	p.subTraps(f.undoAt)
 	p.res.aliasQ = p.res.aliasQ[:min(f.aq, len(p.res.aliasQ))] // the aliases it defined are its own
 	p.res.rollback(f.undoAt)
+	p.dropDefs(f.defs0)
 	p.dir, p.dirOK, p.alts = f.begin.dir, f.begin.ok, f.begin.alts
 	p.args, p.stk, p.old = f.args, f.stk, f.old
 }

@@ -12,13 +12,16 @@ import (
 // $NAME is. An array that stele loses (set in a branch or a loop, by a form it
 // does not model, or an associative one) is marked lostVar: a write through it
 // asks. One filled from a command or from input is marked subVar, as any
-// variable set so (D127). Both marks go only when an assignment that surely
-// runs replaces the value (parser.settled).
+// variable set so (D127). Both marks go when an assignment that surely runs
+// replaces the value (parser.settled). NAME=value only replaces the first
+// element of an array, so a lost one has a mark of its own, goneArr, which
+// NAME=(…) and unset NAME drop: $NAME is then known, "${NAME[@]}" is not.
 
 const (
 	arrKey   = "\x07" // + NAME, in parser.vars: the elements of the array NAME
 	lostVar  = "\x08" // + NAME, in parser.dyn: NAME is unknown and a write through it asks
 	assocVar = "\x0b" // + NAME, in parser.dyn: an associative array, whose keys stele does not follow
+	goneArr  = "\x0c" // + NAME, in parser.dyn: an array whose elements stele lost
 )
 
 // maxElems is the most elements stele keeps of one array: a longer one is lost.
@@ -66,13 +69,26 @@ func (p *parser) setArray(name string, es []string) {
 	p.setVar(arrKey+name, encodeElems(es))
 	p.setVar(name, first)
 	p.settled(name)
+	// In a branch too: the branch's end forgets the array again.
+	if !p.piped && !p.sawReturn && !p.retAbove && p.dyn[goneArr+name] {
+		p.setDyn(goneArr+name, false)
+	}
 	p.assigned(name)
+}
+
+// goneArray marks the array name, filled by read or mapfile, as one whose
+// elements stele does not know. A word that is no name is none.
+func (p *parser) goneArray(name string) {
+	if n := nameLen(name); n > 0 && n == len(name) {
+		p.setDyn(goneArr+name, true)
+	}
 }
 
 // loseArray makes the array name unknown: sub when a command's output or input
 // fills it, partial when it keeps part of what it held.
 func (p *parser) loseArray(name string, sub, partial bool) {
 	p.forget(name)
+	p.setDyn(goneArr+name, true)
 	switch {
 	case sub:
 		p.setDyn(lostVar+name, false) // the reason to ask is the command's output (D127)
@@ -90,7 +106,7 @@ func (p *parser) loseArray(name string, sub, partial bool) {
 // element: a variable stele knows is its first element, one that is not set
 // anywhere holds nothing. ok is false when stele does not know it.
 func (p *parser) arrayBase(name string) (es []string, ok bool) {
-	if p.dyn[name] {
+	if p.dyn[name] || p.dyn[goneArr+name] {
 		return nil, false
 	}
 	if enc, isArr := p.vars[arrKey+name]; isArr {
@@ -322,6 +338,17 @@ func (p *parser) arrayRef(b *strings.Builder, w *word, text string, quoted bool)
 	if p.dyn[nameref+name] {
 		return lost()
 	}
+	all := idx == "@" || idx == "*"
+	if p.dyn[goneArr+name] && !(p.dyn[name] && (p.dyn[subVar+name] || p.dyn[lostVar+name])) {
+		// NAME=value gave a lost array its first element, and no more. A name
+		// still unknown is read below, which asks for its own reason.
+		if all || op != 0 || rest != "" {
+			return lost()
+		}
+		if i, ok := p.arrIndex(w, idx); !ok || i != 0 {
+			return lost()
+		}
+	}
 	if p.dyn[name] {
 		return false
 	}
@@ -340,9 +367,11 @@ func (p *parser) arrayRef(b *strings.Builder, w *word, text string, quoted bool)
 		}
 	}
 	if rest != "" {
+		if strings.HasPrefix(rest, "=") || strings.HasPrefix(rest, ":=") {
+			p.loseArray(name, false, true) // ${A[1]:=q} assigns an element
+		}
 		return lost() // an operator or a slice
 	}
-	all := idx == "@" || idx == "*"
 	switch {
 	case op != 0 && !all:
 		return lost()

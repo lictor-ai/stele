@@ -265,6 +265,106 @@ func TestGetoptsOptarg(t *testing.T) {
 }
 
 // The arrays' and the C-style loops' work is bounded: past a budget it asks.
+// The pipe before a group, a compound or a subshell is its own: what is inside
+// reads as it does with no pipe.
+func TestAfterPipeInside(t *testing.T) {
+	dir := forRoot(t)
+	env(t, map[string]string{"HOME": filepath.Join(dir, "home")})
+	for _, c := range []struct{ setup, pipe, body string }{
+		{"", "true | ", `{ if true; then cd sub; fi; touch q; }`},
+		{"", "curl x | ", `{ if true; then cd sub; fi && touch q; }`},
+		{"X=a; ", "true | ", `{ if true; then X=b; fi; echo > $X.txt; }`},
+		{"OUT=a.txt; ", "cat f | ", `{ if [ -z "$Z" ]; then OUT=b.txt; fi; cat > $OUT; }`},
+		{"set -- a; ", "true | ", `{ if true; then set -- b; fi; touch $1; }`},
+		{"A=(a); ", "true | ", `{ if true; then A=(b); fi; touch "${A[@]}"; }`},
+		{"", "true | ", `{ for i in 1; do cd sub; done; touch q; }`},
+		{"", "true | ", `{ while true; do cd sub; break; done; touch q; }`},
+		{"", "true | ", `{ until false; do cd sub; break; done; touch q; }`},
+		{"", "true |& ", `{ case a in a) cd sub;; esac; touch q; }`},
+		{"", "true | ", `if if true; then cd sub; fi; then touch q; fi`},
+		{"", "true | ", `while { if true; then cd sub; fi; touch q; }; do break; done`},
+		{"", "true | ", `( if true; then cd sub; fi; touch q )`},
+		{"", "true | ", `echo "$(if true; then cd sub; fi; touch q)"`},
+	} {
+		want, got := Read(c.setup+c.body, dir), Read(c.setup+c.pipe+c.body, dir)
+		w, g := sorted(rels(t, want, dir)), sorted(rels(t, got, dir))
+		if !slices.Equal(w, g) || got.Over != want.Over || got.Unknown != want.Unknown {
+			t.Errorf("%q: %v over=%v unknown=%d, want %v %v %d", c.setup+c.pipe+c.body, g, got.Over, got.Unknown, w, want.Over, want.Unknown)
+		}
+	}
+	d128(t, []d128Case{
+		{"the first command of the group", `X=a; true | { X=b; touch $X; }; touch $X.after`, false, false, []string{"b", "a.after"}},
+	})
+}
+
+// An array stele lost stays one when NAME=value replaces its first element: only
+// NAME=(…) or unset NAME make it known again.
+func TestLostArrayReassigned(t *testing.T) {
+	lost := `A=(a b); if true; then A+=(c); fi; `
+	d128(t, []d128Case{
+		{"after a branch", lost + `A=x; touch "${A[@]}"`, true, false, nil},
+		{"after ||", `A=(a b); [ -n "$E" ] || A+=(c); A=out; echo > "${A[*]}"`, true, false, nil},
+		{"its size", lost + `A=x; echo ${#A[@]} > n${#A[@]}`, true, false, nil},
+		{"its keys", lost + `A=x; touch ${!A[@]}`, true, false, nil},
+		{"another element", lost + `A=x; touch "${A[1]}"`, true, false, nil},
+		{"a for over it", lost + `A=x; for f in "${A[@]}"; do touch "$f"; done`, true, false, nil},
+		{"after a loop", `A=(a b); for i in 1; do A+=(c); done; A=x; touch "${A[@]}"`, true, false, nil},
+		{"after true &&", `A=(a b); true && A+=(c); A=x; touch "${A[@]}"`, true, false, nil},
+		{"a hole", `A=(a b); A[5]=z; A=x; touch "${A[@]}"`, true, false, nil},
+		{"from a command", `A=($(echo a b)); A=x; touch "${A[@]}"`, true, false, nil},
+		{"unset of an element", `A=(a b); unset "A[0]"; A=x; touch "${A[@]}"`, true, false, nil},
+		{"source", `A=(a b); source ./s; A=x; touch "${A[@]}"`, true, false, nil},
+		{"source, not reassigned", `A=(a b); source ./s; touch "${A[1]}"`, true, false, nil},
+		{"eval, not reassigned", `A=(a b); eval "$Z"; touch "${A[@]}"`, true, false, nil},
+		{"unset leaves no array", `A=(a b); unset A; touch "${A[@]}"`, false, false, nil},
+		{"associative", `declare -A A; A[k]=v; A=x; touch "${A[@]}"`, true, false, nil},
+		{"read -a", `read -a A <<< "a b"; A=x; touch "${A[@]}"`, true, false, nil},
+		{"mapfile", `mapfile -t A <<< b; A=x; touch "${A[@]}"`, true, false, nil},
+		{"a local hides it", lost + `f() { local A=y; touch "${A[@]}"; }; f`, false, false, []string{"y"}},
+		{"and it is back", lost + `f() { local A=y; }; f; A=x; touch "${A[@]}"`, true, false, nil},
+		{"its first element is known", lost + `A=x; touch $A ${A[0]}.0`, false, false, []string{"x", "x.0"}},
+		{"replaced", lost + `A=(y); touch "${A[@]}"`, false, false, []string{"y"}},
+		{"replaced in a branch", lost + `if true; then A=(y); touch "${A[@]}"; fi`, false, false, []string{"y"}},
+		{"replaced in a branch, after it", lost + `if true; then A=(y); fi; A=x; touch "${A[@]}"`, true, false, nil},
+		{"unset", lost + `unset A; A=x; touch "${A[@]}"`, false, false, []string{"x"}},
+		{"a plain variable", `if true; then X=c; fi; X=x; touch $X "${X[@]}.all"`, false, false, []string{"x", "x.all"}},
+	})
+}
+
+// A number with a leading zero is octal to bash: a header with one is not read.
+func TestCStyleOctal(t *testing.T) {
+	d128(t, []d128Case{
+		{"limit", `for ((i=0;i<010;i++)); do touch c$i; done`, true, false, nil},
+		{"start", `for ((i=010;i<12;i++)); do touch c$i; done`, true, false, nil},
+		{"step", `for ((i=0;i<20;i+=010)); do touch c$i; done`, true, false, nil},
+		{"negative", `for ((i=-2;i<0;i++)); do touch c$i; done`, false, false, []string{"c-2", "c-1"}},
+	})
+}
+
+// Assignments to an element that stele does not read lose the array.
+func TestArrayElementForms(t *testing.T) {
+	d128(t, []d128Case{
+		{"spaces in the subscript", `A=(a b); A[ 1 ]=x; touch "${A[@]}"`, true, false, nil},
+		{"a space after it, +=", `A=(a b); A[1 ]+=x; touch "${A[@]}"`, true, false, nil},
+		{"a test is not one", `A=(a); [ 1 ]; touch "${A[@]}"`, false, false, []string{"a"}},
+		{":= on an element", `A=(k); : ${A[1]:=q}; touch "${A[@]}" z`, true, false, []string{"z"}},
+		{"= on an element", `A=(k); : ${A[1]=q}; touch "${A[@]}" z`, true, false, []string{"z"}},
+		{"- assigns nothing", `A=(k); : ${A[1]:-q}; touch "${A[@]}" z`, false, false, []string{"k", "z"}},
+	})
+}
+
+// A function a piped compound defines is its own: a later call is not of it.
+func TestPipedDefinitions(t *testing.T) {
+	d128(t, []d128Case{
+		{"if", `if true; then f() { touch x; }; fi | cat; f`, true, false, nil},
+		{"redefined", `f() { touch a; }; if true; then f() { touch x; }; fi | cat; f`, true, false, []string{"a"}},
+		{"group", `f() { touch a; }; { f() { touch x; }; } | cat; f`, true, false, []string{"a"}},
+		{"for", `for i in 1; do f() { touch x; }; done | cat; f`, true, false, nil},
+		{"after the pipe", `f() { touch a; }; true | if true; then f() { touch x; }; fi; f`, true, false, []string{"a"}},
+		{"called inside", `{ f() { touch x; }; f; } | cat`, false, false, []string{"x"}},
+	})
+}
+
 func TestD128Budgets(t *testing.T) {
 	var many strings.Builder
 	for i := range 2000 {

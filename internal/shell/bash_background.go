@@ -176,6 +176,11 @@ func (p *parser) clearVars(keep string) {
 		return
 	}
 	p.noteChangeAll()
+	for k := range p.vars {
+		if name, isArr := strings.CutPrefix(k, arrKey); isArr {
+			p.setDyn(goneArr+name, true) // after source and the like, an array stele lost (D128)
+		}
+	}
 	home, ok := p.vars[keep]
 	// Saving the variables costs one for each, and so does putting them back at
 	// a &, which may then be followed by another clear: the work of all of them is
