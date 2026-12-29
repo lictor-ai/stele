@@ -338,6 +338,12 @@ type results struct {
 	// read twice, so no later one is walked, or nested ones double the work at
 	// each level (D128).
 	paramOpen bool
+	// stdinShells counts the shells read that take their script from the input
+	// of what runs them; childFed says the script about to be read runs with
+	// such an input (#290).
+	stdinShells int
+	childFed    bool
+	xpgEcho     bool // a script names xpg_echo: what echo writes is then not known
 
 	// Brace expansion (D117): the words and bytes brace expansion wrote, in all, and
 	// the work it did, a cost tests bound.
@@ -390,6 +396,9 @@ func (p *parser) globOpts() bool {
 func (r *results) readIFS(script string) {
 	if !r.lastpipe && (strings.Contains(joinLines(script), "lastpipe") || strings.Contains(r.env("BASHOPTS"), "lastpipe")) {
 		r.lastpipe = true
+	}
+	if !r.xpgEcho && (strings.Contains(joinLines(script), "xpg_echo") || strings.Contains(r.env("BASHOPTS"), "xpg_echo")) {
+		r.xpgEcho = true
 	}
 	if !r.errexit && errexitWord.MatchString(script) {
 		r.errexit = true

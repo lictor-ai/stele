@@ -433,7 +433,7 @@ func (p *parser) endTraps(from int) {
 	case strings.HasPrefix(n, strTrap):
 		p.readTrap(n[len(strTrap):], false)
 	case r.fns[n]:
-		p.callFn(r.bodies[n], false, nil) // the trap runs at the end: in the state there
+		p.callFn(r.bodies[n], false, nil, false) // the trap runs at the end: in the state there
 	}
 }
 
